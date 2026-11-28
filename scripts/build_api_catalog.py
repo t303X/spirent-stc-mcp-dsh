@@ -1,8 +1,7 @@
 """Parse the offline ``stc::help`` dump into a compact API catalog.
 
-Input: the text file produced by ``output/_dump_catalog.tcl`` (one block per
-command/configType). Output: a compact JSON catalog used by the generic
-object-model tools, plus an index for search.
+Input is a vendor help dump with one ===== COMMAND or ===== TYPE block per name.
+The resulting catalog provides syntax and attributes for stc_api.
 
 Usage::
 

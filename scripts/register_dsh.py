@@ -1,4 +1,4 @@
-"""Register the single TestCenter service in the DSH desktop profile (no UI extension)."""
+"""Register the TestCenter service and ordinary-chat skill in the DSH desktop profile."""
 import argparse
 import json
 import os
@@ -21,15 +21,20 @@ def register(profile: Path) -> None:
     connector = {"id": "stc-mcp", "name": "@deepseek-ai/dsh-mcp-client", "config": {
         "serverName": "stc", "transport": "stdio", "failOnStartupError": True,
         "toolCallTimeoutMs": 480000, "command": str(python),
-        "args": ["-I", "-X", "utf8", "-m", "spirent_mcp"], "cwd": str(ROOT)}}
+        "args": ["-I", "-u", "-X", "utf8", "-m", "spirent_mcp"], "cwd": str(ROOT)}}
+    skill_file = ROOT / "dsh" / "testcenter" / "SKILL.md"
+    # Cordis reloads this registration when the inline skill content changes.
+    skill = {"id": "stc-skill", "name": (ROOT / "dsh" / "skill.mjs").as_uri(),
+             "config": {"contentVersion": str(skill_file.stat().st_mtime_ns)}}
     eol = "\r\n" if "\r\n" in original else "\n"
-    section = eol.join((BEGIN, "- " + json.dumps({"insert": [connector]}, ensure_ascii=False), END))
+    entries = json.dumps({"insert": [connector, skill]}, ensure_ascii=False)
+    section = eol.join((BEGIN, "- " + entries, END))
     if BEGIN in original or END in original:
         if original.count(BEGIN) != 1 or original.count(END) != 1:
             raise ValueError("Incomplete or duplicate TestCenter section")
         start, end = original.index(BEGIN), original.index(END) + len(END)
         ids = re.findall(r'"id"\s*:\s*"([^"]+)"', original[start:end])
-        if not ids or any(i not in {"stc-mcp", "stc-orchestrator-mcp"} and
+        if not ids or any(i not in {"stc-mcp", "stc-skill", "stc-orchestrator-mcp"} and
                           not i.startswith("stc-adapter-") for i in ids):
             raise ValueError("Unrecognized entry inside TestCenter section")
         updated = original[:start] + section + original[end:]

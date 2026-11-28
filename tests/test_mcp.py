@@ -1,0 +1,113 @@
+"""Exercise the registered stdio service and native plan confirmation."""
+
+import asyncio
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from spirent_mcp import native_plan, runs, server
+
+BENCHMARK_TOOLS = {"stc_rfc2544", "stc_rfc2889", "stc_traffic", "stc_protocol"}
+EXPECTED_TOOLS = BENCHMARK_TOOLS | {
+    "stc_labs", "stc_methods", "stc_status", "stc_stop", "stc_panic", "stc_api",
+}
+BROADCAST = {
+    "kind": "broadcast_forwarding", "ports": ["1/1", "1/2", "1/3"],
+    "frame_sizes": [128], "duration_sec": 60, "min_pct": 10,
+    "initial_pct": 50, "max_pct": 90,
+}
+
+
+def test_real_stdio_surface_and_offline_guards():
+    async def exercise():
+        root = Path(__file__).resolve().parents[1]
+        config = StdioServerParameters(
+            command=sys.executable, args=["-m", "spirent_mcp"], cwd=root,
+            env={"PYTHONPATH": str(root / "src")},
+        )
+        async with stdio_client(config) as streams, ClientSession(*streams) as client:
+            await client.initialize()
+            tools = {row.name: row.inputSchema for row in (await client.list_tools()).tools}
+            assert tools.keys() == EXPECTED_TOOLS
+
+            async def call(name, **arguments):
+                result = await client.call_tool(name, arguments)
+                assert not result.isError, result.content
+                return result.structuredContent
+
+            labs = await call("stc_labs")
+            assert labs["available_modes"] == ["offline"]
+            assert labs["labs"]["offline-demo"]["ports"] == ["1/1", "1/2", "1/3", "1/4"]
+            methods = await call("stc_methods")
+            assert methods["methods"] == {name: tools[name] for name in BENCHMARK_TOOLS}
+            assert methods["broadcast"]["requires_user_confirmed_plan"] is True
+
+            matches = await call("stc_api", request={"action": "search", "query": "broadcast"})
+            assert "Rfc2889BroadcastFrameForwardingConfig" in matches["matches"]
+            plan = await call("stc_api", request={
+                "action": "plan", "lab": "offline-demo", "plan": BROADCAST,
+            })
+            assert plan["state"] == "awaiting_user_confirmation"
+            assert plan["parameters"] == BROADCAST
+            for confirmation in (False, "true", "yes", 1):
+                denied = await client.call_tool("stc_api", {"request": {
+                    "action": "confirm", "plan_id": plan["plan_id"],
+                    "confirmed_by_user": confirmation,
+                }})
+                assert denied.isError, confirmation
+
+            live = await client.call_tool("stc_rfc2544", {
+                "lab": "offline-demo", "mode": "live",
+                "params": {"ports": ["1/1", "1/2"], "test_type": "throughput"},
+            })
+            assert live.isError
+            assert "Available mode: offline" in live.content[0].text
+            assert await call("stc_status") == {"active_in_this_service": []}
+            assert await call("stc_panic") == {"mode": "offline", "runs": []}
+            unknown = await client.call_tool("stc_stop", {"run_id": "not-a-run"})
+            assert unknown.isError
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+
+
+def test_confirm_consumes_exact_preview_once(monkeypatch):
+    runner = Mock(return_value={"state": "exported"})
+    monkeypatch.setattr(runs, "run", runner)
+
+    async def exercise():
+        preview = server.Preview(action="plan", lab="offline-demo", plan=BROADCAST)
+        result = await server.stc_api(preview)
+        runner.assert_not_called()
+        request = server.Confirm(
+            action="confirm", plan_id=result["plan_id"], confirmed_by_user=True,
+        )
+        with pytest.raises(ValueError, match="explicit confirmation"):
+            await server.stc_api(request.model_copy(update={"confirmed_by_user": False}))
+        runner.assert_not_called()
+        assert await server.stc_api(request) == {"state": "exported"}
+        runner.assert_called_once_with("native", "offline-demo", result["parameters"], "offline")
+        with pytest.raises(ValueError, match="already used"):
+            await server.stc_api(request)
+        runner.assert_called_once()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("updates", "error"),
+    [
+        ({"parent": "port1"}, "Invalid alias or parent"),
+        ({"attributes": {"Nonexistent": "value"}}, "Unknown writable attribute"),
+        ({"targets": {"AffiliationPort": ["port2"]}}, "Unknown relation or target"),
+    ],
+)
+def test_native_plan_rejects_steps_outside_catalog(updates, error):
+    plan = native_plan.Objects(kind="objects", ports=["1/1"], steps=[
+        {"name": "device", "object_type": "EmulatedDevice", **updates},
+    ])
+    with pytest.raises(ValueError, match=error):
+        native_plan.preview("offline-demo", plan)

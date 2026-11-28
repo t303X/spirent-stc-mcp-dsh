@@ -1,7 +1,0 @@
-# 可选入口和技能 bundle。将 skillsRoot 替换为本次安装的技能目录。
-- insert:
-    - id: stc-adapter
-      name: '@local/stc-orchestrator-adapter'
-      config:
-        skillsRoot: 'C:\spirent-stc-mcp\orchestrator\skills'
-

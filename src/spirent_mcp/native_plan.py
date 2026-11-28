@@ -42,9 +42,9 @@ class Broadcast(StrictModel):
     ports: list[Port] = Field(min_length=3)
     frame_sizes: list[Annotated[int, Field(ge=64, le=16383)]] = Field(min_length=1)
     duration_sec: int = Field(ge=1, le=86400)
-    min_pct: float = Field(gt=0, le=100)
-    initial_pct: float = Field(gt=0, le=100)
-    max_pct: float = Field(gt=0, le=100)
+    min_pct: float = Field(ge=0.001, le=100)
+    initial_pct: float = Field(ge=0.001, le=100)
+    max_pct: float = Field(ge=0.001, le=100)
 
     @model_validator(mode="after")
     def ordered_rates(self):

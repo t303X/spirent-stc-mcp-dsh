@@ -171,6 +171,9 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
         elif method in {"traffic", "protocol"}:
             check_traffic_export(pending, params)
             result["sanity"]["xml_fields_verified"] = True
+        elif method == "native" and params["kind"] == "broadcast_forwarding":
+            benchmark_xml.check_broadcast_export(pending, params)
+            result["sanity"]["xml_fields_verified"] = True
         with _lock:
             if not job.cancelled:
                 pending.replace(xml)

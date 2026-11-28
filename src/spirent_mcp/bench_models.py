@@ -125,10 +125,11 @@ class AddressCount(BenchmarkModel):
 
 
 class LearningRate(BenchmarkModel):
-    mac_count: PositiveInt = 1
-    min_fps: PositiveInt = 1488
-    initial_fps: PositiveInt = 1488
-    max_fps: PositiveInt = 14880
+    mac_count: int = Field(default=1, ge=1, le=16777216,
+                           description="Number of MAC addresses per transmitting test port")
+    min_fps: PositiveInt = Field(default=1488, description="Minimum learning frames per second")
+    initial_fps: PositiveInt = Field(default=1488, description="Initial learning frames per second")
+    max_fps: PositiveInt = Field(default=14880, description="Maximum learning frames per second")
 
     @model_validator(mode="after")
     def validate_range(self) -> LearningRate:

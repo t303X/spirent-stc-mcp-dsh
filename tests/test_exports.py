@@ -1,0 +1,199 @@
+"""Check real exports and ensure mismatches prevent an offline run from publishing XML."""
+
+import json
+import threading
+import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from spirent_mcp import benchmark_xml, runs, traffic_xml
+from spirent_mcp.bench_models import RFC2544, RFC2889
+from spirent_mcp.traffic_models import Traffic
+
+
+@pytest.fixture
+def stage2_throughput() -> dict:
+    return RFC2544(
+        ports=["1/1", "1/2"], test_type="throughput", frame_sizes=[128, 512],
+        search={"min_pct": 10, "start_pct": 50, "max_pct": 90},
+        stream={
+            "src_mac": "02:00:00:00:01:01", "dst_mac": "02:00:00:00:01:02",
+            "src_ip": "192.0.2.11", "dst_ip": "192.0.2.22", "vlan_id": 120, "vlan_pcp": 3,
+        },
+    ).model_dump(mode="json", exclude_none=True)
+
+
+def test_stage1_throughput_matches_export(docs):
+    params = RFC2544(
+        ports=["1/1", "1/2"], test_type="throughput", frame_sizes=[64, 512],
+        search={"min_pct": 10, "start_pct": 50, "max_pct": 90},
+    ).model_dump(mode="json", exclude_none=True)
+    benchmark_xml.check_export(docs / "offline-5.18" / "RFC2544-throughput.xml", params)
+
+
+@pytest.mark.parametrize(
+    ("xpath", "attribute", "value", "error"),
+    [
+        (".//Rfc2544ThroughputCommand/Rfc2544ThroughputConfig",
+         "RateInitial", "51", "RateInitial"),
+        (".//Rfc2544ThroughputCommand/Rfc2544ThroughputConfig",
+         "AcceptableFrameLoss", "1", "AcceptableFrameLoss"),
+        (".//Rfc2544ThroughputSequencerGroupCommand//BenchmarkIterateFrameSizeCommand",
+         "CustomFrameSizeList", "64 128", "CustomFrameSizeList"),
+        (".//StreamBlock/Relation[@type='ExpectedRx']", "target", "999", "stream destination"),
+        (".//StreamBlock", "FrameConfig", None, "VLAN ID"),
+    ],
+)
+def test_stage2_throughput_detects_xml_drift(
+    docs, tmp_path, stage2_throughput, xpath, attribute, value, error,
+):
+    original = docs / "stage2" / "2544-vlan-ipv4.xml"
+    benchmark_xml.check_export(original, stage2_throughput)
+    root = ET.fromstring(original.read_bytes().decode("gbk"))
+    element = root.find(xpath)
+    if attribute == "FrameConfig":
+        frame = ET.fromstring(element.attrib[attribute])
+        frame.find(".//vlans/Vlan/id").text = "121"
+        value = ET.tostring(frame, encoding="unicode")
+    element.set(attribute, value)
+    changed = tmp_path / "changed.xml"
+    ET.ElementTree(root).write(changed, encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match=error):
+        benchmark_xml.check_export(changed, stage2_throughput)
+
+
+def test_stage2_monitor_included_in_results_writer(docs, tmp_path):
+    original = docs / "stage2" / "2889-monitor.xml"
+    params = RFC2889(
+        ports=["1/1", "1/2", "1/3"], test_type="addr_caching",
+    ).model_dump(mode="json", exclude_none=True)
+    benchmark_xml.check_export(original, params)
+    root = ET.fromstring(original.read_bytes().decode("gbk"))
+    (writer,) = [node for node in root.iter("BenchmarkRfc2889ResultsWriteIterationCommand")
+                 if node.get("MonitorPortList")]
+    writer.set("MonitorPortList", "")
+    changed = tmp_path / "changed.xml"
+    ET.ElementTree(root).write(changed, encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match="results command monitor port"):
+        benchmark_xml.check_export(changed, params)
+
+
+@pytest.fixture
+def vendor_bridge(monkeypatch, tmp_path) -> Mock:
+    bridge = Mock(spec=runs.TclBridge)
+    monkeypatch.setattr(runs, "RUNS", tmp_path / "runs")
+    runtime = Mock(lib_paths=(), environment=lambda _: {})
+    monkeypatch.setattr(runs, "discover_runtime", lambda: runtime)
+    monkeypatch.setattr(runs, "TclBridge", Mock(return_value=bridge))
+    return bridge
+
+
+@pytest.mark.parametrize("mutation", ["receive-port", "executable-load"])
+def test_native_broadcast_checks_both_receivers_and_executable_rate(docs, tmp_path, mutation):
+    params = {"ports": ["1/1", "1/2", "1/3"], "frame_sizes": [128, 512], "duration_sec": 17,
+              "min_pct": 9, "initial_pct": 41, "max_pct": 83}
+    original = docs / "stage3-4" / "native-2889-broadcast.xml"
+    benchmark_xml.check_broadcast_export(original, params)
+    root = benchmark_xml.xml_root(original)
+    if mutation == "receive-port":
+        stream = root.find("./Project/Port/StreamBlock")
+        stream.remove(stream.find("Relation[@type='ExpectedRx']"))
+        expected_error = "stream RX ports"
+    else:
+        root.find("./Sequencer//BenchmarkThroughputLoadSizeCommand").set("InitalRate", "10")
+        expected_error = "InitalRate"
+    changed = tmp_path / "broadcast.xml"
+    ET.ElementTree(root).write(changed, encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match=expected_error):
+        benchmark_xml.check_broadcast_export(changed, params)
+
+
+@pytest.mark.parametrize("bad_rx", [False, True], ids=["matching-xml", "wrong-rx-port"])
+def test_run_publishes_only_verified_vendor_xml(vendor_bridge, docs, vlan_broadcast, bad_rx):
+    params = Traffic.model_validate(vlan_broadcast).model_dump(mode="json", exclude_none=True)
+    original = docs / "stage2" / "vlan-broadcast.xml"
+
+    def save_vendor_export(script, **_):
+        assert "stage2_traffic" in script
+        (pending,) = runs.RUNS.glob("*/params.json")
+        destination = pending.with_name("pending.xml")
+        assert destination.as_posix() in script
+        if bad_rx:
+            root = ET.fromstring(original.read_bytes().decode("gbk"))
+            root.find(".//StreamBlock/Relation[@type='ExpectedRx']").set("target", "999")
+            ET.ElementTree(root).write(destination, encoding="utf-8", xml_declaration=True)
+        else:
+            destination.write_bytes(original.read_bytes())
+        return "SaveAsXml COMPLETED"
+
+    vendor_bridge.eval.side_effect = save_vendor_export
+    result = runs.run("traffic", "offline-demo", params, "offline")
+    folder = Path(result["directory"])
+    vendor_bridge.close.assert_called_once_with()
+    assert runs.status(result["run_id"]) == result
+    assert runs.status()["active_in_this_service"] == []
+    assert not (folder / "pending.xml").exists()
+    assert result["verdict"] == "NOT_EVALUATED"
+    assert result["rows"] == []
+    assert result["sanity"]["traffic_sent"] is False
+    assert json.loads((folder / "params.json").read_text(encoding="utf-8"))["params"] == params
+    assert "SaveAsXml COMPLETED" in (folder / "run.log").read_text(encoding="utf-8")
+    if bad_rx:
+        assert result["state"] == "error"
+        assert "ExpectedRx port IDs" in result["error"]
+        assert not (folder / "config.xml").exists()
+    else:
+        assert result["state"] == "exported"
+        assert result["sanity"]["xml_fields_verified"] is True
+        assert Path(result["xml"]).read_bytes() == original.read_bytes()
+        traffic_xml.check_export(result["xml"], params)
+
+
+def test_stop_queued_export_and_panic_running_export(vendor_bridge, docs, vlan_broadcast):
+    params = Traffic.model_validate(vlan_broadcast).model_dump(mode="json", exclude_none=True)
+    original = docs / "stage2" / "vlan-broadcast.xml"
+    writing = threading.Event()
+    release = threading.Event()
+
+    def save_vendor_export(*_, **__):
+        (manifest,) = runs.RUNS.glob("*/params.json")
+        manifest.with_name("pending.xml").write_bytes(original.read_bytes())
+        writing.set()
+        assert release.wait(timeout=10), "run did not receive an interrupt"
+        return "SaveAsXml COMPLETED"
+
+    vendor_bridge.eval.side_effect = save_vendor_export
+    vendor_bridge.interrupt.side_effect = release.set
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        try:
+            running = threads.submit(runs.run, "traffic", "offline-demo", params, "offline")
+            assert writing.wait(timeout=5)
+            (running_id,) = runs.status()["active_in_this_service"]
+            assert runs.status(running_id)["state"] == "running"
+            queued = threads.submit(runs.run, "traffic", "offline-demo", params, "offline")
+            deadline = time.monotonic() + 5
+            queued_ids = set()
+            while not queued_ids and time.monotonic() < deadline:
+                queued_ids = set(runs.status()["active_in_this_service"]) - {running_id}
+                time.sleep(0.01)
+            assert len(queued_ids) == 1
+            (queued_id,) = queued_ids
+            assert runs.status(queued_id)["state"] == "queued"
+            queued_receipt = runs.stop(queued_id)
+            assert queued_receipt == queued.result(timeout=5)
+            assert queued_receipt["state"] == "stopped"
+            vendor_bridge.interrupt.assert_not_called()
+            active_receipt = runs.panic()["runs"][0]
+            assert active_receipt == running.result(timeout=5)
+            assert active_receipt["state"] == "stopped"
+        finally:
+            release.set()
+
+    vendor_bridge.eval.assert_called_once()
+    vendor_bridge.close.assert_called_once()
+    assert not list(runs.RUNS.glob("*/*.xml"))
+    assert runs.status()["active_in_this_service"] == []

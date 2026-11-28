@@ -1,0 +1,96 @@
+"""Validate method-specific parameters and planned traffic observations."""
+
+import pytest
+from pydantic import ValidationError
+
+from spirent_mcp.bench_models import RFC2544, RFC2889
+from spirent_mcp.traffic_models import Protocol, Traffic
+
+
+@pytest.mark.parametrize(
+    ("model", "params", "error"),
+    [
+        (RFC2544, {"test_type": "throughput", "search": {"min_pct": 90}}, "search rates"),
+        (RFC2544, {"test_type": "throughput", "loads_pct": [100]}, "loads_pct applies"),
+        (RFC2544, {"test_type": "latency", "ports": ["1/1", "1/1"]}, "distinct"),
+        (RFC2544, {"test_type": "latency", "threshold": {
+            "metric": "throughput_pct", "comparison": "at_least", "value": 90,
+        }}, "Expected threshold metric latency_us"),
+        (RFC2889, {"test_type": "addr_caching", "duration_sec": 1}, "duration_sec applies"),
+        (RFC2889, {"test_type": "addr_learning", "learning_rate": {"max_fps": 10}},
+         "learning rates"),
+    ],
+)
+def test_benchmarks_reject_inconsistent_parameters(model, params, error):
+    with pytest.raises(ValidationError, match=error):
+        model.model_validate({"ports": ["1/1", "1/2"], **params})
+
+
+def test_traffic_retains_silent_port_and_observation_duration(vlan_broadcast):
+    request = Traffic.model_validate({
+        **vlan_broadcast, "ports": ["1/1", "1/2", "1/3"],
+        "expect": {"1/2": "receive", "1/3": "silent"}, "duration_sec": 12,
+    }).model_dump(mode="json", exclude_none=True)
+    assert request["ports"] == ["1/1", "1/2", "1/3"]
+    assert request["streams"][0]["rx_ports"] == ["1/2"]
+    assert request["expect"] == {"1/2": "receive", "1/3": "silent"}
+    assert request["duration_sec"] == 12
+
+
+@pytest.mark.parametrize(
+    ("updates", "error"),
+    [
+        ({"ports": ["1/1", "1/2", "1/3"]}, "each referenced slot/port"),
+        ({"expect": {"1/2": "silent"}}, "conflicts with the stream receiving ports"),
+        ({"ports": ["1/1", "1/2", "1/3"], "expect": {"1/3": "receive"}},
+         "conflicts with the stream receiving ports"),
+        ({"expect": {"1/3": "silent"}}, "each referenced slot/port"),
+    ],
+)
+def test_traffic_rejects_inconsistent_observation_ports(vlan_broadcast, updates, error):
+    with pytest.raises(ValidationError, match=error):
+        Traffic.model_validate({**vlan_broadcast, **updates})
+
+
+@pytest.mark.parametrize(
+    ("updates", "error"),
+    [
+        ({"rate_pps": None}, "exactly one"),
+        ({"rate_bps": 1000}, "exactly one"),
+        ({"rx_ports": ["1/1"]}, "exclude tx_port"),
+        ({"ether_type": "0500"}, "at least 0600"),
+        ({"vlan_id": None, "vlan_user_priority": 1}, "requires vlan_id"),
+        ({"l4_protocol": "udp", "udp_src_port": 100, "udp_dst_port": 200},
+         "udp requires IP"),
+        ({"typographical_error": 1}, "Extra inputs are not permitted"),
+    ],
+)
+def test_traffic_rejects_unusable_stream_fields(vlan_broadcast, updates, error):
+    stream = {**vlan_broadcast["streams"][0], **updates}
+    with pytest.raises(ValidationError, match=error):
+        Traffic.model_validate({**vlan_broadcast, "streams": [stream]})
+
+
+@pytest.mark.parametrize(
+    "protocol",
+    [
+        {"protocol": "bgp", "local_as": 64512, "remote_as": 64513,
+         "local_ip_addr": "192.0.2.2", "remote_ip_addr": "192.0.2.1",
+         "next_hop_ip": "192.0.2.1", "netmask": 24, "local_router_id": "192.0.2.2"},
+        {"protocol": "ospf", "intf_ip_addr": "192.0.2.2", "gateway_ip_addr": "192.0.2.1",
+         "intf_prefix_length": 24, "router_id": "192.0.2.2", "area_id": "0.0.0.0",
+         "network_type": "broadcast"},
+        {"protocol": "dhcp", "mac_addr": "02:00:00:00:00:01", "num_sessions": 4,
+         "request_rate": 5, "release_rate": 5},
+    ],
+    ids=["bgp", "ospf", "dhcp"],
+)
+def test_protocol_discriminator_and_port_scope(protocol):
+    params = {**protocol, "ports": ["1/1"], "port": "1/1"}
+    assert Protocol.model_validate(params).model_dump(mode="json", exclude_none=True) == {
+        **params, "streams": [],
+    }
+    with pytest.raises(ValidationError, match="each referenced slot/port"):
+        Protocol.model_validate({**params, "port": "1/2"})
+    with pytest.raises(ValidationError, match="at least one stream"):
+        Protocol.model_validate({**params, "duration_sec": 10})

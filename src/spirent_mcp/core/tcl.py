@@ -1,9 +1,4 @@
-"""Single implementation for rendering Python values as safe Tcl literals.
-
-Both the native thin backend and the generic toolkit build Tcl fragments from
-validated inputs; keeping the quoting rules here means there is exactly one
-place that decides how a user string is escaped.
-"""
+"""Render validated configuration values as Tcl literals without substitution."""
 from __future__ import annotations
 
 from typing import Any

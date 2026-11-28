@@ -5,7 +5,7 @@ import asyncio
 from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from . import native_plan, runs
 from .bench_models import RFC2544, RFC2889
@@ -18,7 +18,7 @@ Mode = Literal["offline", "live"]
 
 @mcp.tool()
 async def stc_labs(check_runtime: bool = False) -> dict[str, Any]:
-    """List configured labs, logical ports and availability. Optionally load vendor dependencies."""
+    """check_runtime also checks the registered Tcl interpreter and required packages."""
     result = {"labs": runs.labs(), "available_modes": ["offline"]}
     if check_runtime:
         result["runtime"] = await asyncio.to_thread(
@@ -28,7 +28,7 @@ async def stc_labs(check_runtime: bool = False) -> dict[str, Any]:
 
 @mcp.tool()
 async def stc_methods() -> dict[str, Any]:
-    """Describe supported methods and their input schemas, including the broadcast routing rule."""
+    """No parameters."""
     tools = await mcp.list_tools()
     return {"methods": {t.name: t.inputSchema for t in tools if t.name in
                         {"stc_rfc2544", "stc_rfc2889", "stc_traffic", "stc_protocol"}},
@@ -45,43 +45,43 @@ async def export(method, lab, params, mode):
 
 @mcp.tool()
 async def stc_rfc2544(lab: str, params: RFC2544, mode: Mode = "offline") -> dict[str, Any]:
-    """Configure a vendor RFC 2544 benchmark and export its XML."""
+    """lab is a lab ID. params holds the RFC 2544 method and port pair. mode is offline."""
     return await export("rfc2544", lab, params, mode)
 
 
 @mcp.tool()
 async def stc_rfc2889(lab: str, params: RFC2889, mode: Mode = "offline") -> dict[str, Any]:
-    """Configure a vendor RFC 2889 benchmark. See stc_methods for broadcast forwarding rate."""
+    """lab is a lab ID. params holds the RFC 2889 method and port roles. mode is offline."""
     return await export("rfc2889", lab, params, mode)
 
 
 @mcp.tool()
 async def stc_traffic(lab: str, params: Traffic, mode: Mode = "offline") -> dict[str, Any]:
-    """Configure fixed-rate streams, including VLAN and broadcast, on the listed ports."""
+    """lab is a lab ID. params holds streams, ports and receive expectations. mode is offline."""
     return await export("traffic", lab, params, mode)
 
 
 @mcp.tool()
 async def stc_protocol(lab: str, params: Protocol, mode: Mode = "offline") -> dict[str, Any]:
-    """Configure BGP, OSPFv2 or DHCPv4 with optional traffic streams in the same project."""
+    """lab is a lab ID. params holds the protocol, ports and optional streams. mode is offline."""
     return await export("protocol", lab, params, mode)
 
 
 @mcp.tool()
 def stc_status(run_id: str | None = None) -> dict[str, Any]:
-    """List active exports or retrieve a single run's status, files and vendor error."""
+    """run_id identifies one export. Omit it to list active exports in this service."""
     return runs.status(run_id)
 
 
 @mcp.tool()
 async def stc_stop(run_id: str) -> dict[str, Any]:
-    """Cancel one offline export owned by this service and return its observed state."""
+    """run_id identifies the offline export to stop."""
     return await asyncio.to_thread(runs.stop, run_id)
 
 
 @mcp.tool()
 async def stc_panic() -> dict[str, Any]:
-    """Cancel all active offline exports owned by this service."""
+    """No parameters. The stop scope is every active export in this service."""
     return await asyncio.to_thread(runs.panic)
 
 
@@ -99,14 +99,14 @@ class Preview(native_plan.StrictModel):
 class Confirm(native_plan.StrictModel):
     action: Literal["confirm"]
     plan_id: str
-    confirmed_by_user: bool
+    confirmed_by_user: StrictBool
 
 
 @mcp.tool()
 async def stc_api(
     request: Annotated[Lookup | Preview | Confirm, Field(discriminator="action")],
 ) -> dict[str, Any]:
-    """Search vendor types, preview a native offline plan, or export a user-confirmed plan."""
+    """request specifies a catalog query, an offline plan, or its ID and user confirmation."""
     if isinstance(request, Lookup):
         return native_plan.lookup(request.query, request.action == "describe")
     if isinstance(request, Preview):

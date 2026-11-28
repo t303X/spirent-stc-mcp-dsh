@@ -1,24 +1,22 @@
-"""Shared pytest fixtures for the thin v0 Spirent MCP server.
+"""Requests corresponding to committed TestCenter 5.18 exports."""
 
-Every test runs offline: the autouse fixture forces the fake backend, disables
-the port allowlist and hands each test an empty in-memory session registry.
-"""
-import sys
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
 
-from spirent_mcp import server  # noqa: E402  (import after the sys.path tweak)
+@pytest.fixture
+def docs() -> Path:
+    return Path(__file__).resolve().parents[1] / "docs"
 
 
-@pytest.fixture(autouse=True)
-def fake_server_env(monkeypatch):
-    """Force offline config and a clean session registry around every test."""
-    monkeypatch.setattr(server.CONFIG, "backend", "fake")
-    monkeypatch.setattr(server.CONFIG, "port_allowlist", [])
-    server._SESSIONS.clear()
-    yield
-    server._SESSIONS.clear()
+@pytest.fixture
+def vlan_broadcast() -> dict:
+    return {
+        "ports": ["1/1", "1/2"],
+        "streams": [{
+            "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_pps": 10,
+            "mac_src": "02:00:00:00:00:01", "mac_dst": "FF:FF:FF:FF:FF:FF",
+            "vlan_id": 120, "ether_type": "88B5",
+        }],
+    }

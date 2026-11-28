@@ -45,10 +45,91 @@ def targets(node: ET.Element, relation: str) -> list[str]:
     return [r.attrib["target"] for r in node.findall(f"Relation[@type='{relation}']")]
 
 
-def check_export(xml_path: Path, params: dict) -> None:
+def xml_root(xml_path: Path) -> ET.Element:
     raw = xml_path.read_bytes()
     declaration = re.search(rb'encoding\s*=\s*["\']([^"\']+)', raw[:100])
-    root = ET.fromstring(raw.decode(declaration[1].decode("ascii")) if declaration else raw)
+    return ET.fromstring(raw.decode(declaration[1].decode("ascii")) if declaration else raw)
+
+
+def check_broadcast_export(xml_path: Path, params: dict) -> None:
+    """Verify the native broadcast benchmark's executable export and endpoint bindings."""
+    root = xml_root(xml_path)
+    name = "Rfc2889BroadcastFrameForwarding"
+    project = root.find("Project")
+    sequencer = root.find("Sequencer")
+    if project is None or sequencer is None:
+        raise ValueError("Missing project or sequencer in native broadcast export")
+    config = project.find(name + "Config")
+    sequence = sequencer.find(name + "SequencerGroupCommand")
+    command = None if sequence is None else sequence.find(name + "Command")
+    clone = None if command is None else command.find(name + "Config")
+    if config is None or clone is None:
+        raise ValueError("Missing native broadcast configuration or sequencer command")
+    verify(sequencer.attrib["CommandList"].split(), [sequence.attrib["id"]], "broadcast sequence")
+
+    rates = {"RateLowerLimit": params["min_pct"], "RateUpperLimit": params["max_pct"]}
+    for node in (config, clone):
+        verify(node.attrib["FrameSizeIterationMode"], "CUSTOM", "broadcast frame-size mode")
+        number_list(node, "CustomFrameSizeList", params["frame_sizes"])
+        verify(node.attrib["DurationMode"], "SECONDS", "broadcast duration mode")
+        verify(node.attrib["SearchMode"], "BINARY", "broadcast search mode")
+        verify(node.attrib["DisplayLoadUnit"], "PERCENT_LINE_RATE", "broadcast load unit")
+        number_fields(node, {**rates, "RateInitial": params["initial_pct"],
+                             "DurationSeconds": params["duration_sec"]})
+
+    frames = sequence.find(".//BenchmarkIterateFrameSizeCommand")
+    load = sequence.find(".//BenchmarkThroughputLoadSizeCommand")
+    duration = sequence.find(".//SetDurationCommand")
+    if frames is None or load is None or duration is None:
+        raise ValueError("Missing broadcast frame-size, load or duration sequencer step")
+    verify(frames.attrib["FrameSizeType"], "CUSTOM", "sequencer frame-size mode")
+    number_list(frames, "CustomFrameSizeList", params["frame_sizes"])
+    verify(load.attrib["SearchMode"], "BINARY", "sequencer search mode")
+    verify(load.attrib["LoadUnits"], "PERCENT_LINE_RATE", "sequencer load unit")
+    # TestCenter 5.18 serializes the initial rate of this sequencer step as InitalRate.
+    number_fields(load, {**rates, "InitalRate": params["initial_pct"]})
+    verify(duration.attrib["DurationMode"], "SECONDS", "sequencer duration mode")
+    number_fields(duration, {"DurationSeconds": params["duration_sec"]})
+
+    objects = {node.attrib["id"]: node for node in root.iter() if "id" in node.attrib}
+    ports = {"/".join(port.attrib["Location"].rsplit("/", 2)[-2:]): port
+             for port in project.findall("Port")}
+    verify(set(ports), set(params["ports"]), "broadcast port locations")
+    port_ids = []
+    endpoint_ids = []
+    for location in params["ports"]:
+        port = ports[location]
+        (affiliation,) = port.findall("Relation[@type='AffiliationPort']")
+        device_id = affiliation.attrib["source"]
+        device = objects[device_id]
+        verify(device.tag, "EmulatedDevice", f"{location} device")
+        (endpoint,) = device.findall("EthIIIf")
+        port_ids.append(port.attrib["id"])
+        endpoint_ids.append(endpoint.attrib["id"])
+    (group_id,) = targets(config, "TrafficDescriptorGroupBinding")
+    (descriptor,) = objects[group_id].findall("TrafficDescriptor")
+    verify(descriptor.attrib["TrafficPattern"], "BROADCAST", "broadcast traffic pattern")
+    verify(targets(descriptor, "SrcBinding"), endpoint_ids[:1], "broadcast TX interface")
+    verify(sorted(targets(descriptor, "DstBinding")), sorted(endpoint_ids[1:]),
+           "broadcast RX interfaces")
+    (stream_id,) = command.attrib["StreamBlockList"].split()
+    verify(targets(descriptor, "StreamBlockBinding"), [stream_id], "broadcast stream binding")
+    stream = objects[stream_id]
+    verify(stream.tag, "StreamBlock", "broadcast stream object")
+    children = [(port, child) for port in project.findall("Port")
+                for child in port.findall("StreamBlock")
+                if targets(child, "AffiliationStreamBlock") == [stream_id]]
+    verify({port.attrib["id"] for port, _ in children}, {port_ids[0]}, "broadcast source port")
+    for block in [stream, *(child for _, child in children)]:
+        verify(targets(block, "SrcBinding"), endpoint_ids[:1], "stream TX interface")
+        verify(sorted(targets(block, "ExpectedRx")), sorted(port_ids[1:]), "stream RX ports")
+        frame = ET.fromstring(block.attrib["FrameConfig"])
+        dst = frame.findtext("./config/pdus/pdu[@pdu='ethernet:EthernetII']/dstMac", default="")
+        verify(dst.lower(), "ff:ff:ff:ff:ff:ff", "stream broadcast destination MAC")
+
+
+def check_export(xml_path: Path, params: dict) -> None:
+    root = xml_root(xml_path)
     project = root.find("Project")
     kind = params["test_type"]
     name = CONFIGS[kind]
@@ -56,6 +137,12 @@ def check_export(xml_path: Path, params: dict) -> None:
     command = root.find(f".//{name}Command[{name}Config]")
     if config is None or command is None:
         raise ValueError(f"Missing {name} configuration or sequencer command")
+
+    if kind == "throughput":
+        group_path = "./Sequencer/Rfc2544ThroughputSequencerGroupCommand"
+        (iteration,) = root.findall(group_path + "//BenchmarkIterateFrameSizeCommand")
+        verify(iteration.attrib["FrameSizeType"], "CUSTOM", "throughput sequencer frame-size mode")
+        number_list(iteration, "CustomFrameSizeList", params["frame_sizes"])
 
     objects = {node.attrib["id"]: node for node in root.iter() if "id" in node.attrib}
     by_location = {
@@ -69,6 +156,8 @@ def check_export(xml_path: Path, params: dict) -> None:
     descriptor = group.find("TrafficDescriptor")
     clone = command.find(name + "Config")
     for test_config in (config, clone):
+        if kind == "throughput":
+            number_fields(test_config, {"AcceptableFrameLoss": 0})
         verify(test_config.attrib["FrameSizeIterationMode"], "CUSTOM", "frame-size mode")
         number_list(test_config, "CustomFrameSizeList", params["frame_sizes"])
         number_fields(test_config, {"NumOfTrials": params["trials"]})

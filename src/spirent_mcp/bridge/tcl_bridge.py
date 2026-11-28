@@ -59,14 +59,11 @@ class TclBridge:
         threading.Thread(target=self._drain_stderr, daemon=True).start()
         if not self._hello.wait(self.boot_timeout):
             self.kill()
-            raise MCPError("E_TCL_TIMEOUT", "tclsh boot timeout",
-                           stage="bridge", state_changed="unknown",
-                           window_impact="full")
+            raise MCPError("E_TCL_TIMEOUT", "tclsh boot timeout")
         line = self._hello_line or ""
         if not line.startswith("HELLO 1"):
             self.kill()
-            raise MCPError("E_TCL_BOOT", f"tclsh boot failed: {line}",
-                           stage="bridge", raw=line, window_impact="full")
+            raise MCPError("E_TCL_BOOT", f"tclsh boot failed: {line}", raw=line)
         return line
 
     def _reader(self) -> None:
@@ -91,9 +88,7 @@ class TclBridge:
                 continue
             self._dispatch(chunk)
         self._dead.set()
-        self._fail_all(MCPError("E_TCL_DIED", "tclsh exited", stage="bridge",
-                                retryable=True, state_changed="unknown",
-                                window_impact="full"))
+        self._fail_all(MCPError("E_TCL_DIED", "tclsh exited"))
 
     def _dispatch(self, data: bytes) -> None:
         for resp in self._parser.feed(data):
@@ -127,7 +122,7 @@ class TclBridge:
         proc = self._proc
         if proc is None or proc.poll() is not None:
             if not start_if_needed:
-                raise MCPError("E_TCL_DIED", "Session is closed", stage="bridge")
+                raise MCPError("E_TCL_DIED", "Session is closed")
             self._proc = None
             self.start()
             proc = self._proc
@@ -142,33 +137,25 @@ class TclBridge:
             proc.stdin.flush()  # type: ignore[union-attr]
         except AttributeError as exc:
             self.kill()
-            raise MCPError("E_TCL_DIED", "tclsh pipe closed during write",
-                           stage="bridge", retryable=True,
-                           state_changed="unknown",
-                           window_impact="full") from exc
+            raise MCPError("E_TCL_DIED", "tclsh pipe closed during write") from exc
         except (BrokenPipeError, OSError) as exc:
-            self._fail_all(MCPError("E_TCL_DIED", f"write failed: {exc}", stage="bridge"))
+            self._fail_all(MCPError("E_TCL_DIED", f"write failed: {exc}"))
             self.kill()
-            raise MCPError("E_TCL_DIED", "tclsh pipe broken", stage="bridge",
-                           retryable=True, state_changed="unknown",
-                           window_impact="full") from exc
+            raise MCPError("E_TCL_DIED", "tclsh pipe broken") from exc
         try:
             item = q.get(timeout=timeout_s)
         except queue.Empty:
             with self._lock:
                 self._queues.pop(seq, None)
             self.kill()
-            raise MCPError("E_TCL_TIMEOUT", f"tcl command timed out after {timeout_s}s",
-                           stage="bridge", retryable=True,
-                           state_changed="unknown", window_impact="full") from None
+            raise MCPError("E_TCL_TIMEOUT", f"tcl command timed out after {timeout_s}s") from None
         if isinstance(item, MCPError):
             raise item
         resp: Response = item
         text = resp.body.decode("utf-8", "replace")
         if not resp.ok:
             raise MCPError("E_TCL_ERROR", text.splitlines()[0][:300] if text else "tcl error",
-                           stage="bridge", raw=text, retryable=False,
-                           state_changed="unknown")
+                           raw=text)
         return text
 
     def kill(self) -> None:

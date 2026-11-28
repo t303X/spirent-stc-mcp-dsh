@@ -18,9 +18,12 @@ proc stage2_native {params ports} {
             -FrameSizeList [dict get $params frame_sizes] -Duration [dict get $params duration_sec] \
             -DurationMode SECONDS -SearchMode BINARY -RateLowerLimit [dict get $params min_pct] \
             -RateInitial [dict get $params initial_pct] -RateUpperLimit [dict get $params max_pct]]
-        set sequencer [stc::get $project -children-Sequencer]
-        if {[dict get $setup -State] ne "COMPLETED" || ![stc::get $project -children-Rfc2889BroadcastFrameForwardingConfig] ||
-            ![stc::get $sequencer -children]} {error "Broadcast benchmark setup incomplete: $setup"}
+        set sequencer [stc::get system1 -children-Sequencer]
+        if {[dict get $setup -State] ne "COMPLETED" ||
+            [llength [stc::get $project -children-Rfc2889BroadcastFrameForwardingConfig]] != 1 ||
+            [llength $sequencer] != 1 || ![llength [stc::get $sequencer -CommandList]]} {
+            error "Broadcast benchmark setup incomplete: $setup"
+        }
         return $setup
     }
     set aliases [dict create project $project]
