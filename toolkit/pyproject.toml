@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stc-toolkit"
+version = "0.1.0"
+description = "Catalog-driven generic TestCenter object-model MCP server"
+requires-python = ">=3.10"
+# spirent-stc-mcp provides the Tcl bridge, config and error envelope; install it
+# from the repository root (`pip install -e .`) before installing this package.
+dependencies = ["mcp[cli]>=1.30,<2", "spirent-stc-mcp>=0.1.0"]
+
+[project.scripts]
+stc-toolkit = "stc_toolkit.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

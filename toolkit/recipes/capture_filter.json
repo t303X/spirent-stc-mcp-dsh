@@ -1,0 +1,86 @@
+{
+  "name": "capture_filter",
+  "title": "带过滤条件的抓包（Capture + CaptureFilter）",
+  "tags": ["capture", "pcap", "filter", "debug"],
+  "summary": "在 RX 端口抓包并按条件过滤后保存 PCAP。基础抓包已由 thin 工具的 stc_start(capture_ports=…) 支持；本配方用于需要过滤/指定缓冲模式的高级场景。",
+  "requires": ["已连接机箱", "已 attach 的 RX 端口"],
+  "verified_against": ["SampleScripts/Anatomy.tcl", "SampleScripts/VlanTaggedFrames.tcl"],
+  "preconditions": [
+    "capture 对象随端口自动创建：stc_api_get(port, ['children-capture'])",
+    "过滤器属性名随版本变化，先 stc_api_help('Capture') 和 stc_api_help('CaptureFilter')"
+  ],
+  "steps": [
+    {
+      "n": 1,
+      "tool": "stc_api_get",
+      "args": {"handle": "<rxPortHandle>", "attrs": ["children-capture"]},
+      "expect": "返回 capture handle",
+      "note": "不需要 create capture"
+    },
+    {
+      "n": 2,
+      "tool": "stc_api_config",
+      "args": {"handle": "<capture handle>",
+               "attrs": {"mode": "REGULAR_MODE", "srcMode": "TX_RX_MODE",
+                         "BufferMode": "WRAP"}},
+      "expect": "ok=true",
+      "note": "WRAP=环形缓冲；STOP_ON_FULL=抓满即停。缓冲区大小用 stc_api_help('Capture') 查"
+    },
+    {
+      "n": 3,
+      "tool": "stc_api_create",
+      "args": {"object_type": "CaptureFilter", "parent": "<capture handle>",
+               "attrs": {"Name": "f1"}},
+      "expect": "返回 filter handle",
+      "note": "过滤表达式属性（如 DA/SA/Pattern/Offset）先用 help 查；不同版本字段不同"
+    },
+    {
+      "n": 4,
+      "tool": "stc_api_apply",
+      "args": {},
+      "expect": "applied=true",
+      "note": "过滤器配置后必须 apply"
+    },
+    {
+      "n": 5,
+      "tool": "stc_api_perform",
+      "args": {"command": "CaptureStart",
+               "attrs": {"CaptureProxyId": "<capture handle>"}},
+      "expect": "capture 进入 RUNNING",
+      "note": "与流量 start 的先后顺序：先 CaptureStart 再 GeneratorStart"
+    },
+    {
+      "n": 6,
+      "tool": "stc_api_perform",
+      "args": {"command": "CaptureStop",
+               "attrs": {"CaptureProxyId": "<capture handle>"}},
+      "expect": "capture 停止",
+      "note": "停流后再 CaptureStop，避免丢尾部帧"
+    },
+    {
+      "n": 7,
+      "tool": "stc_api_perform",
+      "args": {"command": "CaptureDataSave",
+               "attrs": {"CaptureProxyId": "<capture handle>",
+                         "FileName": "<output 目录下的 .pcap 路径>",
+                         "FileNameFormat": "PCAP", "IsScap": false}},
+      "expect": "PCAP 文件写入 output/ 目录",
+      "note": "绝对路径必须在 output/ 下，否则 E_API_PATH_DENIED"
+    },
+    {
+      "n": 8,
+      "tool": "stc_api_get",
+      "args": {"handle": "<capture handle>", "attrs": ["PktCount", "PktSavedCount"]},
+      "expect": "返回抓到/保存的包数",
+      "note": "把包数写进证据，避免只有文件没有计数"
+    }
+  ],
+  "warnings": [
+    "CaptureFilter 的属性名和可用值必须用 help 确认；本配方只保证调用顺序",
+    "抓包需要真机；离线用 dry_run 检查 Tcl"
+  ],
+  "failure_hints": [
+    {"error": "E_API_PATH_DENIED", "hint": "FileName 改成 output/ 下的路径"},
+    {"error": "E_API_UNKNOWN_ATTRIBUTE", "hint": "先 stc_api_help('Capture') / ('CaptureFilter')"}
+  ]
+}

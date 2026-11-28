@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+output/
+*.egg-info/
+# third-party course reference materials (large binaries, not ours to publish)
+参考资料/
+
+# local subagent/agent run workspaces (generated evidence, not source)
+agent_runs/

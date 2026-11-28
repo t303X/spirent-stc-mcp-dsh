@@ -1,0 +1,46 @@
+{
+  "name": "bgp_ipv4_route_block",
+  "kind": "hlt",
+  "revision": 1,
+  "title": "IPv4 BGP 邻接与本地路由块配置",
+  "summary": "在一个仪表端口配置一个 BGP 邻居和一条本地 IPv4 /32 路由，测量仪表侧邻接状态。DUT 路由接收、安装和转发需独立测量。",
+  "tags": ["bgp", "ipv4", "邻接", "路由块", "route", "block"],
+  "source": "https://github.com/Viavi-TestCenter/stc-automation-sample-scripts/blob/e32c101589b19de24ca3a1397c73aea2c0e493bd/hltapi-tcl/HLTAPI_ScaleBGP.tcl#L291-L387",
+  "coverage": {
+    "protocols": ["bgp"],
+    "address_family": "ipv4",
+    "metrics": ["adjacency"],
+    "topology": "single_port"
+  },
+  "steps": [
+    {
+      "id": "config",
+      "command": "emulation_bgp_config",
+      "attrs": {"mode": "enable", "ipv4_unicast_nlri": 1, "active_connect_enable": 1, "ip_version": 4, "count": 1},
+      "parameters": {
+        "local_ip_addr": {"type": "str", "format": "ipv4"},
+        "remote_ip_addr": {"type": "str", "format": "ipv4"},
+        "next_hop_ip": {"type": "str", "format": "ipv4"},
+        "local_router_id": {"type": "str", "format": "ipv4"},
+        "local_as": {"type": "int", "min": 1, "max": 65534},
+        "remote_as": {"type": "int", "min": 1, "max": 65534},
+        "netmask": {"type": "int", "min": 1, "max": 32}
+      },
+      "handle_field": "handles"
+    },
+    {
+      "id": "route_block",
+      "command": "emulation_bgp_route_config",
+      "handle_refs": {"handle": "config"},
+      "attrs": {"mode": "add", "ip_version": 4, "num_routes": 1, "prefix_step": 1, "netmask": "255.255.255.255", "next_hop_ip_version": 4, "next_hop_set_mode": "manual"},
+      "parameters": {
+        "prefix": {"type": "str", "format": "ipv4"},
+        "next_hop": {"type": "str", "format": "ipv4"}
+      },
+      "handle_field": "handles"
+    },
+    {"id": "start", "command": "emulation_bgp_control", "attrs": {"mode": "start"}},
+    {"id": "stop", "command": "emulation_bgp_control", "attrs": {"mode": "stop"}},
+    {"id": "state", "object_type": "BgpRouterConfig", "field": "V4RouterState"}
+  ]
+}

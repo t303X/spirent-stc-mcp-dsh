@@ -1,0 +1,30 @@
+{
+  "name": "@local/stc-orchestrator-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TestCenter 的 DSH 聊天回执和技能",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

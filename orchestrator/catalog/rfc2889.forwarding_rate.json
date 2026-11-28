@@ -1,0 +1,122 @@
+{
+  "schema_version": "0.1.0",
+  "method_id": "rfc2889.forwarding_rate",
+  "title": "RFC 2889 §5.1.4.2 Forwarding Rate（多负载点下的转发速率）",
+  "test_type": "forwarding_rate",
+  "feasibility": "supported",
+  "rfc": {
+    "number": 2889,
+    "section": "5.1.4.2",
+    "coverage": "两口转发测量。FR 和 FRMOL 对应 §5.1.4.2，MFR 另参考 §5.6。报告范围限实际观察到的方向及负载。",
+    "title": "Benchmarking Methodology for LAN Switching Devices",
+    "source_url": "https://www.rfc-editor.org/rfc/rfc2889.txt",
+    "html_anchor": "https://www.rfc-editor.org/rfc/rfc2889.html#section-5.1.4.2",
+    "status": "Informational",
+    "revision_chain": [
+      {
+        "rfc": "RFC2285",
+        "relation": "refines",
+        "effect": "提供 Iload/Oload/MOL/FR/FRMOL/MFR 术语"
+      }
+    ]
+  },
+  "dut": {
+    "type": "switch",
+    "ports_min": 2,
+    "topology": "two_port",
+    "note": "使用两端口测试。MFR 按 §5.6；双向提供负载时各端口等配置独立流。"
+  },
+  "preconditions": [
+    "端口已 discover 并 reserve，tx/rx 端口明确",
+    "配置负载来自用例和方法卡。MFR 需要显式 FPS 步长。",
+    "仪表的预期目的口流计数和硬件发送时长用于实测 fps"
+  ],
+  "procedure_steps": [
+    {
+      "id": "S1",
+      "phase": "setup",
+      "action": "建立流：每端口向对端发流，帧长按参数表"
+    },
+    {
+      "id": "S2",
+      "phase": "transmit",
+      "action": "按负载点依次发流：stc_apply → stc_start(duration_sec) → 等时长"
+    },
+    {
+      "id": "S3",
+      "phase": "measure",
+      "action": "每个负载点读 stc_stats：流级 tx/rx/loss + 逐端口计数"
+    },
+    {
+      "id": "S4",
+      "phase": "stop",
+      "action": "stc_stop 必须观测到 Generator.State=STOPPED"
+    },
+    {
+      "id": "S5",
+      "phase": "report",
+      "action": "报告每个负载点的实测转发速率（rx_fps）与丢帧，并同时给出 Oload"
+    }
+  ],
+  "parameters": {
+    "frame_sizes_bytes": [64, 128, 256, 512, 1024, 1280, 1518],
+    "trial_duration_sec": 30,
+    "load_points_pct": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+    "port_count": 2,
+    "topology": "two_port"
+  },
+  "search_algorithm": {
+    "kind": "sweep",
+    "objective": "在每个提供负载点测一次转发速率",
+    "variable": "load_pct",
+    "load_points": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+    "reference": {
+      "source": "industry_convention",
+      "note": "RFC2889 只定义测量方法，不规定负载点；10% 步进是业界常用做法，可由方法卡参数覆盖。"
+    }
+  },
+  "pass_criteria": [
+    {
+      "metric": "stop_and_measurement",
+      "operator": "eq",
+      "value": "complete",
+      "expression": "stop confirmed; required measurements complete",
+      "note": "报告配置负载、实测 Oload、FR 和丢包。产品验收使用需求明确的阈值；MFR 以零丢包吞吐为扫描起点。"
+    }
+  ],
+  "required_mcp_calls": [
+    {"order": 1, "tool": "stc_env", "purpose": "确认 backend（fake/native）"},
+    {"order": 2, "tool": "stc_discover", "purpose": "发现机箱端口"},
+    {"order": 3, "tool": "stc_reserve", "purpose": "预留 tx/rx 端口"},
+    {"order": 4, "tool": "stc_apply", "purpose": "按负载点下发 flow"},
+    {"order": 5, "tool": "stc_start", "purpose": "按 trial_duration_sec 发流"},
+    {"order": 6, "tool": "stc_stats", "purpose": "读流级 tx/rx/loss 与 per_port 计数"},
+    {"order": 7, "tool": "stc_stop", "purpose": "停流并要求 confirmed"},
+    {"order": 8, "tool": "stc_reserve", "purpose": "释放端口（action=release）"}
+  ],
+  "warnings": [
+    "native 后端受真机验证闸门约束（output/native_verification.json）",
+    "结果仅覆盖所列两端口和实际流量方向；未接仪表端口的泛洪无法观察",
+    "fake 后端只验证编排链路（DRY-RUN），不代表真机转发性能"
+  ],
+  "provenance": {
+    "extracted_by": "manual+offline",
+    "source_url": "https://www.rfc-editor.org/rfc/rfc2889.txt",
+    "confidence": 0.9,
+    "errata_applied": [],
+    "reviewed_by": "pending"
+  },
+  "execution": {
+    "rate_key": "rate_pct",
+    "rate_min": 100.0,
+    "rate_max": 100.0,
+    "tolerance_pct": 1.0,
+    "max_rounds": 1,
+    "frame_sizes_bytes": [64, 128, 256, 512, 1024, 1280, 1518],
+    "trial_duration_sec": 30.0,
+    "loss_threshold_pct": 0.0,
+    "search_kind": "sweep",
+    "warmup_sec": 1.0,
+    "load_points": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+  }
+}

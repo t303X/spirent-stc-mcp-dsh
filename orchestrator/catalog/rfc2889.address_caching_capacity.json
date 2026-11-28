@@ -1,0 +1,138 @@
+{
+  "schema_version": "0.1.0",
+  "method_id": "rfc2889.address_caching_capacity",
+  "title": "RFC 2889 §5.7 Address Caching Capacity（三端口二分）",
+  "test_type": "address_caching_capacity",
+  "rfc": {
+    "number": 2889,
+    "section": "5.7",
+    "coverage": "通过厂商三口配方测地址缓存容量。需现场核实学习和老化时序、监测口计数及地址单位。",
+    "title": "Benchmarking Methodology for LAN Switching Devices",
+    "source_url": "https://www.rfc-editor.org/rfc/rfc2889.txt",
+    "html_anchor": "https://www.rfc-editor.org/rfc/rfc2889.html#section-5.7",
+    "status": "Informational",
+    "revision_chain": []
+  },
+  "dut": {
+    "type": "switch",
+    "ports_min": 3,
+    "topology": "three_port"
+  },
+  "preconditions": [
+    "Learning / Test / Monitoring 三端口拓扑",
+    "每轮开始前必须 PAUSE(AGE) 等待表项老化，保证状态确定"
+  ],
+  "procedure_steps": [
+    {
+      "id": "S1",
+      "phase": "setup",
+      "action": "初始化 LOW=0、HIGH=MAX、N 取初值"
+    },
+    {
+      "id": "S2",
+      "phase": "learn",
+      "action": "等待老化时间 PAUSE(AGE)",
+      "wait_after_sec": 0
+    },
+    {
+      "id": "S3",
+      "phase": "learn",
+      "action": "从 Learning 口学习 N 个地址"
+    },
+    {
+      "id": "S4",
+      "phase": "transmit",
+      "action": "从 Test 口向这 N 个地址各发一帧"
+    },
+    {
+      "id": "S5",
+      "phase": "measure",
+      "action": "统计 Monitoring 口与 Learning 口的收帧数"
+    },
+    {
+      "id": "S6",
+      "phase": "verdict",
+      "action": "若 Monitoring 口收帧不为 0 或 Learning 口收帧少于 Test 口发帧，则 HIGH=N，否则 LOW=N"
+    },
+    {
+      "id": "S7",
+      "phase": "verdict",
+      "action": "N = LOW + (HIGH - LOW) / 2，重复直到 HIGH - LOW < 2"
+    }
+  ],
+  "parameters": {
+    "port_count": 3,
+    "topology": "three_port",
+    "frame_size_bytes": 64,
+    "repetitions": 1,
+    "learn_rate_unit": "fps",
+    "conditioning": "固定厂商序列配置学习速率及老化时间；验证帧负载由仪表序列产生。"
+  },
+  "search_algorithm": {
+    "kind": "binary",
+    "objective": "求不泛洪且全部正确转发的最大地址数",
+    "variable": "addresses_learned",
+    "bounds": {
+      "low": 0,
+      "high": 65536,
+      "unit": "addresses"
+    },
+    "start": 65536,
+    "resolution": {
+      "value": 1,
+      "unit": "addresses"
+    },
+    "on_pass": "LOW = N",
+    "on_fail": "HIGH = N",
+    "stop_conditions": {
+      "min_span": 1,
+      "max_iterations": 20
+    },
+    "reference": {
+      "source": "rfc",
+      "citation": "RFC 2889 §5.7 伪代码：N := LOW + (HIGH - LOW)/2，至 HIGH - LOW < 2"
+    }
+  },
+  "pass_criteria": [
+    {
+      "metric": "monitoring_port_frames",
+      "operator": "eq",
+      "value": 0,
+      "expression": "frames_on_monitoring_port == 0",
+      "note": "Monitoring 口收到任何帧即说明发生了泛洪"
+    },
+    {
+      "metric": "ratio_rx_tx",
+      "operator": "eq",
+      "value": 1,
+      "expression": "frames_on_learning_port == frames_sent_from_test_port",
+      "note": "全部正确转发，无未命中"
+    }
+  ],
+  "required_mcp_calls": [
+    {
+      "order": 1,
+      "tool": "stc_orch_prepare",
+      "purpose": "由用例生成三角色端口和明确的地址缓存序列参数"
+    },
+    {
+      "order": 2,
+      "tool": "stc_orch_run",
+      "purpose": "经内部 HLT 配方运行固定 vendor_rfc2889_address_caching_capacity 序列，读取当前结果并确认停流与释放"
+    }
+  ],
+  "feasibility": "partial",
+  "warnings": [
+    "本卡的原生 thin 执行仍为 partial；普通编排入口将匹配需求路由到固定的 vendor_rfc2889_address_caching_capacity。",
+    "配方仅覆盖同一个无标签广播域的测试口、学习口和监视口；独立验证帧负载、VLAN 或自定义报文地址暂未覆盖。",
+    "须通过 5.18 专用现场验证，校准设备与端口角色、老化/学习时序、实际地址口径及结果列。"
+  ],
+  "provenance": {
+    "extracted_by": "hybrid",
+    "extracted_at": "2026-11-12T00:00:00Z",
+    "source_url": "https://www.rfc-editor.org/rfc/rfc2889.txt",
+    "confidence": 0.88,
+    "errata_applied": [],
+    "reviewed_by": "pending"
+  }
+}

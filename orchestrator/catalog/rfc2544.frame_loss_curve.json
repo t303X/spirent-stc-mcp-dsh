@@ -1,0 +1,80 @@
+{
+  "schema_version": "0.1.0",
+  "method_id": "rfc2544.frame_loss_curve",
+  "title": "RFC2544 递减负载丢帧率曲线",
+  "test_type": "frame_loss_curve",
+  "rfc": {
+    "number": 2544,
+    "section": "26.3",
+    "coverage": "逐档降低负载并记录丢帧率，检查连续零丢包的结束条件。缩短试验时长时按工程测量报告。",
+    "title": "Benchmarking Methodology for Network Interconnect Devices",
+    "source_url": "https://www.rfc-editor.org/rfc/rfc2544.txt",
+    "html_anchor": "https://www.rfc-editor.org/rfc/rfc2544.html#section-26.3",
+    "status": "Informational"
+  },
+  "preconditions": [
+    "DUT 处于隔离实验室，链路没有其它业务流量（RFC 6815）",
+    "确认仪表端口配置、介质线速和帧长的对应关系"
+  ],
+  "procedure_steps": [
+    {"id": "S1", "phase": "measure", "action": "每个帧长由 100% 配置负载开始",
+     "detail": "每轮确认停流，按目标口有效收发计数计算丢帧率"},
+    {"id": "S2", "phase": "measure", "action": "每轮递减 10 个百分点",
+     "detail": "连续两档均为零丢帧时完成该帧长；到 10% 仍未满足则保存部分曲线"},
+    {"id": "S3", "phase": "report", "action": "记录实测到的负载点及终止原因",
+     "detail": "丢帧率为 (发送帧数 - 目标口收到的有效帧数) / 发送帧数 × 100，分方向记录"}
+  ],
+  "parameters": {
+    "frame_sizes_bytes": [64, 128, 256, 512, 1024, 1280, 1518],
+    "trial_duration_sec": 60,
+    "repetitions": 1,
+    "port_count": 2,
+    "topology": "two_port"
+  },
+  "search_algorithm": {
+    "kind": "sweep",
+    "objective": "测量不同配置提供负载下的丢帧率",
+    "variable": "offered_rate",
+    "bounds": {"low": 10, "high": 100, "unit": "pct_of_max_rate"},
+    "start": 100,
+    "stop_conditions": {"consecutive_zero_loss": 2, "max_iterations": 10},
+    "reference": {"source": "rfc", "citation": "RFC 2544 §26.3"}
+  },
+  "pass_criteria": [
+    {"metric": "measurement_complete", "operator": "eq", "value": true,
+     "expression": "每个帧长达到连续两档零丢帧，停流和计数证据有效",
+     "note": "产品验收仅使用需求提供的阈值，曲线中可有非零丢帧点。"}
+  ],
+  "required_mcp_calls": [
+    {"order": 1, "tool": "stc_env", "purpose": "确认后端和版本"},
+    {"order": 2, "tool": "stc_discover", "purpose": "发现机箱端口"},
+    {"order": 3, "tool": "stc_reserve", "purpose": "预留端口"},
+    {"order": 4, "tool": "stc_apply", "purpose": "逐档设置负载和流"},
+    {"order": 5, "tool": "stc_start", "purpose": "按单轮时长发流"},
+    {"order": 6, "tool": "stc_stop", "purpose": "确认 STOPPED"},
+    {"order": 7, "tool": "stc_stats", "purpose": "读取停流后的目的口逐流计数"},
+    {"order": 8, "tool": "stc_panic", "purpose": "异常时急停"}
+  ],
+  "warnings": [
+    "实现 RFC2544 §26.3 的降载与终止过程。平台、测试拓扑和完整 RFC 条件待现场核对。",
+    "fake 仅用于验证编排与报告逻辑。"
+  ],
+  "feasibility": "supported",
+  "provenance": {
+    "extracted_by": "manual+offline",
+    "source_url": "https://www.rfc-editor.org/rfc/rfc2544.txt"
+  },
+  "execution": {
+    "rate_key": "rate_pct",
+    "rate_min": 100,
+    "rate_max": 100,
+    "tolerance_pct": 10,
+    "max_rounds": 10,
+    "frame_sizes_bytes": [64, 128, 256, 512, 1024, 1280, 1518],
+    "trial_duration_sec": 60,
+    "loss_threshold_pct": 0,
+    "warmup_sec": 1,
+    "search_kind": "sweep",
+    "load_points": [100, 90, 80, 70, 60, 50, 40, 30, 20, 10]
+  }
+}

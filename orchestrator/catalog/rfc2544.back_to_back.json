@@ -1,0 +1,234 @@
+{
+  "schema_version": "1.0",
+  "method_id": "rfc2544.back_to_back",
+  "title": "工程突发容量（最大无丢包帧数）",
+  "test_type": "back_to_back",
+  "rfc": {
+    "number": 2544,
+    "section": "26.4",
+    "coverage": "测单突发容量，可作重复搜索。RFC 9004 更新了 §26.4，完整前置吞吐、实际帧间隔和接收后的等待仍待验证。",
+    "update_url": "https://www.rfc-editor.org/rfc/rfc9004.html",
+    "title": "Back-to-Back Frames",
+    "source_url": "https://www.rfc-editor.org/rfc/rfc2544",
+    "html_anchor": "https://www.rfc-editor.org/rfc/rfc2544.html#section-26.4",
+    "status": "Informational",
+    "revision_chain": [
+      "RFC 6201 §4 updates RFC 2544",
+      "RFC 6815 updates RFC 2544",
+      "RFC 9004 §6 updates RFC 2544"
+    ]
+  },
+  "dut": {
+    "type": "router",
+    "ports_min": 2,
+    "topology": "two_port"
+  },
+  "preconditions": [
+    "参与测量的测试仪端口已接至隔离 DUT 并可预约",
+    "native 已验证突发与方向映射；双向突发需要独立验证"
+  ],
+  "procedure_steps": [
+    {
+      "id": "S1",
+      "phase": "setup",
+      "action": "建立拓扑并下发固定速率的流",
+      "detail": "测试负载为用例所列配置速率"
+    },
+    {
+      "id": "S2",
+      "phase": "burst",
+      "action": "以指定帧数发一个突发",
+      "detail": "发流回执后等待配置观察窗与排空余量"
+    },
+    {
+      "id": "S3",
+      "phase": "measure",
+      "action": "停流并读取最终签名流计数",
+      "detail": "要求 STOPPED 且每个流发送帧数等于所请求的突发帧数"
+    },
+    {
+      "id": "S4",
+      "phase": "search",
+      "action": "二分搜索最大无丢包突发",
+      "detail": "搜索到 1 帧分辨率或轮次上限后复测工作点"
+    }
+  ],
+  "parameters": {
+    "frame_sizes_bytes": [
+      64,
+      128,
+      256,
+      512,
+      1024,
+      1280,
+      1518
+    ],
+    "trial_duration_sec": 10,
+    "repetitions": 1,
+    "load": {
+      "mode": "rate_pct",
+      "value": 100,
+      "unit": "pct_of_max_rate"
+    },
+    "burst_length_unit": "frames",
+    "burst_length_max": 1000,
+    "port_count": 2,
+    "topology": "two_port"
+  },
+  "search_algorithm": {
+    "kind": "binary",
+    "variable": "burst_length",
+    "bounds": {
+      "low": 1,
+      "high": 1000,
+      "unit": "frames"
+    },
+    "start": 1000,
+    "resolution": {
+      "value": 1,
+      "unit": "frame"
+    },
+    "on_pass": "raise_lower_bound",
+    "on_fail": "lower_upper_bound",
+    "stop_conditions": {
+      "max_iterations": 12,
+      "min_span": 1
+    },
+    "reference": {
+      "source": "rfc",
+      "citation": "RFC 2544 §26.4 Back-to-Back Frames"
+    }
+  },
+  "pass_criteria": [
+    {
+      "metric": "loss_frames",
+      "operator": "eq",
+      "value": 0,
+      "expression": "loss_frames == 0",
+      "note": "选定复测同样符合计数口径的零丢包突发帧数。"
+    }
+  ],
+  "required_mcp_calls": [
+    {
+      "order": 1,
+      "tool": "stc_env",
+      "purpose": "确认 backend/tclsh 可用",
+      "args_template": {},
+      "gate": "native_ready 为 true 才可做真机结论"
+    },
+    {
+      "order": 2,
+      "tool": "stc_discover",
+      "purpose": "连接机箱并获取端口/许可",
+      "args_template": {
+        "chassis": "<chassis>"
+      },
+      "gate": "返回 session_id"
+    },
+    {
+      "order": 3,
+      "tool": "stc_reserve",
+      "purpose": "预留 TX/RX 端口",
+      "args_template": {
+        "session_id": "<session_id>",
+        "ports": [
+          "<tx_port>",
+          "<rx_port>"
+        ]
+      },
+      "gate": "state=RESERVED"
+    },
+    {
+      "order": 4,
+      "tool": "stc_apply",
+      "purpose": "下发固定速率的流",
+      "args_template": {
+        "session_id": "<session_id>",
+        "flows": "<flows>"
+      },
+      "gate": "status=APPLIED"
+    },
+    {
+      "order": 5,
+      "tool": "stc_start",
+      "purpose": "按突发帧数发送",
+      "args_template": {
+        "traffic_id": "<traffic_id>",
+        "duration_sec": "<duration>",
+        "burst_size": "<N>"
+      },
+      "loop": {
+        "over": "burst_search"
+      },
+      "gate": "native 需验证 BURSTS 配置和请求帧数"
+    },
+    {
+      "order": 6,
+      "tool": "stc_stats",
+      "purpose": "读取突发 tx/rx 计数",
+      "args_template": {
+        "traffic_id": "<traffic_id>"
+      },
+      "gate": "generator_state=STOPPED"
+    },
+    {
+      "order": 7,
+      "tool": "stc_stop",
+      "purpose": "确认停止并收尾",
+      "args_template": {
+        "traffic_id": "<traffic_id>"
+      },
+      "gate": "stopped=confirmed"
+    },
+    {
+      "order": 8,
+      "tool": "stc_reserve",
+      "purpose": "释放端口",
+      "args_template": {
+        "session_id": "<session_id>",
+        "ports": [
+          "<tx_port>",
+          "<rx_port>"
+        ],
+        "action": "release"
+      },
+      "gate": "ok=true"
+    }
+  ],
+  "feasibility": "supported",
+  "warnings": [
+    "工程方法，参考 RFC 2544 §26.4 及 RFC 9004。默认一次搜索，可指定独立重复次数并输出统计。",
+    "完整 RFC 基准仍需核对对应吞吐前置条件、实际最小帧间隔、最后接收后两秒和实际发送上限。",
+    "试验测量配置速率与帧长下的单突发容量；观测窗为配置值，实际发送由突发帧数控制。"
+  ],
+  "provenance": {
+    "extracted_by": "hybrid",
+    "extracted_at": "2026-11-13",
+    "source_url": "https://www.rfc-editor.org/rfc/rfc2544",
+    "confidence": 0.9,
+    "errata_applied": [],
+    "reviewed_by": "pending"
+  },
+  "execution": {
+    "rate_key": "rate_pct",
+    "rate_min": 100.0,
+    "rate_max": 100.0,
+    "tolerance_pct": 1.0,
+    "max_rounds": 12,
+    "frame_sizes_bytes": [
+      64,
+      128,
+      256,
+      512,
+      1024,
+      1280,
+      1518
+    ],
+    "trial_duration_sec": 10.0,
+    "loss_threshold_pct": 0.0,
+    "search_kind": "binary",
+    "search_variable": "burst",
+    "burst_min": 1,
+    "burst_max": 1000
+  }
+}

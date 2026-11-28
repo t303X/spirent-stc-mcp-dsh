@@ -1,0 +1,18 @@
+{
+  "test_type": "rfc2544.throughput",
+  "chassis": "10.132.238.189",
+  "tx_port": "1/1/1",
+  "rx_ports": [
+    "1/1/2"
+  ],
+  "frame_sizes": [
+    64,
+    128,
+    512,
+    1024,
+    1518
+  ],
+  "duration_sec": 60,
+  "notes": "真机模板：机箱平时不可达，开放测试窗口时使用；native 后端目前只有 connect 已实现",
+  "dst_mac": "00:10:94:00:00:02"
+}

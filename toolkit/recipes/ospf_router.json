@@ -1,0 +1,66 @@
+{
+  "name": "ospf_router",
+  "title": "OSPFv2 路由器仿真（Router + Ospfv2RouterConfig）",
+  "tags": ["ospf", "ospfv2", "routing", "protocol", "emulation"],
+  "summary": "在端口上创建仿真路由器并配置 OSPFv2，用于路由协议/收敛类测试。骨架来自 HltAPI 源码（ospfFunctions.tcl：stc::get $router -children-Ospfv2RouterConfig），具体属性需真机 help 复核。",
+  "requires": ["已连接机箱", "已 attach 的端口", "真机验证闸门已打开"],
+  "verified_against": ["HltAPI/SourceCode/ospfFunctions.tcl", "HltAPI/SourceCode/ospf.tcl"],
+  "preconditions": [
+    "Router/Ospfv2 对象属性必须先用 stc_api_search('Ospf') 和 stc_api_help('Router') 查",
+    "协议仿真在真机上才有效；fake/离线只能 dry_run"
+  ],
+  "steps": [
+    {
+      "n": 1,
+      "tool": "stc_api_search",
+      "args": {"query": "Ospf", "limit": 20},
+      "expect": "列出 Ospfv2* 类型/命令（如 Ospfv2RouterConfig、Ospfv2GenParams）",
+      "note": "不同版本对象名不同，先确认再创建"
+    },
+    {
+      "n": 2,
+      "tool": "stc_api_create",
+      "args": {"object_type": "Router", "parent": "<port handle>",
+               "attrs": {"Name": "r1"}},
+      "expect": "返回 router handle",
+      "note": "Router 是端口下的仿真设备对象；若父对象要求 DeviceGroup，先 search('DeviceGroup')"
+    },
+    {
+      "n": 3,
+      "tool": "stc_api_get",
+      "args": {"handle": "<router handle>",
+               "attrs": ["children-Ospfv2RouterConfig"]},
+      "expect": "返回 OSPF 配置子对象 handle（通常自动创建）",
+      "note": "若为空：用 stc_api_create('Ospfv2RouterConfig', parent=router) 显式创建"
+    },
+    {
+      "n": 4,
+      "tool": "stc_api_config",
+      "args": {"handle": "<ospf config handle>",
+               "attrs": {"RouterId": "10.0.0.1"}},
+      "expect": "ok=true",
+      "note": "RouterId/AreaId/HelloInterval 等属性名以 help 为准"
+    },
+    {
+      "n": 5,
+      "tool": "stc_api_apply",
+      "args": {},
+      "expect": "applied=true"
+    },
+    {
+      "n": 6,
+      "tool": "stc_api_perform",
+      "args": {"command": "DeviceStart", "attrs": {"DeviceList": "<router handle>"}},
+      "expect": "设备进入启动状态",
+      "note": "停止用 DeviceStop；OSPF 邻居/路由表用 Ospfv2ViewRoutes 等命令读取"
+    }
+  ],
+  "warnings": [
+    "协议仿真对象层级和属性名版本差异大：每一步都先用 search/help 确认，再 dry_run",
+    "没有真机窗口时不要声称邻居建立成功；本配方只是调用顺序骨架"
+  ],
+  "failure_hints": [
+    {"error": "E_API_UNKNOWN_TYPE", "hint": "类型名不对：stc_api_search('Ospf') 找真实名字"},
+    {"error": "E_NOT_IMPLEMENTED", "hint": "通用层未在真机验证：先跑 toolkit/scripts/verify_api.py"}
+  ]
+}
