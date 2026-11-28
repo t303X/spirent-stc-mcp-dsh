@@ -52,7 +52,12 @@ def test_real_stdio_surface_and_offline_guards():
                 "action": "plan", "lab": "offline-demo", "plan": BROADCAST,
             })
             assert plan["state"] == "awaiting_user_confirmation"
-            assert plan["parameters"] == BROADCAST
+            params = plan["parameters"].copy()
+            endpoints = params.pop("endpoints")
+            assert params == BROADCAST
+            assert set(endpoints) == set(BROADCAST["ports"])
+            for field in ("mac", "ipv4"):
+                assert len({e[field] for e in endpoints.values()}) == len(BROADCAST["ports"])
             for confirmation in (False, "true", "yes", 1):
                 denied = await client.call_tool("stc_api", {"request": {
                     "action": "confirm", "plan_id": plan["plan_id"],
@@ -65,7 +70,8 @@ def test_real_stdio_surface_and_offline_guards():
                 "params": {"ports": ["1/1", "1/2"], "test_type": "throughput"},
             })
             assert live.isError
-            assert "Available mode: offline" in live.content[0].text
+            for name in BENCHMARK_TOOLS:
+                assert tools[name]["properties"]["mode"]["const"] == "offline"
             assert await call("stc_status") == {"active_in_this_service": []}
             assert await call("stc_panic") == {"mode": "offline", "runs": []}
             unknown = await client.call_tool("stc_stop", {"run_id": "not-a-run"})

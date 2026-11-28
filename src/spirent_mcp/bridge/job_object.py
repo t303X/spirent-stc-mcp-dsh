@@ -8,6 +8,11 @@ from ctypes import wintypes
 
 KILL_ON_JOB_CLOSE = 0x2000
 JobObjectExtendedLimitInformation = 9
+CREATE_SUSPENDED = 0x00000004
+TH32CS_SNAPTHREAD = 0x00000004
+THREAD_SUSPEND_RESUME = 0x0002
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+RESUME_FAILED = 0xFFFFFFFF
 
 
 class _LARGE_INTEGER(ctypes.Union):
@@ -45,15 +50,29 @@ class _EXTENDED(ctypes.Structure):
     ]
 
 
+class _THREADENTRY32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ThreadID", wintypes.DWORD),
+        ("th32OwnerProcessID", wintypes.DWORD),
+        ("tpBasePri", wintypes.LONG),
+        ("tpDeltaPri", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
 class JobObject:
-    def __init__(self) -> None:
+    def __init__(self, *, required: bool = False) -> None:
         self.handle = None
         self._k32 = None
+        self._required = required
         if os.name == "nt":
             try:
                 self._create()
             except OSError:
-                self.handle = None
+                if required:
+                    raise
 
     def _create(self) -> None:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -63,6 +82,14 @@ class JobObject:
             wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
         k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+        k32.Thread32Next.argtypes = k32.Thread32First.argtypes
+        k32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenThread.restype = wintypes.HANDLE
+        k32.ResumeThread.argtypes = [wintypes.HANDLE]
+        k32.ResumeThread.restype = wintypes.DWORD
         handle = k32.CreateJobObjectW(None, None)
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -72,18 +99,48 @@ class JobObject:
             handle, JobObjectExtendedLimitInformation,
             ctypes.byref(info), ctypes.sizeof(info))
         if not ok:
+            error = ctypes.get_last_error()
             k32.CloseHandle(handle)
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise ctypes.WinError(error)
         self.handle, self._k32 = handle, k32
 
     def assign(self, proc: subprocess.Popen) -> bool:
-        if not self.handle or not self._k32:
+        if self.handle is None or self._k32 is None:
             return False
+        if self._k32.AssignProcessToJobObject(self.handle, int(proc._handle)):
+            return True
+        if self._required:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return False
+
+    def resume(self, proc: subprocess.Popen) -> None:
+        k32 = self._k32
+        if k32 is None:
+            return
+        # Popen closes the thread handle. The suspended process has only its primary thread.
+        snapshot = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+        if snapshot == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        entry = _THREADENTRY32()
         try:
-            return bool(self._k32.AssignProcessToJobObject(
-                self.handle, wintypes.HANDLE(int(proc._handle))))
-        except (OSError, ValueError, AttributeError):
-            return False
+            entry.dwSize = ctypes.sizeof(entry)
+            found = k32.Thread32First(snapshot, ctypes.byref(entry))
+            while found:
+                if entry.th32OwnerProcessID == proc.pid:
+                    thread = k32.OpenThread(THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                    if not thread:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    try:
+                        if k32.ResumeThread(thread) == RESUME_FAILED:
+                            raise ctypes.WinError(ctypes.get_last_error())
+                    finally:
+                        k32.CloseHandle(thread)
+                    return
+                entry.dwSize = ctypes.sizeof(entry)
+                found = k32.Thread32Next(snapshot, ctypes.byref(entry))
+            raise OSError(f"Cannot find primary thread of suspended process {proc.pid}")
+        finally:
+            k32.CloseHandle(snapshot)
 
     def close(self) -> None:
         if self.handle and self._k32:

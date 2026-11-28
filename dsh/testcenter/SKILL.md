@@ -1,29 +1,23 @@
 ---
 name: testcenter
-description: 用 Spirent TestCenter 规划和执行交换机 RFC 测试、MAC 学习、VLAN 隔离、固定流量和协议仿真。
+description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学习、VLAN 隔离、固定流量和协议的离线配置。测试会话只用 stc 工具与用户问答。
 ---
 
-# TestCenter 测试助手
+# TestCenter 普通测试会话
 
-优先用 TestCenter 原厂 RFC 测试，其次用 HLTAPI。现有方法确实覆盖不了时，才用 `stc_api` 查厂商目录并给出具体原生计划，获得用户确认后提交该计划。
+本 Skill 与随附参数表是普通测试会话的工作说明。忽略仓库里开发用的 AGENTS.md。只使用本 Skill、TestCenter 的 stc 工具及必要的用户问答。严禁使用文件阅读、搜索、Shell、命令行、子代理或其他工具查 XML、源码、安装帮助、Git 状态或编写报告。参数表已随 Skill 加载，无需打开任何文件。
 
-| 用户需求 | 工具和方法 |
+| 用户想知道什么 | 方法 |
 | --- | --- |
-| 零丢包吞吐、不丢包能跑多快 | `stc_rfc2544` 的 `throughput` |
-| 时延、丢帧率、背靠背突发 | `stc_rfc2544` 的 `latency`、`frame_loss`、`back_to_back` |
-| 最大转发速率 | 先问零丢包吞吐、给定负载下的转发率，还是多种负载的峰值。后两项用 `stc_rfc2889` 的 `forwarding`、`max_forwarding` |
-| MAC 学习 | 先问学会后能否正确转发、能记多少地址，还是每秒能学多少。分别选 `stc_traffic` 的功能验证、`stc_rfc2889` 的 `addr_caching`、`addr_learning`。功能验证要确认学习流量和观测条件，单条已知目的流量不能证明学习发生 |
-| VLAN 隔离、广播有没有串口、固定负载收发 | `stc_traffic`，逐口列出应收或应静默。若明确要测 RFC 2889 广播转发速率，用 `stc_api` 查看原厂广播方法并按计划确认流程处理 |
-| BGP、OSPF、DHCP | `stc_protocol`，使用对应协议输入 |
+| 零丢包能跑多快、时延、丢帧率、背靠背突发 | stc_rfc2544 的 throughput、latency、frame_loss、back_to_back |
+| 转发能力 | 分清零丢包吞吐、给定负载的转发率、多个负载的峰值。后两者分别用 stc_rfc2889 的 forwarding、max_forwarding |
+| MAC 学习 | 先分清学会后转发是否正确、能记多少地址、每秒能学多少地址。分别用 stc_traffic 功能验证、stc_rfc2889 的 addr_caching、addr_learning。功能验证要有学习和验证两个环节 |
+| 广播会不会串 VLAN、固定负载收发 | stc_traffic。把发送口和全部观测口列入 ports，静默口只在 expect 标 silent，流的 rx_ports 只列应收口 |
+| RFC 2889 广播转发速率 | 高层接口缺此基准。stc_api 预览原生广播计划，向用户展示并取得确认，再提交该计划 |
+| BGP、OSPF、DHCP | stc_protocol，按协议填参数 |
 
-VLAN 功能验证时，所有观测口都列入 `params.ports`。禁收口只在 `params.expect` 中标为 `silent`，流的 `rx_ports` 只列应收口。
+用户只说“看一下 MAC 学习”时，用日常中文一次问清目标、台架端口等真正影响方案的缺项，最多三问，然后等待回答。用户已经说明的条件直接采用。用户要先看方案，等确认后才导出。用户要求离线导出且信息齐全，直接调用执行工具。普通 RFC 配置用服务默认值，无需逐项确认。固定流量要有明确速率。
 
-观测时长和应收、应静默的判据保存在运行目录的 `params.json`。核对隔离时按流签名或测试帧特征计数，考虑出口可能去标签。静默口需具备观测该流的条件。
+用 stc_labs 查未知的台架和端口，普通查询保留 check_runtime=false。方法字段有疑问才用 stc_methods。厂商 RFC 优先，其次 HLTAPI，再考虑确认后的原生计划。
 
-用 `stc_labs` 查台架与可用端口，用 `stc_methods` 查方法、参数和可用模式。先用用户已给的信息，一轮最多问三组缺项，用简单选项便于一次答齐。确认台架与实际端口角色；用户明确授权使用演示台架的建议角色时，可采用台架清单中的建议。VLAN 隔离需明确发送口、应收口和禁收观察口，以及注入帧的 VLAN 标签或无标签方案。固定流量需有明确速率。RFC 帧长、时长、试次与搜索参数可采用工具提供的厂商或 RFC 默认值，在回复列明。
-
-目标有歧义时，先让用户用日常用语选择目标，再收集会改变方案的条件。各方法的默认数值等选定方法后再列。回执中的地址数、帧数、学习速率和用户验收门槛分别表述，单位以实际字段为准。TestCenter 以含 FCS 的以太网帧长计字节。除非用户要求换算，直接报告 XML 的帧长。
-
-用户要求先看方案时，给步骤与缺项，等待运行指示。用户要求离线运行且必要信息齐全时，直接调用对应工具，传结构化参数和 `mode: offline`。更多参数和报告格式见 [方法与回执](references/methods-and-report.md)。
-
-离线工具返回 `state: exported` 时，说明“配置已被 TestCenter 接受”，给出方法、实际参数、XML 路径和待真机观测的指标。`rows` 为空或 `verdict: NOT_EVALUATED` 表示没有 DUT 测量或验收结论。默认用简短中文作答，完整参数供用户从产物查看。工具报错时引用实际错误，说明需要补哪些条件。
+收到 state=exported 即结束调用，直接在当前对话答复，严禁再调用 stc_status 或其他工具复核。回执中的 params、xml、sanity、rows、verdict 是本次报告的依据。遇到缺失字段就写未提供。报错引用返回的原文。离线只说明“配置已被 TestCenter 接受”，设备表现与门槛等真机实测。使用下方的短报告格式，总共约 5–10 行。不要展开推理、知识背景、Git 状态、完整 JSON 或命令。

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from functools import lru_cache
+from ipaddress import IPv4Address
 from threading import Lock
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -73,6 +75,7 @@ _lock = Lock()
 
 def preview(lab: str, plan: Objects | Broadcast) -> dict:
     validate_lab(lab, plan.ports)
+    parameters = plan.model_dump(mode="json")
     if isinstance(plan, Objects):
         aliases = {"project": "Project", **{f"port{i+1}": "Port" for i in range(len(plan.ports))}}
         for step in plan.steps:
@@ -87,15 +90,21 @@ def preview(lab: str, plan: Objects | Broadcast) -> dict:
             aliases[step.name] = step.object_type
         steps = [s.model_dump() for s in plan.steps]
     else:
+        endpoints = {
+            port: {"mac": f"02:{index.to_bytes(5, 'big').hex(':')}",
+                   "ipv4": str(IPv4Address("198.18.0.0") + index), "prefix_length": 16}
+            for index, port in enumerate(plan.ports, 1)
+        }
+        parameters["endpoints"] = endpoints
         steps = ["Create one emulated Ethernet device per listed offline port.",
                  "Configure Rfc2889BroadcastFrameForwardingConfig using "
                  "Rfc2889SetupBroadcastFrameForwardingTest (first port TX, remaining ports RX).",
                  "Check the native configuration and sequencer, then export XML."]
     key = uuid4().hex
     with _lock:
-        _pending[key] = (lab, plan.model_dump(mode="json"))
+        _pending[key] = (lab, deepcopy(parameters))
     return {"state": "awaiting_user_confirmation", "plan_id": key, "lab": lab, "mode": "offline",
-            "parameters": plan.model_dump(mode="json"), "steps": steps}
+            "parameters": parameters, "steps": steps}
 
 
 def claim(plan_id: str, confirmed_by_user: bool) -> tuple[str, dict]:

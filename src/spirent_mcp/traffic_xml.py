@@ -31,8 +31,9 @@ def _stream(element: ET.Element, row: dict, ports: dict, ids: dict) -> None:
     if "name" in row:
         _attrs(element, {"Name": row["name"]})
     relations = element.findall("Relation")
-    rx = {rel.get("target") for rel in relations if rel.get("type") == "ExpectedRx"}
-    _match(rx, {ports[port].get("id") for port in row["rx_ports"]}, "ExpectedRx port IDs")
+    rx = [rel.attrib["target"] for rel in relations if rel.get("type") == "ExpectedRx"]
+    _match(sorted(rx), sorted(ports[port].attrib["id"] for port in row["rx_ports"]),
+           "ExpectedRx port IDs")
     load = _one([ids[rel.get("target")] for rel in relations
                  if rel.get("type") == "AffiliationStreamBlockLoadProfile"], "load profile")
     for option, unit in {"rate_pps": "FRAMES_PER_SECOND", "rate_bps": "BITS_PER_SECOND",
@@ -61,6 +62,9 @@ def check_headers(element: ET.Element, row: dict) -> None:
         _match(l2.findtext(field, default).lower(), row[key].lower(), field)
     if "ether_type" in row:
         _match(l2.findtext("etherType", "88B5").upper(), row["ether_type"], "EtherType")
+    elif l3:
+        expected = {"ipv4": "0800", "ipv6": "86DD"}[l3]
+        _match(l2.findtext("etherType", expected).upper(), expected, "IP EtherType")
     tags = l2.findall("./vlans/Vlan")
     if "vlan_id" in row:
         vlan = _one(tags, "VLAN tag")

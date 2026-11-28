@@ -1,20 +1,44 @@
-# 方法参数和回执
+# 参数与离线短报告
 
-以 `stc_methods` 返回的当前 schema 为准。执行工具接收 `lab`、`params` 和 `mode`。
+四个配置工具的外层参数为 `lab, params, mode="offline"`。台架、端口、速率等明确需求优先。下面是本服务实际采用的默认配置值。
 
-| 方法 | 优先核对的输入 |
-| --- | --- |
-| RFC 2544 | 两个端口和方向。保留明确给出的帧长、试次、时长、搜索或负载，以及门槛 |
-| RFC 2889 转发率和峰值 | 发送、接收与可选监控口。保留固定负载、负载梯度或搜索要求 |
-| RFC 2889 学习速率和容量 | 发送、接收与可选监控口。按目标采用 `learning_rate` 或 `address_count` 参数 |
-| 固定流量和 VLAN 功能 | 填 `params.streams`、`params.ports` 及 `params.expect`。流内填写发送口、应收口、帧长、MAC 和一个速率字段。广播目的 MAC 用 `FF:FF:FF:FF:FF:FF`。明示要打标签时设置 `vlan_id`。禁收观察口列在 `params.ports` 与 `params.expect`（`silent`），应收口列在流的 `rx_ports` 并在 `params.expect` 标 `receive` |
-| 协议仿真 | 确认端口及当前 schema 要求的协议参数。BGP 侧重 AS 和对端地址，OSPF 侧重接口、区域和网络类型，DHCP 侧重会话数和请求/释放速率 |
+| 方法 test_type | 特有默认参数 | threshold.metric |
+|---|---|---|
+| throughput | 60 秒，线速二分 1%–100%，10% 起始，分辨率 1%，步进参数 10% | throughput_pct |
+| latency | 60 秒，负载 10/20/30/40/50% | latency_us |
+| frame_loss | 60 秒，从 100% 降至 10%，每次减 10 个百分点 | frame_loss_pct |
+| back_to_back | 10 秒，100% 线速 | burst_frames |
+| forwarding | 30 秒，线速二分 1%–100%，10% 起始，分辨率 1%，步进参数 10% | forwarding_fps |
+| max_forwarding | 30 秒，负载 10/20/30/40/50% | forwarding_fps |
+| addr_caching | address_count 的 min_count/initial_count/max_count 为 1/20480/65536，learning_rate_fps=1000 | address_count |
+| addr_learning | learning_rate 的 mac_count=1 个地址/发送口，min_fps/initial_fps/max_fps 为 1488/1488/14880 学习帧/秒 | learning_fps |
 
-报告按以下顺序给出短段落或表格。
+地址测试的三口 pair 按测试口、学习口、监听口填写；学习帧从学习口发出，之后的验证帧从测试口反向发往学习口。学习速率的真机判据按 RFC 2889 §5.8。每轮保持地址数不变，验证帧应全部正确转发至学习口，监听口收到的测试泛洪帧应为零。以满足这些条件的最高学习速率报告结果。简报只需写这一项待测条件。[RFC 2889 §5.8](https://www.rfc-editor.org/rfc/rfc2889.html#section-5.8)
 
-1. **目标和模式**。说明目标、台架及离线或真机。
-2. **方法和关键参数**。列厂商测试或 HLTAPI 方法、端口角色和执行工具返回的实际参数，标明采用的默认值。
-3. **结果与判定**。用厂商返回的行和工具的 `sanity`、`verdict`。离线导出时说明配置被接受及 XML 路径，测量与门槛均未评估。固定流量的观察时长和各口收发预期保存在 `params.json`，交换机的 VLAN 归属按现场接线和配置核实。
-4. **待取证项**。按目标写出真机上还需观测的具体指标或端口，报告失败时给出已返回的错误和产物。
+共同默认帧长 64/128/256/512/1024/1280/1518 字节（含 FCS），单向，1 次试次。门槛可省。用户指定时填写 `threshold={metric,comparison,value}`，`comparison` 用 `at_least` 或 `at_most`。百分数用 0–100 的数字。离线保留门槛，尚未判定。
 
-字段口径可从 5.18 自带帮助核实。`Rfc2889AddrLearningRateConfig.MacAddrCount` 是每个发送口使用的 MAC 地址数，学习帧速率单位是帧/秒。固定以太网帧长包含 CRC，见安装目录 `Help/WebHelp/Content/swi/5_test/custom_wiz.htm` 的固定帧长说明。
+**字段别混用。** RFC 使用 `frame_sizes` 列表。普通流使用 `frame_size`、`tx_port/rx_ports`、`mac_src/mac_dst`，速率三选一 `rate_pps/rate_bps/rate_percent`，标签优先级用 `vlan_user_priority`。RFC 2544 自定义流用 `src_mac/dst_mac`、`src_ip/dst_ip`、`vlan_pcp`。RFC 搜索用 `search.min_pct/start_pct/max_pct`，固定负载列表用 `loads_pct`。观测时长与静默预期保存在回执参数中。真机按流签名计数，考虑出口去标签。
+
+RFC 2544 的 `learning` 默认 `none`，二层 MAC 学习用 `l2`，三层学习用 `l3`。纯二层 VLAN 流填写 MAC 与 `vlan_id`，IPv4 地址按源、目的成对填写。双向用 `direction="bidirectional"`。标准地址容量及学习速率方案需提供三个角色（学习、测试、监听）。厂商可导出的简化配置和服务默认取值不能代替 RFC 全部实验条件。
+
+RFC 2889 的两口转发使用 `topology="pair"`，可把专用 `monitor_port` 加入 `ports`，三口 pair 中默认第三口监听。转发测试多口互发用 `mesh`，骨干与各分支间转发用 `backbone`。监听口与业务端口分开。
+
+普通流的 IPv4/IPv6 组播目的 MAC 分别按 IP 映射成 01:00:5e / 33:33 地址。IPv4 广播 MAC 为 FF:FF:FF:FF:FF:FF，定向广播另填 `ip_dst_prefix_length`。预期全丢时流内 `rx_ports=[]`，观测口在 `expect` 标 `silent`。有应收口时可用 `max_loss_pct` 记录允许的最大丢帧百分比，仅供真机判定。
+
+**协议必填项。** 共有 `protocol`、台架端口列表 `ports`、运行协议的 `port`。其余必填项如下。
+
+| protocol | 字段 |
+|---|---|
+| bgp | local_as、remote_as、local_ip_addr、remote_ip_addr、next_hop_ip、netmask（前缀长度）、local_router_id |
+| ospf | intf_ip_addr、gateway_ip_addr、intf_prefix_length、router_id、area_id、network_type（broadcast/ptop/native） |
+| dhcp | mac_addr、num_sessions、request_rate、release_rate |
+
+**原生计划。** stc_api 的外层仅有 `request`。查目录用 `{action:"search"或"describe",query}`。预览用 `{action:"plan",lab,plan}`。广播计划的 kind 为 `broadcast_forwarding`，必填 ports（首口发，其余口收）、frame_sizes、duration_sec、min_pct、**initial_pct**、max_pct。通用对象计划的 kind 为 `objects`，填 ports、steps。每步填 name、object_type，可填 parent、attributes、targets，端口别名从 port1 起。向用户展示计划并等待确认，才可发 `{action:"confirm",plan_id,confirmed_by_user:true}`。
+
+**离线回复格式（约 5–10 行）。** 按需省略未用项，一次答完。
+
+1. 配置已被 TestCenter 接受。方法和台架。
+2. 端口角色及帧长。
+3. 实际负载、时长或地址量，标出使用的默认值。
+4. XML 路径（直接用回执）。
+5. 未发流，尚无设备实测结论。写一行真机应观测的指标或逐口预期。

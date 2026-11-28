@@ -19,11 +19,35 @@ from spirent_mcp.traffic_models import Protocol, Traffic
         (RFC2889, {"test_type": "addr_caching", "duration_sec": 1}, "duration_sec applies"),
         (RFC2889, {"test_type": "addr_learning", "learning_rate": {"max_fps": 10}},
          "learning rates"),
+        (RFC2889, {"test_type": "forwarding", "monitor_port": "1/4"}, "included in ports"),
+        (RFC2889, {"test_type": "addr_caching", "topology": "mesh"}, "require pair topology"),
     ],
 )
 def test_benchmarks_reject_inconsistent_parameters(model, params, error):
     with pytest.raises(ValidationError, match=error):
         model.model_validate({"ports": ["1/1", "1/2"], **params})
+
+
+def test_benchmark_custom_bidir_ethernet_vlan_and_back_to_back_duration():
+    request = RFC2544(
+        ports=["1/1", "1/2"], test_type="back_to_back", direction="bidirectional", learning="l2",
+        stream={"src_mac": "02:00:00:00:00:01", "dst_mac": "02:00:00:00:00:02",
+                "vlan_id": 120, "vlan_pcp": 3, "ether_type": "88b5"},
+    ).model_dump(mode="json", exclude_none=True)
+    assert request["duration_sec"] == 10
+    assert request["stream"] == {
+        "src_mac": "02:00:00:00:00:01", "dst_mac": "02:00:00:00:00:02",
+        "vlan_id": 120, "vlan_pcp": 3, "ether_type": "88B5",
+    }
+
+
+def test_benchmark_topology_keeps_multiple_ports_and_dedicated_monitor():
+    request = RFC2889(
+        ports=["1/1", "1/2", "1/3", "1/4"], test_type="forwarding",
+        topology="backbone", monitor_port="1/2",
+    )
+    assert request.ports == ["1/1", "1/2", "1/3", "1/4"]
+    assert request.monitor_port == "1/2"
 
 
 def test_traffic_retains_silent_port_and_observation_duration(vlan_broadcast):

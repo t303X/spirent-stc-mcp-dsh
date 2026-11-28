@@ -1,11 +1,14 @@
-proc stage2_native {params ports} {
+proc stage2_native {params ports {readback_dir {}}} {
     set project [stc::get system1 -children-Project]
     if {[dict get $params kind] eq "broadcast_forwarding"} {
         set devices {}
-        foreach port $ports {
+        foreach location [dict get $params ports] port $ports {
+            set endpoint [dict get $params endpoints $location]
             set gen [stc::create EmulatedDeviceGenParams -under $project -Count 1 -SelectedPort-targets $port]
-            stc::create DeviceGenEthIIIfParams -under $gen
-            stc::create DeviceGenIpv4IfParams -under $gen
+            stc::create DeviceGenEthIIIfParams -under $gen -UseDefaultPhyMac FALSE \
+                -SrcMac [dict get $endpoint mac]
+            stc::create DeviceGenIpv4IfParams -under $gen -Addr [dict get $endpoint ipv4] \
+                -PrefixLength [dict get $endpoint prefix_length]
             set result [stc::perform DeviceGenConfigExpand -DeleteExisting NO -GenParams $gen]
             set device [dict get $result -ReturnList]
             if {[llength $device] != 1 || [stc::get $device -AffiliationPort-targets] ne $port} {
@@ -39,6 +42,16 @@ proc stage2_native {params ports} {
         }
         dict set aliases [dict get $step name] [stc::create [dict get $step object_type] \
             -under [dict get $aliases [dict get $step parent]] {*}$args]
+    }
+    # A scoped export yields each created handle's persisted XML ID, even for duplicate names.
+    set index 0
+    foreach step [dict get $params steps] {
+        set alias [dict get $step name]
+        set xml [file join $readback_dir [incr index].xml]
+        set receipt [stc::perform SaveAsXml -Config [dict get $aliases $alias] -FileName $xml -SaveDefault true]
+        if {[dict get $receipt -State] ne "COMPLETED" || ![file isfile $xml] || [file size $xml] == 0} {
+            error "SaveAsXml did not complete for $alias: $receipt"
+        }
     }
     return $aliases
 }

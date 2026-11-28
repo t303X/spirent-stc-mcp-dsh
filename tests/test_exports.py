@@ -44,6 +44,9 @@ def test_stage1_throughput_matches_export(docs):
          "AcceptableFrameLoss", "1", "AcceptableFrameLoss"),
         (".//Rfc2544ThroughputSequencerGroupCommand//BenchmarkIterateFrameSizeCommand",
          "CustomFrameSizeList", "64 128", "CustomFrameSizeList"),
+        (".//BenchmarkIterateTrialCommand", "NumTrials", "2", "NumTrials"),
+        (".//BenchmarkThroughputLoadSizeCommand", "InitalRate", "51", "InitalRate"),
+        (".//SetDurationCommand", "DurationSeconds", "61", "DurationSeconds"),
         (".//StreamBlock/Relation[@type='ExpectedRx']", "target", "999", "stream destination"),
         (".//StreamBlock", "FrameConfig", None, "VLAN ID"),
     ],
@@ -66,20 +69,63 @@ def test_stage2_throughput_detects_xml_drift(
         benchmark_xml.check_export(changed, stage2_throughput)
 
 
-def test_stage2_monitor_included_in_results_writer(docs, tmp_path):
+def test_stage2_detached_writer_does_not_count_as_monitor_binding(docs):
     original = docs / "stage2" / "2889-monitor.xml"
     params = RFC2889(
         ports=["1/1", "1/2", "1/3"], test_type="addr_caching",
     ).model_dump(mode="json", exclude_none=True)
+    with pytest.raises(ValueError, match="executable results command monitor port"):
+        benchmark_xml.check_export(original, params)
+
+
+def test_address_learning_exports_executable_monitor_writer(docs, tmp_path):
+    original = docs / "pre-stage5" / "rfc2889-learning-monitor.xml"
+    params = RFC2889(
+        ports=["1/1", "1/2", "1/3"], monitor_port="1/3",
+        test_type="addr_learning", frame_sizes=[128, 256, 512], trials=2,
+        learning_rate={"mac_count": 1000, "min_fps": 50, "initial_fps": 60, "max_fps": 500},
+    ).model_dump(mode="json", exclude_none=True)
     benchmark_xml.check_export(original, params)
-    root = ET.fromstring(original.read_bytes().decode("gbk"))
-    (writer,) = [node for node in root.iter("BenchmarkRfc2889ResultsWriteIterationCommand")
-                 if node.get("MonitorPortList")]
+    root = benchmark_xml.xml_root(original)
+    (writer,) = root.findall(".//BenchmarkRfc2889ResultsWriteIterationCommand")
     writer.set("MonitorPortList", "")
-    changed = tmp_path / "changed.xml"
+    changed = tmp_path / "missing-monitor.xml"
     ET.ElementTree(root).write(changed, encoding="utf-8", xml_declaration=True)
-    with pytest.raises(ValueError, match="results command monitor port"):
+    with pytest.raises(ValueError, match="executable results command monitor port"):
         benchmark_xml.check_export(changed, params)
+
+
+def test_benchmark_frame_step_must_be_reachable(docs, tmp_path, stage2_throughput):
+    root = benchmark_xml.xml_root(docs / "stage2" / "2544-vlan-ipv4.xml")
+    loop = root.find(".//SequencerLoopCommand[BenchmarkIterateFrameSizeCommand]")
+    frame_id = loop.find("BenchmarkIterateFrameSizeCommand").attrib["id"]
+    loop.set("CommandList", " ".join(
+        step for step in loop.attrib["CommandList"].split() if step != frame_id
+    ))
+    changed = tmp_path / "detached-frame-step.xml"
+    ET.ElementTree(root).write(changed, encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match="executable BenchmarkIterateFrameSizeCommand count"):
+        benchmark_xml.check_export(changed, stage2_throughput)
+
+
+def test_benchmark_writer_must_run_inside_measurement_loop(docs, tmp_path, stage2_throughput):
+    root = benchmark_xml.xml_root(docs / "stage2" / "2544-vlan-ipv4.xml")
+    group = root.find(".//Rfc2544ThroughputSequencerGroupCommand")
+    loop = group.find(".//SequencerLoopCommand[BenchmarkRfc2544ResultsWriteIterationCommand]")
+    writer = loop.find("BenchmarkRfc2544ResultsWriteIterationCommand")
+    writer_id = writer.attrib["id"]
+    loop.set("CommandList", " ".join(
+        step for step in loop.attrib["CommandList"].split() if step != writer_id
+    ))
+    loop.remove(writer)
+    group.append(writer)
+    commands = group.attrib["CommandList"].split()
+    commands.insert(-1, writer_id)
+    group.set("CommandList", " ".join(commands))
+    changed = tmp_path / "moved-results-writer.xml"
+    ET.ElementTree(root).write(changed, encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match="results writer enclosing loop"):
+        benchmark_xml.check_export(changed, stage2_throughput)
 
 
 @pytest.fixture
@@ -93,10 +139,10 @@ def vendor_bridge(monkeypatch, tmp_path) -> Mock:
 
 
 @pytest.mark.parametrize("mutation", ["receive-port", "executable-load"])
-def test_native_broadcast_checks_both_receivers_and_executable_rate(docs, tmp_path, mutation):
-    params = {"ports": ["1/1", "1/2", "1/3"], "frame_sizes": [128, 512], "duration_sec": 17,
+def test_native_broadcast_checks_all_receivers_and_executable_rate(docs, tmp_path, mutation):
+    params = {"ports": ["1/4", "1/2", "1/1", "1/3"], "frame_sizes": [128, 512], "duration_sec": 17,
               "min_pct": 9, "initial_pct": 41, "max_pct": 83}
-    original = docs / "stage3-4" / "native-2889-broadcast.xml"
+    original = docs / "pre-stage5" / "native-2889-broadcast.xml"
     benchmark_xml.check_broadcast_export(original, params)
     root = benchmark_xml.xml_root(original)
     if mutation == "receive-port":

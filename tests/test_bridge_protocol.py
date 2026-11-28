@@ -1,0 +1,93 @@
+"""Offline tests of the Tcl frames and lab boundaries."""
+import os
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from spirent_mcp import runs
+from spirent_mcp.bridge.protocol import Response, ResponseParser, encode_request, encode_response
+from spirent_mcp.bridge.tcl_bridge import TclBridge
+from spirent_mcp.core.errors import MCPError
+from spirent_mcp.core.tcl import tcl_value
+from spirent_mcp.vendor_runtime import VendorRuntimeError, discover_runtime
+
+
+def test_multibyte_frame_lengths_and_fragmented_responses():
+    script = "set value 配置\nset value"
+    utf8 = script.encode("utf-8")
+    assert encode_request(17, script) == f"REQ 17 {len(utf8)}\n".encode() + utf8 + b"\n"
+
+    parser = ResponseParser()
+    noise = b"vendor banner\nRES 17 OK ???\n"
+    error = "配置失败\n第二行".encode()
+    frame = encode_response(17, False, error)
+    assert parser.feed(noise + frame[:9]) == []
+    assert parser.feed(frame[9:] + encode_response(18, True, b"")) == [
+        Response(17, False, error),
+        Response(18, True, b""),
+    ]
+    assert parser.noise == noise
+
+
+def test_tcl_preserves_literal_and_surfaces_vendor_error():
+    tclsh = shutil.which("tclsh")
+    if not tclsh:
+        try:
+            tclsh = str(discover_runtime().tclsh)
+        except VendorRuntimeError:
+            pytest.skip("Tcl executable unavailable")
+    bridge = TclBridge(tclsh, "", env={**os.environ, "STC_DEFER_PACKAGE_LOAD": "1"})
+    text = '配置 "$secret" [set touched 1]; path\\file\r\nnext'
+    try:
+        literal = tcl_value(text)
+        assert bridge.eval(f"set touched 0\nset value {literal}") == text.replace("\r\n", " ")
+        assert bridge.eval("set touched") == "0"
+        with pytest.raises(MCPError, match="配置失败") as error:
+            bridge.eval(r'error "配置失败\n第二行"')
+        assert error.value.code == "E_TCL_ERROR"
+        assert error.value.raw == "ERROR: 配置失败\n第二行"
+        assert bridge.eval("expr {2 + 2}") == "4"
+    finally:
+        bridge.close()
+
+
+def test_timed_out_eval_kills_process_and_disallows_implicit_reopen(tmp_path, monkeypatch):
+    script = tmp_path / "boot.py"
+    script.write_text('import sys\nprint("HELLO 1", flush=True)\nsys.stdin.buffer.read()\n')
+    popen = subprocess.Popen
+    processes = []
+
+    def record(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", record)
+    bridge = TclBridge(sys.executable, "", boot_path=script)
+    try:
+        with pytest.raises(MCPError, match="E_TCL_TIMEOUT"):
+            bridge.eval("set value 1", timeout_s=0.05)
+        (process,) = processes
+        assert process.wait(timeout=2) is not None
+        with pytest.raises(MCPError, match="Session is closed"):
+            bridge.eval("set value 2", start_if_needed=False)
+        assert processes == [process]
+        assert bridge.start().startswith("HELLO 1")
+        assert len(processes) == 2
+    finally:
+        bridge.close()
+
+
+def test_validate_lab_rejects_injected_port_or_chassis(monkeypatch):
+    assert runs.validate_lab("offline-demo", ["1/1", "1/2"]) == "192.0.2.10"
+    with pytest.raises(MCPError, match="E_PORT_NOT_ALLOWLISTED"):
+        runs.validate_lab("offline-demo", ["1/1; set touched 1"])
+    with pytest.raises(ValueError, match="distinct ports"):
+        runs.validate_lab("offline-demo", ["1/1", "1/1"])
+    monkeypatch.setattr(runs, "labs", lambda: {
+        "offline-demo": {"chassis": "192.0.2.10[set touched 1]", "ports": ["1/1"]},
+    })
+    with pytest.raises(MCPError, match="E_CHASSIS_INVALID"):
+        runs.validate_lab("offline-demo", ["1/1"])

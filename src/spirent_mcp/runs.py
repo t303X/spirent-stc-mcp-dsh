@@ -16,6 +16,7 @@ from .bridge.tcl_bridge import TclBridge
 from .core.errors import MCPError
 from .core.safety import allowlisted, validate_chassis
 from .core.tcl import tcl_value
+from .native_xml import check_objects_export
 from .traffic_xml import check_export as check_traffic_export
 from .vendor_runtime import discover_runtime
 
@@ -132,6 +133,8 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
     bridge = None
     scratch = None
     acquired = False
+    verified = False
+    failure: Exception | None = None
     try:
         # Independent cold BLL startups can exceed the vendor startup timeout under contention.
         while not acquired:
@@ -151,16 +154,19 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
         env["STC_DEFER_PACKAGE_LOAD"] = "1"
         bridge = TclBridge(str(runtime.tclsh), str(runtime.app), env=env,
                            cwd=cwd, log_path=log, boot_timeout=30)
-        bridge.start()
         with _lock:
             if job.cancelled:
                 raise InterruptedError()
             job.bridge = bridge
+        bridge.start()
         modules = [VENDOR / "session.tcl", VENDOR / (SCRIPTS[method] + ".tcl")]
         script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
         script += [f"source {literal(p.as_posix())}" for p in modules]
+        native_readback = ""
+        if method == "native" and params["kind"] == "objects":
+            native_readback = " " + literal(cwd.as_posix())
         script += [f"set ports [stage2_open {literal(chassis)} {literal(params['ports'])}]",
-                   f"puts [stage2_{method} {literal(params)} $ports]",
+                   f"puts [stage2_{method} {literal(params)} $ports{native_readback}]",
                    f"stage2_save {literal(pending.as_posix())}"]
         receipt = bridge.eval("\n".join(script), timeout_s=240, start_if_needed=False)
         with log.open("a", encoding="utf-8") as file:
@@ -171,33 +177,47 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
         elif method in {"traffic", "protocol"}:
             check_traffic_export(pending, params)
             result["sanity"]["xml_fields_verified"] = True
-        elif method == "native" and params["kind"] == "broadcast_forwarding":
-            benchmark_xml.check_broadcast_export(pending, params)
+        elif method == "native":
+            if params["kind"] == "broadcast_forwarding":
+                benchmark_xml.check_broadcast_export(pending, params)
+            else:
+                check_objects_export(pending, params, cwd)
             result["sanity"]["xml_fields_verified"] = True
-        with _lock:
-            if not job.cancelled:
-                pending.replace(xml)
-                result.update(state="exported", xml=str(xml), params=params)
+        verified = True
     except Exception as exc:
-        raw = (exc.raw or str(exc)) if isinstance(exc, MCPError) else str(exc)
-        with log.open("a", encoding="utf-8") as file:
-            file.write(raw + "\n")
-        result.update(state="error", error=raw)
+        failure = exc
     finally:
         try:
             if bridge:
                 bridge.close()
             if scratch:
                 scratch.cleanup()
+        except Exception as exc:
+            if failure is None:
+                failure = exc
         finally:
             if acquired:
                 _vendor_slot.release()
             with _lock:
-                if job.cancelled and not xml.exists():
-                    result.update(state="stopped")
-                    result.pop("error", None)
-                pending.unlink(missing_ok=True)
                 try:
+                    if job.cancelled:
+                        result.update(state="stopped")
+                    elif verified and failure is None:
+                        try:
+                            pending.replace(xml)
+                        except OSError as exc:
+                            failure = exc
+                        else:
+                            result.update(state="exported", xml=str(xml), params=params)
+                    if failure is not None:
+                        raw = (failure.raw or str(failure)) if isinstance(
+                            failure, MCPError,
+                        ) else str(failure)
+                        with log.open("a", encoding="utf-8") as file:
+                            file.write(raw + "\n")
+                        if not job.cancelled:
+                            result.update(state="error", error=raw)
+                    pending.unlink(missing_ok=True)
                     save_json(folder / "results.json", result)
                 finally:
                     _jobs.pop(run_id, None)

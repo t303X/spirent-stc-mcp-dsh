@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -13,22 +14,25 @@ from .traffic_models import Protocol, Traffic
 from .vendor_runtime import discover_runtime
 
 mcp = FastMCP("stc")
-Mode = Literal["offline", "live"]
+Mode = Literal["offline"]
 
 
 @mcp.tool()
-async def stc_labs(check_runtime: bool = False) -> dict[str, Any]:
-    """check_runtime also checks the registered Tcl interpreter and required packages."""
+async def stc_labs(
+    check_runtime: Annotated[bool, Field(description="Diagnose local Tcl packages")] = False,
+) -> dict[str, Any]:
+    """Return lab IDs and ports. Set check_runtime only when diagnosing local startup errors."""
     result = {"labs": runs.labs(), "available_modes": ["offline"]}
     if check_runtime:
         result["runtime"] = await asyncio.to_thread(
             discover_runtime().check, verify_application=False)
+        result["runtime"]["registered_revision"] = os.environ.get("STC_SERVICE_REVISION")
     return result
 
 
 @mcp.tool()
 async def stc_methods() -> dict[str, Any]:
-    """No parameters."""
+    """Return the current parameter schemas and supported methods. No parameters."""
     tools = await mcp.list_tools()
     return {"methods": {t.name: t.inputSchema for t in tools if t.name in
                         {"stc_rfc2544", "stc_rfc2889", "stc_traffic", "stc_protocol"}},
@@ -45,19 +49,19 @@ async def export(method, lab, params, mode):
 
 @mcp.tool()
 async def stc_rfc2544(lab: str, params: RFC2544, mode: Mode = "offline") -> dict[str, Any]:
-    """lab is a lab ID. params holds the RFC 2544 method and port pair. mode is offline."""
+    """Export RFC 2544 for lab and port pair in params. Returns the checked XML receipt."""
     return await export("rfc2544", lab, params, mode)
 
 
 @mcp.tool()
 async def stc_rfc2889(lab: str, params: RFC2889, mode: Mode = "offline") -> dict[str, Any]:
-    """lab is a lab ID. params holds the RFC 2889 method and port roles. mode is offline."""
+    """Export RFC 2889 for lab, test_type and ports in params. Returns the final offline receipt."""
     return await export("rfc2889", lab, params, mode)
 
 
 @mcp.tool()
 async def stc_traffic(lab: str, params: Traffic, mode: Mode = "offline") -> dict[str, Any]:
-    """lab is a lab ID. params holds streams, ports and receive expectations. mode is offline."""
+    """Export fixed streams for lab. params.ports covers every role, rx_ports lists receivers."""
     return await export("traffic", lab, params, mode)
 
 
@@ -69,7 +73,7 @@ async def stc_protocol(lab: str, params: Protocol, mode: Mode = "offline") -> di
 
 @mcp.tool()
 def stc_status(run_id: str | None = None) -> dict[str, Any]:
-    """run_id identifies one export. Omit it to list active exports in this service."""
+    """Look up an outstanding export by run_id, or omit it to list active exports."""
     return runs.status(run_id)
 
 
@@ -87,7 +91,7 @@ async def stc_panic() -> dict[str, Any]:
 
 class Lookup(native_plan.StrictModel):
     action: Literal["search", "describe"]
-    query: str
+    query: str = Field(description="Substring for search or exact vendor object name for describe")
 
 
 class Preview(native_plan.StrictModel):
@@ -98,8 +102,8 @@ class Preview(native_plan.StrictModel):
 
 class Confirm(native_plan.StrictModel):
     action: Literal["confirm"]
-    plan_id: str
-    confirmed_by_user: StrictBool
+    plan_id: str = Field(description="ID returned by the plan preview")
+    confirmed_by_user: StrictBool = Field(description="True after the user approves that plan")
 
 
 @mcp.tool()

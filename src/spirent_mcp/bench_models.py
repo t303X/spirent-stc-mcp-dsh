@@ -42,18 +42,25 @@ class Search(BenchmarkModel):
         return self
 
 
-class IPv4Stream(BenchmarkModel):
+class BenchmarkStream(BenchmarkModel):
     src_mac: MAC
     dst_mac: MAC
-    src_ip: IPv4Address
-    dst_ip: IPv4Address
+    src_ip: IPv4Address | None = None
+    dst_ip: IPv4Address | None = None
+    ether_type: str | None = Field(default=None, pattern=r"^[0-9A-Fa-f]{4}$")
     vlan_id: int | None = Field(default=None, ge=1, le=4094)
     vlan_pcp: int = Field(default=0, ge=0, le=7)
 
     @model_validator(mode="after")
-    def validate_vlan(self) -> IPv4Stream:
+    def validate_headers(self) -> BenchmarkStream:
         if self.vlan_pcp and self.vlan_id is None:
             raise ValueError("vlan_pcp requires vlan_id")
+        if (self.src_ip is None) != (self.dst_ip is None):
+            raise ValueError("src_ip and dst_ip must be supplied together")
+        if self.ether_type is not None:
+            if self.src_ip is not None or int(self.ether_type, 16) < 0x600:
+                raise ValueError("ether_type from 0600 applies to Ethernet-only streams")
+            self.ether_type = self.ether_type.upper()
         return self
 
 
@@ -80,19 +87,25 @@ class BenchmarkPorts(BenchmarkModel):
 class RFC2544(BenchmarkPorts):
     test_type: Literal["throughput", "latency", "frame_loss", "back_to_back"]
     ports: list[Port] = Field(min_length=2, max_length=2, description="Source, destination")
-    duration_sec: PositiveInt = 60
+    duration_sec: PositiveInt | None = Field(
+        default=None, description="60 seconds by default, 10 for back-to-back"
+    )
     search: Search | None = Field(default=None, description="Throughput search rates")
     loads_pct: list[Percent] | None = Field(
         default=None, min_length=1, max_length=128, description="Latency or frame loss loads"
     )
     rate_pct: Percent | None = Field(default=None, description="Back-to-back burst load")
-    stream: IPv4Stream | None = Field(default=None, description="Supply an IPv4 stream block")
+    stream: BenchmarkStream | None = Field(
+        default=None,
+        description="Explicit Ethernet or IPv4 stream. Bidirectional reverses the addresses.",
+    )
+    learning: Literal["none", "l2", "l3"] = "none"
 
     @model_validator(mode="after")
     def validate_method(self) -> RFC2544:
         self.validate_ports(self.ports)
-        if self.stream is not None and self.direction != "unidirectional":
-            raise ValueError("A supplied IPv4 stream uses unidirectional traffic")
+        if self.stream is not None and self.stream.src_ip is None and self.learning == "l3":
+            raise ValueError("l3 learning with a custom stream requires IPv4 addresses")
         if self.search is not None and self.test_type != "throughput":
             raise ValueError("search applies to throughput")
         if self.loads_pct is not None and self.test_type not in {"latency", "frame_loss"}:
@@ -100,6 +113,8 @@ class RFC2544(BenchmarkPorts):
         if self.rate_pct is not None and self.test_type != "back_to_back":
             raise ValueError("rate_pct applies to back_to_back")
 
+        if self.duration_sec is None:
+            self.duration_sec = 10 if self.test_type == "back_to_back" else 60
         if self.test_type == "throughput" and self.search is None:
             self.search = Search()
         if self.test_type == "latency" and self.loads_pct is None:
@@ -140,8 +155,11 @@ class LearningRate(BenchmarkModel):
 
 class RFC2889(BenchmarkPorts):
     test_type: Literal["forwarding", "max_forwarding", "addr_caching", "addr_learning"]
-    ports: list[Port] = Field(
-        min_length=2, max_length=3, description="Source, destination, optional monitor"
+    ports: list[Port] = Field(min_length=2, description="Active ports and optional monitor")
+    topology: Literal["pair", "mesh", "backbone"] = "pair"
+    monitor_port: Port | None = Field(
+        default=None,
+        description="Dedicated monitor included in ports. Pair defaults to its third port.",
     )
     duration_sec: PositiveInt | None = Field(default=None, description="Forwarding trial duration")
     search: Search | None = Field(default=None, description="Forwarding search rates")
@@ -154,6 +172,17 @@ class RFC2889(BenchmarkPorts):
     @model_validator(mode="after")
     def validate_method(self) -> RFC2889:
         self.validate_ports(self.ports)
+        if self.topology == "pair" and len(self.ports) == 3 and self.monitor_port is None:
+            self.monitor_port = self.ports[2]
+        if self.monitor_port is not None and self.monitor_port not in self.ports:
+            raise ValueError("monitor_port must be included in ports")
+        active_count = len(self.ports) - (self.monitor_port is not None)
+        if self.topology == "pair" and active_count != 2:
+            raise ValueError("pair requires two active ports and at most one monitor")
+        if self.topology != "pair" and active_count < 2:
+            raise ValueError(f"{self.topology} requires at least two active ports")
+        if self.topology != "pair" and self.test_type in {"addr_caching", "addr_learning"}:
+            raise ValueError("address caching and learning require pair topology")
         if self.duration_sec is not None and self.test_type not in {"forwarding", "max_forwarding"}:
             raise ValueError("duration_sec applies to forwarding and max_forwarding")
         for field, method in (

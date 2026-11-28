@@ -19,7 +19,7 @@ proc stage2_traffic_ports {params ports} {
 }
 
 proc stage2_traffic {params ports} {
-    # Keep expect and duration_sec as live observation criteria in the saved request.
+    # Keep expect, duration_sec and max_loss_pct in the saved request for live observation.
     set handles [stage2_traffic_ports $params $ports]
     set receipts {}
     foreach stream [dict get $params streams] {
@@ -34,13 +34,14 @@ proc stage2_traffic {params ports} {
             vlan_id vlan_user_priority l3_protocol l4_protocol ip_src_addr ip_dst_addr ip_dscp
             ipv6_src_addr ipv6_dst_addr tcp_src_port tcp_dst_port udp_src_port udp_dst_port
         }]
+        if {[llength $receivers]} {lappend options -dest_port_list $receivers}
         if {[dict exists $stream l3_protocol]} {
             set family [dict get $stream l3_protocol]
             set prefix [expr {$family eq "ipv6" ? "ipv6" : "ip"}]
             lappend options -${prefix}_src_mode fixed -${prefix}_dst_mode fixed
         }
         set result [stage2_checked [sth::traffic_config -mode create -port_handle $tx \
-            -dest_port_list $receivers -l2_encap $encap -length_mode fixed \
+            -l2_encap $encap -length_mode fixed \
             -transmit_mode continuous -disable_signature 0 {*}$options]]
         set handle [keylget result stream_id]
         if {[llength $handle] != 1} {error "HLT traffic_config did not return one stream ID"}

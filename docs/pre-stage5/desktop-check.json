@@ -1,0 +1,99 @@
+{
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "reasoning_effort": "max",
+  "mode": "offline",
+  "test_inputs": "三条自拟需求，验收脚本代表测试用户回答需求澄清。",
+  "cases": [
+    {
+      "case": "throughput",
+      "session": "session-891276ee-4bad-436a-a9e7-c78a4b876304",
+      "prompts": [
+        "帮我在演示台架上做一次离线配置，看看交换机在 64 字节小包下的零丢包吞吐应该怎么测。用 1/1 发、1/2 收，其他用默认值，生成 TestCenter 配置后给我简短报告。"
+      ],
+      "clarifications": [],
+      "advertised_tool_count": 90,
+      "actual_tool_calls": [
+        "skill",
+        "list_agents",
+        "mcp__stc__stc_labs",
+        "mcp__stc__stc_rfc2544"
+      ],
+      "run_id": "20261128T150636Z-b044479f4d49",
+      "xml": "output/runs/20261128T150636Z-b044479f4d49/config.xml",
+      "verdict": "NOT_EVALUATED",
+      "nonblank_reply_lines": 6,
+      "tools_after_export": [],
+      "reply": "配置已被 TestCenter 接受，采用 RFC 2544 的 throughput 方法，在台架 `offline-demo` 上离线完成。\n\n- 端口：`1/1` 为发送口，`1/2` 为接收口，单向。帧长只取 64 字节（含 FCS），不跑默认的 128–1518 字节序列。\n- 负载搜索（默认值）：从 10% 线速起步，在 1%–100% 的线速范围内二分搜索，分辨率为 1%；每轮观测 60 秒，试次 1 次，二层和三层学习均为 none。最终得出 64 字节下的零丢包吞吐百分比（throughput_pct），未设置门槛。\n- 配置文件：`E:\\GPT_WORK\\MCP_Dev\\spirent-dsh-deploy-20261127\\project\\output\\runs\\20261128T150636Z-b044479f4d49\\config.xml`（回执已核对 XML 字段，`sanity.xml_fields_verified=true`）。\n- 本次未发流（`traffic_sent=false`），因此没有设备实测数据；结论为“配置已被接受”，吞吐量尚未判定（NOT_EVALUATED）。\n- 真机应观测：每轮搜索时 `1/1` 按该轮负载持续发流，`1/2` 收齐对应签名帧且丢帧为 0%；二分收敛到的最高的无丢包负载，就是 64 字节小包的零丢包吞吐占比。"
+    },
+    {
+      "case": "mac",
+      "session": "session-48e66086-e98f-4728-9f44-0ba9cd9e7c2a",
+      "prompts": [
+        "想用 TestCenter 看一下这台交换机的 MAC 学习。"
+      ],
+      "clarifications": [
+        {
+          "questions": [
+            "这次 MAC 学习主要想看哪一项？",
+            "离线示例台架有 1/1–1/4，端口怎么分配？",
+            "若做功能验证，用什么帧长和速率？（选其他目标时按默认值）"
+          ],
+          "answers": [
+            {
+              "id": "goal",
+              "selected": [
+                "每秒能学多少地址（学习速率）"
+              ],
+              "custom": "我想看每秒能学多少个地址。先离线生成 TestCenter 配置，演示台架用 1/1 发、1/2 收、1/3 观察；只用 64 字节帧，其余按默认值。"
+            },
+            {
+              "id": "ports",
+              "selected": [
+                "1/1 发送，1/2 为学习/接收口，1/3 监听（推荐）"
+              ],
+              "custom": "我想看每秒能学多少个地址。先离线生成 TestCenter 配置，演示台架用 1/1 发、1/2 收、1/3 观察；只用 64 字节帧，其余按默认值。"
+            },
+            {
+              "id": "traffic",
+              "selected": [],
+              "custom": "我想看每秒能学多少个地址。先离线生成 TestCenter 配置，演示台架用 1/1 发、1/2 收、1/3 观察；只用 64 字节帧，其余按默认值。"
+            }
+          ]
+        }
+      ],
+      "advertised_tool_count": 90,
+      "actual_tool_calls": [
+        "skill",
+        "mcp__stc__stc_labs",
+        "ask_user_question",
+        "mcp__stc__stc_rfc2889"
+      ],
+      "run_id": "20261128T151219Z-7e933d079a25",
+      "xml": "output/runs/20261128T151219Z-7e933d079a25/config.xml",
+      "verdict": "NOT_EVALUATED",
+      "nonblank_reply_lines": 6,
+      "tools_after_export": [],
+      "reply": "配置已被 TestCenter 接受（离线）。方法 RFC 2889 `addr_learning`，台架 `offline-demo`。\n\n- 端口：1/1 发送、1/2 学习/接收、1/3 监听（pair 拓扑，第三口为专用监听口）。\n- 帧长：仅 64 字节（含 FCS），单向，1 次试次。\n- 学习速率：每个发送口 1 个 MAC 地址，1488 fps 起测、上限 14880 fps（服务默认值，未设门槛）。\n- XML：`E:\\GPT_WORK\\MCP_Dev\\spirent-dsh-deploy-20261127\\project\\output\\runs\\20261128T151219Z-7e933d079a25\\config.xml`\n\n未发流，尚无设备实测结论。真机观测项：每轮保持地址数不变，在给定学习帧速率下用测试帧验证全部目标地址已学会；测试帧应全部转发至学习口，1/3 监听口收到测试泛洪帧应为零，以同时满足的最高学习速率报告结果（RFC 2889 §5.8）。"
+    },
+    {
+      "case": "broadcast",
+      "session": "session-26facb8a-7139-4a6c-9459-d7e754a3538f",
+      "prompts": [
+        "我想离线生成一份 TestCenter 配置，看看二层广播会不会漏到隔壁 VLAN。演示台架用 1/1 发带标签的 VLAN 100 广播，1/2 在 VLAN 100 应该收到，1/3 在 VLAN 200 不应该收到。源 MAC 用 02:00:00:00:00:10，64 字节，每秒 100 帧，计划观察 10 秒。直接生成，给我配置和检查方法。"
+      ],
+      "clarifications": [],
+      "advertised_tool_count": 90,
+      "actual_tool_calls": [
+        "skill",
+        "mcp__stc__stc_labs",
+        "mcp__stc__stc_traffic"
+      ],
+      "run_id": "20261128T150642Z-967583a05893",
+      "xml": "output/runs/20261128T150642Z-967583a05893/config.xml",
+      "verdict": "NOT_EVALUATED",
+      "nonblank_reply_lines": 6,
+      "tools_after_export": [],
+      "reply": "配置已由 TestCenter 离线接受（`sth::connect -offline 1` + `SaveAsXml`），使用 `stc_traffic`，台架为 `offline-demo`。\n\n- 端口角色：1/1 发送；1/2 应收（VLAN 100）；1/3 静默观察（VLAN 200）。\n- 流 `vlan100_bcast`：VLAN 100 标签、目的 MAC `FF:FF:FF:FF:FF:FF`（二层广播）、源 MAC `02:00:00:00:00:10`、64 字节（含 FCS）、100 pps、10 秒（约 1000 帧）。\n- 预期记录：`expect` 中 1/2 = receive、1/3 = silent；流内 `rx_ports` 只列 1/2。\n- XML：[config.xml](E:/GPT_WORK/MCP_Dev/spirent-dsh-deploy-20261127/project/output/runs/20261128T150642Z-967583a05893/config.xml)\n\n未发流，以上仅为配置被接受，尚无设备实测结论。真机检查：1/2 按该流签名应收到约 1000 帧（若 1/2 为 access 口，出口会去标签，按 VLAN 100 成员口核对），1/3 应无任何该流计数——若 1/3 出现计数，说明广播串到了 VLAN 200。"
+    }
+  ]
+}

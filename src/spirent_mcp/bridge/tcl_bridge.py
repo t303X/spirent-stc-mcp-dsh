@@ -6,14 +6,24 @@ import queue
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from ..core.errors import MCPError
-from .job_object import JobObject
+from .job_object import CREATE_SUSPENDED, JobObject
 from .protocol import Response, ResponseParser, encode_request
 
 CREATE_NO_WINDOW = 0x08000000
+
+
+@dataclass
+class _Session:
+    job: JobObject
+    proc: subprocess.Popen | None = None
+    ready: threading.Event = field(default_factory=threading.Event)
+    hello: str = ""
+    error: MCPError | None = None
+    queues: dict[int, queue.Queue[Response | MCPError]] = field(default_factory=dict)
 
 
 class TclBridge:
@@ -27,162 +37,212 @@ class TclBridge:
         self.lib_dir = lib_dir
         self.boot_path = Path(boot_path or Path(__file__).with_name("boot.tcl"))
         self.boot_timeout = boot_timeout
-        self._proc: subprocess.Popen | None = None
-        self._job: JobObject | None = None
-        self._parser = ResponseParser()
-        self._queues: dict[int, queue.Queue[Response]] = {}
+        self._session: _Session | None = None
         self._lock = threading.Lock()
         self._seq = 0
-        self._hello = threading.Event()
-        self._hello_line: str | None = None
-        self._dead = threading.Event()
+        self._interrupted = threading.Event()
 
     def start(self) -> str:
-        if self._proc is not None:
-            if self._proc.poll() is None:
-                return self._hello_line or ""
-            self._proc = None
-        self._hello.clear()
-        self._hello_line = None
-        self._dead.clear()
+        return self._start_session(allow_start=True).hello
+
+    def _start_session(self, *, allow_start: bool) -> _Session:
+        with self._lock:
+            self._check_interrupted()
+            session = self._session
+            needs_start = session is None or session.error is not None or (
+                session.proc is not None and session.proc.poll() is not None
+            )
+            if needs_start:
+                if not allow_start:
+                    raise MCPError("E_TCL_DIED", "Session is closed")
+                if session is not None:
+                    self._end(session, MCPError("E_TCL_DIED", "tclsh exited"))
+                try:
+                    session = self._session = _Session(JobObject(required=True))
+                except OSError as exc:
+                    raise MCPError("E_TCL_BOOT", f"Cannot create tclsh Job Object: {exc}") from exc
+        assert session is not None
+        if needs_start:
+            self._launch(session)
+        session.ready.wait(self.boot_timeout)
+        with self._lock:
+            self._check_interrupted()
+            if not session.ready.is_set():
+                self._end(session, MCPError("E_TCL_TIMEOUT", "tclsh boot timeout"))
+            if session.error is not None:
+                raise session.error
+        return session
+
+    def _launch(self, session: _Session) -> None:
         env = dict(self.env) if self.env is not None else os.environ.copy()
         env["STC_TCL_LIB_DIR"] = self.lib_dir
-        flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        self._proc = subprocess.Popen(
-            [self.tclsh, str(self.boot_path)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, cwd=self.cwd, creationflags=flags,
-        )
-        self._job = JobObject()
-        self._job.assign(self._proc)
-        threading.Thread(target=self._reader, daemon=True).start()
-        threading.Thread(target=self._drain_stderr, daemon=True).start()
-        if not self._hello.wait(self.boot_timeout):
-            self.kill()
-            raise MCPError("E_TCL_TIMEOUT", "tclsh boot timeout")
-        line = self._hello_line or ""
-        if not line.startswith("HELLO 1"):
-            self.kill()
-            raise MCPError("E_TCL_BOOT", f"tclsh boot failed: {line}", raw=line)
-        return line
+        flags = CREATE_NO_WINDOW | CREATE_SUSPENDED if sys.platform == "win32" else 0
+        try:
+            proc = subprocess.Popen(
+                [self.tclsh, str(self.boot_path)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, cwd=self.cwd, creationflags=flags,
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            with self._lock:
+                self._end(session, MCPError("E_TCL_BOOT", f"Cannot launch tclsh: {exc}"))
+            return
 
-    def _reader(self) -> None:
-        assert self._proc and self._proc.stdout
+        with self._lock:
+            session.proc = proc
+            try:
+                self._check_interrupted()
+                if session.error is not None:
+                    raise session.error
+                if flags:
+                    if not session.job.assign(proc):
+                        raise OSError("Could not assign tclsh to its Job Object")
+                    self._check_interrupted()
+                    session.job.resume(proc)
+                threading.Thread(target=self._reader, args=(session, proc), daemon=True).start()
+                threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
+            except (OSError, RuntimeError) as exc:
+                self._end(session, MCPError("E_TCL_BOOT", f"Cannot start tclsh in its job: {exc}"))
+            except MCPError as exc:
+                self._end(session, exc)
+            else:
+                return
+        proc.wait()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+
+    def _reader(self, session: _Session, proc: subprocess.Popen) -> None:
+        assert proc.stdout is not None
         pending = b""
         hello_done = False
-        while True:
-            chunk = self._proc.stdout.read1(4096)  # read1 returns available bytes
-            if not chunk:
-                break
-            if not hello_done:
-                pending += chunk
-                idx = pending.find(b"\n")
-                if idx < 0:
-                    continue
-                self._hello_line = pending[:idx].decode("utf-8", "replace")
-                rest = pending[idx + 1:]
-                hello_done = True
-                self._hello.set()
-                if rest:
-                    self._dispatch(rest)
-                continue
-            self._dispatch(chunk)
-        self._dead.set()
-        self._fail_all(MCPError("E_TCL_DIED", "tclsh exited"))
-
-    def _dispatch(self, data: bytes) -> None:
-        for resp in self._parser.feed(data):
+        parser = ResponseParser()
+        try:
+            with proc.stdout:
+                while chunk := proc.stdout.read1(4096):
+                    if not hello_done:
+                        pending += chunk
+                        line, separator, chunk = pending.partition(b"\n")
+                        if not separator:
+                            continue
+                        with self._lock:
+                            if session.error is not None:
+                                return
+                            session.hello = line.decode("utf-8", "replace")
+                            if not session.hello.startswith("HELLO 1"):
+                                self._end(session, MCPError(
+                                    "E_TCL_BOOT", f"tclsh boot failed: {session.hello}",
+                                    raw=session.hello,
+                                ))
+                                return
+                            session.ready.set()
+                        hello_done = True
+                    self._dispatch(session, parser, chunk)
+        finally:
             with self._lock:
-                q = self._queues.pop(resp.seq, None)
-            if q:
-                q.put(resp)
-        if self.log_path and self._parser.noise:
+                self._end(session, MCPError("E_TCL_DIED", "tclsh exited"))
+
+    def _dispatch(self, session: _Session, parser: ResponseParser, data: bytes) -> None:
+        for resp in parser.feed(data):
+            with self._lock:
+                q = session.queues.pop(resp.seq, None)
+                if q is not None:
+                    q.put(resp)
+        if self.log_path and parser.noise:
             with self.log_path.open("ab") as log:
-                log.write(self._parser.noise)
-            self._parser.noise.clear()
+                log.write(parser.noise)
+            parser.noise.clear()
 
-    def _drain_stderr(self) -> None:
-        assert self._proc and self._proc.stderr
-        while True:
-            line = self._proc.stderr.readline()
-            if not line:
-                break
-            if self.log_path:
-                with self.log_path.open("ab") as log:
-                    log.write(line)
+    def _drain_stderr(self, proc: subprocess.Popen) -> None:
+        assert proc.stderr is not None
+        with proc.stderr:
+            for line in proc.stderr:
+                if self.log_path:
+                    with self.log_path.open("ab") as log:
+                        log.write(line)
 
-    def _fail_all(self, exc: MCPError) -> None:
-        with self._lock:
-            queues = list(self._queues.values())
-            self._queues.clear()
-        for q in queues:
-            q.put(exc)  # type: ignore[arg-type]
+    def _check_interrupted(self) -> None:
+        if self._interrupted.is_set():
+            raise MCPError("E_TCL_DIED", "tclsh interrupted")
+
+    def _end(self, session: _Session, error: MCPError) -> None:
+        """Terminate the session and wake waiters. Called with the lock held."""
+        session.job.close()
+        if session.proc is not None and session.proc.poll() is None:
+            session.proc.kill()
+        if session.error is None:
+            session.error = error
+        session.ready.set()
+        for q in session.queues.values():
+            q.put(session.error)
+        session.queues.clear()
 
     def eval(self, tcl: str, timeout_s: float = 30.0, *, start_if_needed: bool = True) -> str:
-        proc = self._proc
-        if proc is None or proc.poll() is not None:
-            if not start_if_needed:
-                raise MCPError("E_TCL_DIED", "Session is closed")
-            self._proc = None
-            self.start()
-            proc = self._proc
-        assert proc is not None
+        session = self._start_session(allow_start=start_if_needed)
+        proc = session.proc
+        assert proc is not None and proc.stdin is not None
         with self._lock:
+            self._check_interrupted()
+            if session.error is not None:
+                raise session.error
             self._seq += 1
             seq = self._seq
-            q: queue.Queue[Any] = queue.Queue(maxsize=1)
-            self._queues[seq] = q
+            q: queue.Queue[Response | MCPError] = queue.Queue(maxsize=1)
+            session.queues[seq] = q
         try:
-            proc.stdin.write(encode_request(seq, tcl))  # type: ignore[union-attr]
-            proc.stdin.flush()  # type: ignore[union-attr]
-        except AttributeError as exc:
-            self.kill()
+            proc.stdin.write(encode_request(seq, tcl))
+            proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            with self._lock:
+                self._end(session, MCPError("E_TCL_DIED", f"write failed: {exc}"))
             raise MCPError("E_TCL_DIED", "tclsh pipe closed during write") from exc
-        except (BrokenPipeError, OSError) as exc:
-            self._fail_all(MCPError("E_TCL_DIED", f"write failed: {exc}"))
-            self.kill()
-            raise MCPError("E_TCL_DIED", "tclsh pipe broken") from exc
         try:
             item = q.get(timeout=timeout_s)
         except queue.Empty:
             with self._lock:
-                self._queues.pop(seq, None)
-            self.kill()
+                session.queues.pop(seq, None)
+                self._end(session, MCPError("E_TCL_TIMEOUT", "tcl command timed out"))
             raise MCPError("E_TCL_TIMEOUT", f"tcl command timed out after {timeout_s}s") from None
+        self._check_interrupted()
         if isinstance(item, MCPError):
             raise item
-        resp: Response = item
-        text = resp.body.decode("utf-8", "replace")
-        if not resp.ok:
+        text = item.body.decode("utf-8", "replace")
+        if not item.ok:
             raise MCPError("E_TCL_ERROR", text.splitlines()[0][:300] if text else "tcl error",
                            raw=text)
         return text
 
     def kill(self) -> None:
-        if self._job:
-            self._job.close()
-            self._job = None
-        if self._proc and self._proc.poll() is None:
-            self._proc.kill()
-        self._proc = None
-        self._hello.clear()
-        self._hello_line = None
-        self._dead.set()
+        with self._lock:
+            if self._session is not None:
+                self._end(self._session, MCPError("E_TCL_DIED", "tclsh killed"))
 
     def interrupt(self) -> None:
-        """Interrupt a running request. Its owner closes the bridge after the reader exits."""
-        proc = self._proc
-        if proc is not None and proc.poll() is None:
-            proc.kill()
+        """Cancel startup or evaluation and terminate the Windows process tree."""
+        self._interrupted.set()
+        with self._lock:
+            if self._session is not None:
+                self._end(self._session, MCPError("E_TCL_DIED", "tclsh interrupted"))
 
     def close(self) -> None:
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.stdin.close()  # type: ignore[union-attr]
-                self._proc.wait(timeout=2)
-            except Exception:
-                self.kill()
-        if self._job:
-            self._job.close()
-            self._job = None
-        self._proc = None
+        with self._lock:
+            session = self._session
+            if session is None:
+                return
+            proc = session.proc
+            if proc is None:
+                self._end(session, MCPError("E_TCL_DIED", "Session is closed"))
+                self._session = None
+                return
+        assert proc.stdin is not None
+        try:
+            proc.stdin.close()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            with self._lock:
+                self._end(session, MCPError("E_TCL_DIED", "Session is closed"))
+                if self._session is session:
+                    self._session = None
+            proc.wait()

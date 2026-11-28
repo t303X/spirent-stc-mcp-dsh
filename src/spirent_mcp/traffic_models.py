@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ipaddress import IPv4Address, IPv6Address
+from ipaddress import IPv4Address, IPv4Network, IPv6Address
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
@@ -12,6 +12,8 @@ Mac = Annotated[str, Field(pattern=r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")]
 PositiveInteger = Annotated[int, Field(strict=True, gt=0)]
 TransportPort = Annotated[int, Field(strict=True, ge=0, le=65535)]
 Expectation = dict[Port, Literal["receive", "silent"]]
+_BROADCAST_MAC = "ff:ff:ff:ff:ff:ff"
+_LIMITED_BROADCAST = IPv4Address("255.255.255.255")
 
 
 def _unicast_mac(mac: str) -> bool:
@@ -24,7 +26,13 @@ def _unicast_ip(address: IPv4Address | IPv6Address) -> bool:
         return False
     if isinstance(address, IPv6Address):
         return address.scope_id is None and address.ipv4_mapped is None
-    return address != IPv4Address("255.255.255.255")
+    return address != _LIMITED_BROADCAST
+
+
+def _multicast_mac(address: IPv4Address | IPv6Address) -> str:
+    if isinstance(address, IPv4Address):
+        return "01:00:5e:" + (int(address) & 0x7FFFFF).to_bytes(3, "big").hex(":")
+    return "33:33:" + address.packed[-4:].hex(":")
 
 
 class Stream(BaseModel):
@@ -33,7 +41,9 @@ class Stream(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tx_port: Port
-    rx_ports: list[Port] = Field(min_length=1)
+    rx_ports: list[Port] = Field(
+        description="Expected receiving ports. Use [] for expected full drop.",
+    )
     name: str | None = Field(default=None, min_length=1, max_length=80, pattern=r"^[ -~]+$")
     frame_size: int = Field(strict=True, ge=64, le=16383)
     rate_pps: PositiveInteger | None = None
@@ -47,6 +57,10 @@ class Stream(BaseModel):
     l3_protocol: Literal["ipv4", "ipv6"] | None = None
     ip_src_addr: IPv4Address | None = None
     ip_dst_addr: IPv4Address | None = None
+    ip_dst_prefix_length: int | None = Field(
+        default=None, strict=True, ge=1, le=30,
+        description="Destination subnet prefix length for IPv4 directed broadcast.",
+    )
     ipv6_src_addr: IPv6Address | None = None
     ipv6_dst_addr: IPv6Address | None = None
     ip_dscp: int | None = Field(default=None, strict=True, ge=0, le=63)
@@ -81,20 +95,21 @@ class Stream(BaseModel):
             raise ValueError("vlan_user_priority requires vlan_id")
 
         minimum = 18 + 4 * (self.vlan_id is not None)
-        for protocol, addresses, header_size in (
-            ("ipv4", (self.ip_src_addr, self.ip_dst_addr), 20),
-            ("ipv6", (self.ipv6_src_addr, self.ipv6_dst_addr), 40),
+        for protocol, source, destination, header_size in (
+            ("ipv4", self.ip_src_addr, self.ip_dst_addr, 20),
+            ("ipv6", self.ipv6_src_addr, self.ipv6_dst_addr, 40),
         ):
             if self.l3_protocol == protocol:
-                if any(address is None or not _unicast_ip(address) for address in addresses):
-                    raise ValueError(f"{protocol} requires both unicast source and destination IPs")
+                if source is None or not _unicast_ip(source) or destination is None:
+                    raise ValueError(f"{protocol} requires a unicast source and a destination IP")
+                self._validate_ip_destination(destination)
                 minimum += header_size
-            elif any(address is not None for address in addresses):
+            elif source is not None or destination is not None:
                 raise ValueError(f"{protocol} addresses require l3_protocol={protocol}")
-        if self.l3_protocol is not None and (
-            self.ether_type is not None or not _unicast_mac(self.mac_dst)
-        ):
-            raise ValueError("IP streams require a unicast destination MAC and automatic EtherType")
+        if self.l3_protocol is not None and self.ether_type is not None:
+            raise ValueError("IP streams require automatic EtherType")
+        if self.ip_dst_prefix_length is not None and self.l3_protocol != "ipv4":
+            raise ValueError("ip_dst_prefix_length requires l3_protocol=ipv4")
         if self.ip_dscp is not None and self.l3_protocol != "ipv4":
             raise ValueError("ip_dscp requires l3_protocol=ipv4")
 
@@ -111,6 +126,24 @@ class Stream(BaseModel):
         if self.frame_size < minimum:
             raise ValueError(f"frame_size must be at least {minimum} bytes for these headers")
         return self
+
+    def _validate_ip_destination(self, address: IPv4Address | IPv6Address) -> None:
+        mac = self.mac_dst.lower()
+        prefix = self.ip_dst_prefix_length
+        if prefix is not None:
+            if not isinstance(address, IPv4Address) or not _unicast_ip(address):
+                raise ValueError("ip_dst_prefix_length requires an IPv4 directed broadcast address")
+            if address != IPv4Network((address, prefix), strict=False).broadcast_address:
+                raise ValueError("ip_dst_addr must be a broadcast address for the supplied prefix")
+        if prefix is not None or address == _LIMITED_BROADCAST:
+            if mac != _BROADCAST_MAC:
+                raise ValueError("IPv4 broadcast requires destination MAC ff:ff:ff:ff:ff:ff")
+        elif address.is_multicast and getattr(address, "scope_id", None) is None:
+            expected = _multicast_mac(address)
+            if mac != expected:
+                raise ValueError(f"multicast destination IP requires destination MAC {expected}")
+        elif not _unicast_ip(address) or not _unicast_mac(mac):
+            raise ValueError("unicast destinations require a unicast destination IP and MAC")
 
 
 def _validate_ports(
@@ -139,6 +172,16 @@ class _TrafficObservation(BaseModel):
         default=None, strict=True, gt=0,
         description="Planned duration in seconds for a later live observation of the traffic.",
     )
+    max_loss_pct: float | None = Field(
+        default=None, strict=True, ge=0, le=100,
+        description="Maximum frame loss percentage at expected receivers in a live test.",
+    )
+
+    @model_validator(mode="after")
+    def validate_loss_threshold(self):
+        if self.max_loss_pct is not None and not any(stream.rx_ports for stream in self.streams):
+            raise ValueError("max_loss_pct requires at least one expected receiving port")
+        return self
 
 
 class Traffic(_TrafficObservation):

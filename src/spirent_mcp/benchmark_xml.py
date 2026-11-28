@@ -7,6 +7,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from decimal import Decimal
+from ipaddress import IPv4Address
 from pathlib import Path
 
 from .traffic_xml import check_headers
@@ -20,6 +21,10 @@ CONFIGS = {
     "max_forwarding": "Rfc2889MaxForwardingRate",
     "addr_caching": "Rfc2889AddrCachingCapacity",
     "addr_learning": "Rfc2889AddrLearningRate",
+}
+TEST_CASES = {
+    "throughput": "TPUT", "latency": "LAT", "frame_loss": "FL", "back_to_back": "B2B",
+    "forwarding": "FWD", "max_forwarding": "MFR", "addr_caching": "ACC", "addr_learning": "ALR",
 }
 
 
@@ -45,6 +50,11 @@ def targets(node: ET.Element, relation: str) -> list[str]:
     return [r.attrib["target"] for r in node.findall(f"Relation[@type='{relation}']")]
 
 
+def verify_active(node: ET.Element) -> None:
+    for field in ("Active", "LocalActive"):
+        verify(node.get(field), "TRUE", f"{node.tag}.{field}")
+
+
 def xml_root(xml_path: Path) -> ET.Element:
     raw = xml_path.read_bytes()
     declaration = re.search(rb'encoding\s*=\s*["\']([^"\']+)', raw[:100])
@@ -67,6 +77,8 @@ def check_broadcast_export(xml_path: Path, params: dict) -> None:
         raise ValueError("Missing native broadcast configuration or sequencer command")
     verify(sequencer.attrib["CommandList"].split(), [sequence.attrib["id"]], "broadcast sequence")
 
+    active = list(executable_steps(sequencer))
+
     rates = {"RateLowerLimit": params["min_pct"], "RateUpperLimit": params["max_pct"]}
     for node in (config, clone):
         verify(node.attrib["FrameSizeIterationMode"], "CUSTOM", "broadcast frame-size mode")
@@ -77,11 +89,24 @@ def check_broadcast_export(xml_path: Path, params: dict) -> None:
         number_fields(node, {**rates, "RateInitial": params["initial_pct"],
                              "DurationSeconds": params["duration_sec"]})
 
-    frames = sequence.find(".//BenchmarkIterateFrameSizeCommand")
-    load = sequence.find(".//BenchmarkThroughputLoadSizeCommand")
-    duration = sequence.find(".//SetDurationCommand")
-    if frames is None or load is None or duration is None:
-        raise ValueError("Missing broadcast frame-size, load or duration sequencer step")
+    frames = one_step(active, "BenchmarkIterateFrameSizeCommand")
+    load = one_step(active, "BenchmarkThroughputLoadSizeCommand")
+    duration = one_step(active, "SetDurationCommand")
+    writer = one_step(active, "BenchmarkRfc2889ResultsWriteIterationCommand")
+    iterations = [one_step(active, "BenchmarkIterateTrialCommand"), frames,
+                  one_step(active, "BenchmarkIterateBurstSizeCommand"), load]
+    measurement = [duration, *(one_step(active, tag) for tag in (
+        "AnalyzerStartCommand", "GeneratorStartCommand", "GeneratorWaitForStopCommand",
+        "AnalyzerStopCommand",
+    ))]
+    ordered_steps = [one_step(active, "BenchmarkTestStartCommand"), *iterations,
+                     *measurement, writer, one_step(active, "BenchmarkTestStopCommand")]
+    positions = [active.index(node) for node in ordered_steps]
+    verify(positions, sorted(positions), "broadcast sequence command order")
+    check_iteration_scope(sequence, writer, measurement, iterations)
+    verify(writer.attrib["TestCaseType"], "BFF", "broadcast results writer test case")
+    verify(sorted(targets(writer, "IterationCommandBinding")),
+           sorted(node.attrib["id"] for node in iterations), "broadcast writer iteration bindings")
     verify(frames.attrib["FrameSizeType"], "CUSTOM", "sequencer frame-size mode")
     number_list(frames, "CustomFrameSizeList", params["frame_sizes"])
     verify(load.attrib["SearchMode"], "BINARY", "sequencer search mode")
@@ -97,6 +122,11 @@ def check_broadcast_export(xml_path: Path, params: dict) -> None:
     verify(set(ports), set(params["ports"]), "broadcast port locations")
     port_ids = []
     endpoint_ids = []
+    endpoint_config = params.get("endpoints")
+    macs = []
+    addresses = []
+    if endpoint_config is not None:
+        verify(set(endpoint_config), set(params["ports"]), "broadcast endpoint locations")
     for location in params["ports"]:
         port = ports[location]
         (affiliation,) = port.findall("Relation[@type='AffiliationPort']")
@@ -104,8 +134,25 @@ def check_broadcast_export(xml_path: Path, params: dict) -> None:
         device = objects[device_id]
         verify(device.tag, "EmulatedDevice", f"{location} device")
         (endpoint,) = device.findall("EthIIIf")
+        (ipv4,) = device.findall("Ipv4If")
+        mac = bytes.fromhex(re.sub(r"[:.-]", "", endpoint.attrib["SourceMac"]))
+        verify(len(mac), 6, f"{location} Ethernet MAC octets")
+        source_mac = mac.hex(":")
+        address = IPv4Address(ipv4.attrib["Address"])
         port_ids.append(port.attrib["id"])
         endpoint_ids.append(endpoint.attrib["id"])
+        macs.append(source_mac)
+        addresses.append(address)
+        verify(targets(ipv4, "StackedOnEndpoint"), [endpoint.attrib["id"]],
+               f"{location} IPv4 interface stack")
+        if endpoint_config is not None:
+            expected = endpoint_config[location]
+            verify(source_mac, expected["mac"].lower(), f"{location} Ethernet source MAC")
+            verify(address, IPv4Address(expected["ipv4"]), f"{location} IPv4 address")
+            number_fields(ipv4, {"PrefixLength": expected["prefix_length"]})
+    verify(len(set(endpoint_ids)), len(port_ids), "distinct broadcast Ethernet interfaces")
+    verify(len(set(macs)), len(port_ids), "distinct broadcast source MACs")
+    verify(len(set(addresses)), len(port_ids), "distinct broadcast IPv4 addresses")
     (group_id,) = targets(config, "TrafficDescriptorGroupBinding")
     (descriptor,) = objects[group_id].findall("TrafficDescriptor")
     verify(descriptor.attrib["TrafficPattern"], "BROADCAST", "broadcast traffic pattern")
@@ -120,44 +167,144 @@ def check_broadcast_export(xml_path: Path, params: dict) -> None:
                 for child in port.findall("StreamBlock")
                 if targets(child, "AffiliationStreamBlock") == [stream_id]]
     verify({port.attrib["id"] for port, _ in children}, {port_ids[0]}, "broadcast source port")
+    verify(len(children), 1, "broadcast executable stream count")
     for block in [stream, *(child for _, child in children)]:
         verify(targets(block, "SrcBinding"), endpoint_ids[:1], "stream TX interface")
         verify(sorted(targets(block, "ExpectedRx")), sorted(port_ids[1:]), "stream RX ports")
         frame = ET.fromstring(block.attrib["FrameConfig"])
         dst = frame.findtext("./config/pdus/pdu[@pdu='ethernet:EthernetII']/dstMac", default="")
         verify(dst.lower(), "ff:ff:ff:ff:ff:ff", "stream broadcast destination MAC")
+        src = frame.findtext("./config/pdus/pdu[@pdu='ethernet:EthernetII']/srcMac", default="")
+        verify(src.lower(), macs[0], "stream broadcast source MAC")
 
 
-def check_export(xml_path: Path, params: dict) -> None:
-    root = xml_root(xml_path)
-    project = root.find("Project")
+def executable_steps(container: ET.Element):
+    """TestCenter runs only the direct children selected by each CommandList."""
+    children = {child.attrib["id"]: child for child in container
+                if child.tag.endswith("Command") and "id" in child.attrib}
+    command_ids = container.get("CommandList", "").split()
+    verify(len(set(command_ids)), len(command_ids), f"{container.tag} unique command IDs")
+    for command_id in command_ids:
+        if command_id not in children:
+            raise ValueError(f"{container.tag} references missing command {command_id}")
+        command = children[command_id]
+        verify_active(command)
+        yield command
+        yield from executable_steps(command)
+
+
+def one_step(steps: list[ET.Element], tag: str) -> ET.Element:
+    matches = [step for step in steps if step.tag == tag]
+    verify(len(matches), 1, f"executable {tag} count")
+    return matches[0]
+
+
+def check_iteration_scope(sequence: ET.Element, writer: ET.Element, measurement: list[ET.Element],
+                          iterations: list[ET.Element]) -> None:
+    parents = {child: node for node in sequence.iter() for child in node}
+    scope = parents[writer]
+    verify(scope.tag, "SequencerLoopCommand", "results writer enclosing loop")
+    for step in measurement:
+        verify(parents[step] is scope, True, f"{step.tag} and results writer share a loop")
+    ancestors = {scope}
+    while scope in parents and parents[scope].tag == "SequencerLoopCommand":
+        scope = parents[scope]
+        ancestors.add(scope)
+    for step in iterations:
+        verify(parents[step] in ancestors, True, f"{step.tag} encloses results writer")
+
+
+def check_benchmark_steps(sequence: ET.Element, params: dict, *, rfc2544: bool) -> ET.Element:
     kind = params["test_type"]
-    name = CONFIGS[kind]
-    config = project.find(name + "Config")
-    command = root.find(f".//{name}Command[{name}Config]")
-    if config is None or command is None:
-        raise ValueError(f"Missing {name} configuration or sequencer command")
+    steps = list(executable_steps(sequence))
+    trials = one_step(steps, "BenchmarkIterateTrialCommand")
+    number_fields(trials, {"NumTrials": params["trials"]})
+    frames = one_step(steps, "BenchmarkIterateFrameSizeCommand")
+    verify(frames.attrib["FrameSizeType"], "CUSTOM", "sequencer frame-size mode")
+    number_list(frames, "CustomFrameSizeList", params["frame_sizes"])
+    duration = one_step(steps, "SetDurationCommand")
+    if "duration_sec" in params:
+        verify(duration.attrib["DurationMode"], "SECONDS", "sequencer duration mode")
+        number_fields(duration, {"DurationSeconds": params["duration_sec"]})
+    elif kind == "addr_learning":
+        verify(duration.attrib["DurationMode"], "BURSTS", "address learning duration mode")
+        number_fields(duration, {"DurationBursts": params["learning_rate"]["mac_count"]})
+    else:
+        verify(duration.attrib["DurationMode"], "SECONDS", "address caching duration mode")
 
-    if kind == "throughput":
-        group_path = "./Sequencer/Rfc2544ThroughputSequencerGroupCommand"
-        (iteration,) = root.findall(group_path + "//BenchmarkIterateFrameSizeCommand")
-        verify(iteration.attrib["FrameSizeType"], "CUSTOM", "throughput sequencer frame-size mode")
-        number_list(iteration, "CustomFrameSizeList", params["frame_sizes"])
+    load = one_step(steps, "BenchmarkThroughputLoadSizeCommand" if "search" in params else
+                    "BenchmarkIterateLoadSizeCommand")
+    if "search" in params:
+        search = params["search"]
+        verify(load.attrib["SearchMode"], search["mode"].upper(), "sequencer search mode")
+        verify(load.attrib["LoadUnits"], "PERCENT_LINE_RATE", "sequencer search unit")
+        verify(load.attrib["IgnoreMinMaxLimits"], "FALSE", "sequencer search limits")
+        number_fields(load, {
+            "RateLowerLimit": search["min_pct"], "InitalRate": search["start_pct"],
+            "RateUpperLimit": search["max_pct"], "Resolution": search["resolution_pct"],
+            "RateStep": search["step_pct"], "AcceptableFrameLoss": 0,
+        })
+    if "loads_pct" in params or "rate_pct" in params:
+        loads = params["loads_pct"] if "loads_pct" in params else [params["rate_pct"]]
+        verify(load.attrib["LoadType"], "CUSTOM", "sequencer load mode")
+        verify(load.attrib["LoadUnits"], "PERCENT_LINE_RATE", "sequencer load unit")
+        number_list(load, "CustomLoadList", loads)
+    if "address_count" in params:
+        verify(load.attrib["LoadType"], "FIXED", "address caching load mode")
+        verify(load.attrib["LoadUnits"], "FRAMES_PER_SECOND", "address caching load unit")
+        number_fields(load, {"FixedLoad": params["address_count"]["learning_rate_fps"]})
+    ordered = [one_step(steps, "BenchmarkTestStartCommand")]
+    learning_tag = "BenchmarkTestLearningStartCommand"
+    if not rfc2544 or params.get("learning", "none") != "none":
+        ordered.append(one_step(steps, learning_tag))
+    else:
+        verify(sum(step.tag == learning_tag for step in steps), 0, "executable learning step count")
 
-    objects = {node.attrib["id"]: node for node in root.iter() if "id" in node.attrib}
-    by_location = {
-        "/".join(port.attrib["Location"].rsplit("/", 2)[-2:]): port
-        for port in project.findall("Port")
-    }
-    verify(set(by_location), set(params["ports"]), "configured port locations")
-    port_ids = [by_location[location].attrib["id"] for location in params["ports"]]
-    source, destination = port_ids[:2]
-    group = objects[targets(config, "TrafficDescriptorGroupBinding")[0]]
-    descriptor = group.find("TrafficDescriptor")
-    clone = command.find(name + "Config")
+    writer_tag = "BenchmarkRfc2544ResultsWriteIterationCommand" if rfc2544 else (
+        "BenchmarkRfc2889ResultsWriteIterationCommand"
+    )
+    writer = one_step(steps, writer_tag)
+    verify(writer.attrib["TestCaseType"], TEST_CASES[kind], "benchmark results writer test case")
+    iterations = [trials, frames]
+    if kind in {"forwarding", "max_forwarding"}:
+        iterations.append(one_step(steps, "BenchmarkIterateBurstSizeCommand"))
+    iterations.append(load)
+    if kind in {"addr_caching", "back_to_back"}:
+        iterations.append(duration)
+    verify(set(targets(writer, "IterationCommandBinding")),
+           {step.attrib["id"] for step in iterations}, "writer iteration bindings")
+
+    ordered.extend(iterations)
+    if kind == "addr_caching":
+        ordered.insert(-1, one_step(steps, "BenchmarkIterateAddressCommand"))
+    if duration not in ordered:
+        ordered.append(duration)
+    measurement = [one_step(steps, tag) for tag in (
+        "AnalyzerStartCommand", "GeneratorStartCommand", "GeneratorWaitForStopCommand",
+        "AnalyzerStopCommand",
+    )]
+    check_iteration_scope(sequence, writer, [duration, *measurement], iterations)
+    ordered.extend(measurement)
+    ordered.extend([writer, one_step(steps, "BenchmarkTestStopCommand")])
+    indices = [steps.index(step) for step in ordered]
+    verify(indices, sorted(indices), "benchmark sequence command order")
+    return writer
+
+
+def check_benchmark_configs(config: ET.Element, clone: ET.Element, params: dict) -> None:
+    kind = params["test_type"]
     for test_config in (config, clone):
         if kind == "throughput":
             number_fields(test_config, {"AcceptableFrameLoss": 0})
+        if kind == "back_to_back":
+            number_fields(test_config, {"DurationAcceptableFrameLoss": 0})
+        if kind in {"throughput", "latency", "frame_loss", "back_to_back"}:
+            learning = params.get("learning", "none")
+            verify(test_config.attrib["EnableLearning"], "FALSE" if learning == "none" else "TRUE",
+                   "RFC 2544 enable learning")
+            if learning != "none":
+                verify(test_config.attrib["LearningMode"], learning.upper() + "_LEARNING",
+                       "RFC 2544 learning mode")
         verify(test_config.attrib["FrameSizeIterationMode"], "CUSTOM", "frame-size mode")
         number_list(test_config, "CustomFrameSizeList", params["frame_sizes"])
         number_fields(test_config, {"NumOfTrials": params["trials"]})
@@ -205,50 +352,158 @@ def check_export(xml_path: Path, params: dict) -> None:
                     "MaxLearningRate": rate["max_fps"],
                 },
             )
+
+
+def check_export(xml_path: Path, params: dict) -> None:
+    root = xml_root(xml_path)
+    project = root.find("Project")
+    sequencer = root.find("Sequencer")
+    if project is None or sequencer is None:
+        raise ValueError("Missing project or sequencer in benchmark export")
+    kind = params["test_type"]
+    name = CONFIGS[kind]
+    rfc2544 = name.startswith("Rfc2544")
+    (config,) = project.findall(name + "Config")
+    sequence = sequencer.find(name + "SequencerGroupCommand")
+    if sequence is None:
+        raise ValueError(f"Missing {name} sequencer group")
+    verify(sequencer.attrib["CommandList"].split(), [sequence.attrib["id"]], "benchmark sequence")
+    verify(next(executable_steps(sequencer), None), sequence, "active benchmark sequence")
+    # The vendor stores the command metadata and copied config as direct group children.
+    (command,) = sequence.findall(name + "Command")
+    (clone,) = command.findall(name + "Config")
+    for node in (config, command, clone):
+        verify_active(node)
+    check_benchmark_configs(config, clone, params)
+    writer = check_benchmark_steps(sequence, params, rfc2544=rfc2544)
+
+    objects = {node.attrib["id"]: node for node in root.iter() if "id" in node.attrib}
+    by_location = {
+        "/".join(port.attrib["Location"].rsplit("/", 2)[-2:]): port
+        for port in project.findall("Port")
+    }
+    verify(set(by_location), set(params["ports"]), "configured port locations")
+    topology = params.get("topology", "pair")
+    monitor_location = params.get("monitor_port")
+    if not rfc2544 and topology == "pair" and len(params["ports"]) == 3:
+        # Earlier saved manifests used the third position without an explicit monitor_port.
+        monitor_location = monitor_location or params["ports"][2]
+    active = [by_location[location] for location in params["ports"] if location != monitor_location]
+    active_ids = [port.attrib["id"] for port in active]
+    monitor = [by_location[monitor_location].attrib["id"]] if monitor_location else []
+    (group_id,) = targets(config, "TrafficDescriptorGroupBinding")
+    group = objects[group_id]
+    verify(group.tag, "TrafficDescriptorGroup", "benchmark descriptor group")
+    (descriptor,) = group.findall("TrafficDescriptor")
+    verify_active(descriptor)
+    verify(descriptor.attrib["TrafficPattern"], topology.upper(), "traffic topology")
+    bidirectional = params["direction"] == "bidirectional"
     verify(
         descriptor.attrib["EnableBidirectionalTraffic"],
-        "TRUE" if params["direction"] == "bidirectional" else "FALSE",
+        "TRUE" if bidirectional else "FALSE",
         "traffic direction",
     )
     if "stream" in params:
-        (stream_id,) = command.attrib["StreamBlockList"].split()
-        verify(clone.attrib["UseExistingStreamBlocks"], "TRUE", "supplied stream mode")
-        profile = clone.find("Rfc2544StreamBlockProfile")
-        verify(profile.attrib["StreamBlockList"].split(), [stream_id], "configured stream profile")
-        stream = by_location[params["ports"][0]].find(f"StreamBlock[@id='{stream_id}']")
-        if stream is None:
-            raise ValueError("Supplied stream does not belong to the requested source port")
-        verify(targets(stream, "ExpectedRx"), [destination], "supplied stream destination")
+        check_supplied_streams(command, clone, active, objects, params)
+    else:
+        source = active_ids if topology == "mesh" else active_ids[:1]
+        destination = active_ids if topology == "mesh" else active_ids[1:]
+        verify(set(targets(descriptor, "SrcBinding")), set(source), "benchmark source")
+        verify(set(targets(descriptor, "DstBinding")), set(destination), "benchmark destination")
+        stream_ids = set(command.attrib["StreamBlockList"].split())
+        verify(stream_ids, set(targets(descriptor, "StreamBlockBinding")),
+               "benchmark command stream bindings")
+        check_generated_streams(
+            list(by_location.values()), active_ids, objects, stream_ids, topology, bidirectional,
+        )
+    if not rfc2544:
+        verify(targets(descriptor, "MonitorPortBinding"), monitor, "monitor port binding")
+        verify(command.attrib["MonitorPortList"].split(), monitor, "command monitor port")
+        verify(writer.attrib["MonitorPortList"].split(), monitor,
+               "executable results command monitor port")
+
+
+def check_generated_streams(ports: list[ET.Element], active: list[str],
+                            objects: dict[str, ET.Element], stream_ids: set[str],
+                            topology: str, bidirectional: bool) -> None:
+    endpoint_ports = {}
+    paths = {}
+    expanded = set()
+    for stream_id in stream_ids:
+        stream = objects[stream_id]
+        verify(stream.tag, "StreamBlock", "command stream object")
+        verify_active(stream)
+    for port in ports:
+        port_id = port.attrib["id"]
+        for relation in port.findall("Relation[@type='AffiliationPort']"):
+            device = objects[relation.attrib["source"]]
+            for interface in device.findall("EthIIIf") + device.findall("Ipv4If"):
+                endpoint_ports[interface.attrib["id"]] = port_id
+    for port in ports:
+        port_id = port.attrib["id"]
+        for stream in port.findall("StreamBlock"):
+            verify_active(stream)
+            stream_id = stream.attrib["id"]
+            parents = targets(stream, "AffiliationStreamBlock")
+            origin = stream_id if not parents else parents[0]
+            verify(origin in stream_ids, True, "generated stream in the benchmark command")
+            expanded.add(origin)
+            verify({endpoint_ports[endpoint] for endpoint in targets(stream, "SrcBinding")},
+                   {port_id}, "generated stream source port")
+            paths.setdefault(port_id, set()).update(
+                endpoint_ports[endpoint] for endpoint in targets(stream, "DstBinding")
+            )
+    verify(expanded, stream_ids, "expanded generated stream bindings")
+    first, *others = active
+    expected = {first: set(others)}
+    if topology == "mesh":
+        expected = {port: set(active) - {port} for port in active}
+    elif bidirectional:
+        expected.update({port: {first} for port in others})
+    verify(paths, expected, "generated traffic port paths")
+
+
+def check_supplied_streams(command: ET.Element, clone: ET.Element, ports: list[ET.Element],
+                           objects: dict[str, ET.Element], params: dict) -> None:
+    stream_ids = command.attrib["StreamBlockList"].split()
+    directions = [(ports[0], ports[1], "src", "dst")]
+    if params["direction"] == "bidirectional":
+        directions.append((ports[1], ports[0], "dst", "src"))
+    verify(len(stream_ids), len(directions), "supplied stream count")
+    verify(clone.attrib["UseExistingStreamBlocks"], "TRUE", "supplied stream mode")
+    (profile,) = clone.findall("Rfc2544StreamBlockProfile")
+    verify_active(profile)
+    verify(sorted(profile.attrib["StreamBlockList"].split()), sorted(stream_ids),
+           "configured stream profile")
+    if "search" in params:
+        rate = params["search"]["start_pct"]
+    elif "loads_pct" in params:
+        rate = params["loads_pct"][0]
+    else:
+        rate = params["rate_pct"]
+    for source, destination, src, dst in directions:
+        matches = [stream for stream in source.findall("StreamBlock")
+                   if stream.attrib["id"] in stream_ids]
+        verify(len(matches), 1, "supplied stream source port")
+        stream = matches[0]
+        verify_active(stream)
+        verify(targets(stream, "ExpectedRx"), [destination.attrib["id"]],
+               "supplied stream destination")
         verify(stream.attrib["FrameLengthMode"], "FIXED", "supplied stream frame mode")
         number_fields(stream, {"FixedFrameLength": params["frame_sizes"][0]})
         load = objects[targets(stream, "AffiliationStreamBlockLoadProfile")[0]]
         verify(load.attrib["LoadUnit"], "PERCENT_LINE_RATE", "supplied stream load unit")
-        if "search" in params:
-            rate = params["search"]["start_pct"]
-        elif "loads_pct" in params:
-            rate = params["loads_pct"][0]
-        else:
-            rate = params["rate_pct"]
         number_fields(load, {"Load": rate})
-        check_frame(stream, params["stream"])
-    else:
-        verify(targets(descriptor, "SrcBinding"), [source], "benchmark source")
-        verify(targets(descriptor, "DstBinding"), [destination], "benchmark destination")
-    if len(port_ids) == 3:
-        monitor = port_ids[2:]
-        verify(targets(descriptor, "MonitorPortBinding"), monitor, "monitor port binding")
-        verify(command.attrib["MonitorPortList"].split(), monitor, "command monitor port")
-        writers = root.findall(".//BenchmarkRfc2889ResultsWriteIterationCommand")
-        verify(
-            [w.attrib["MonitorPortList"].split() for w in writers if w.attrib["MonitorPortList"]],
-            [monitor],
-            "results command monitor port",
-        )
+        check_frame(stream, params["stream"], src, dst)
 
 
-def check_frame(stream: ET.Element, params: dict) -> None:
-    row = dict(l3_protocol="ipv4", mac_src=params["src_mac"], mac_dst=params["dst_mac"],
-               ip_src_addr=params["src_ip"], ip_dst_addr=params["dst_ip"])
+def check_frame(stream: ET.Element, params: dict, src: str, dst: str) -> None:
+    row = dict(mac_src=params[f"{src}_mac"], mac_dst=params[f"{dst}_mac"])
+    if "src_ip" in params:
+        row.update(l3_protocol="ipv4",
+                   ip_src_addr=params[f"{src}_ip"], ip_dst_addr=params[f"{dst}_ip"])
+    if "ether_type" in params:
+        row["ether_type"] = params["ether_type"]
     if "vlan_id" in params:
         row.update(vlan_id=params["vlan_id"], vlan_user_priority=params["vlan_pcp"])
     check_headers(stream, row)
