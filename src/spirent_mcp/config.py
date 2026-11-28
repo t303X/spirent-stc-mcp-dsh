@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .core.errors import MCPError
+from .vendor_runtime import _installed_tcl_defaults
 
 DEFAULT_CONFIG_FILE = "config.json"
 
@@ -145,31 +146,6 @@ def _from_env() -> dict[str, Any]:
         else:
             out[key] = value
     return out
-
-
-def _installed_tcl_defaults() -> dict[str, str]:
-    """Return paths from the Windows TestCenter 5.18 installer registration."""
-    try:
-        import winreg
-    except ImportError:
-        return {}
-
-    key_path = r"SOFTWARE\Spirent Communications\Spirent TestCenter x64\5.18"
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0,
-                            winreg.KEY_READ | winreg.KEY_WOW64_32KEY) as key:
-            target, value_type = winreg.QueryValueEx(key, "TARGETDIR")
-        if value_type not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or not target.strip():
-            return {}
-        application = Path(os.path.expandvars(target)) / "Spirent TestCenter Application"
-        tclsh = application / "Tcl" / "bin" / "tclsh86.exe"
-        if (application.is_absolute() and tclsh.is_file()
-                and (application / "pkgIndex.tcl").is_file()
-                and (application / "SpirentTestCenter.tcl").is_file()):
-            return {"tclsh": str(tclsh), "tcl_lib_dir": str(application)}
-    except OSError:
-        return {}
-    return {}
 
 
 def load_config(path: str | Path | None = None) -> Config:

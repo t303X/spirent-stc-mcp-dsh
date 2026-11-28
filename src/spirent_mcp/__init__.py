@@ -1,4 +1,4 @@
-"""Spirent TestCenter thin MCP server (stdio)."""
+"""Spirent TestCenter vendor configuration service for DSH."""
 from __future__ import annotations
 
 __version__ = "0.1.0"

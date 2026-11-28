@@ -18,7 +18,11 @@ CREATE_NO_WINDOW = 0x08000000
 
 class TclBridge:
     def __init__(self, tclsh: str, lib_dir: str, boot_path: str | Path | None = None,
-                 boot_timeout: float = 60.0):
+                 boot_timeout: float = 60.0, *, env: dict[str, str] | None = None,
+                 cwd: Path | None = None, log_path: Path | None = None):
+        self.env = env
+        self.cwd = cwd
+        self.log_path = log_path
         self.tclsh = tclsh
         self.lib_dir = lib_dir
         self.boot_path = Path(boot_path or Path(__file__).with_name("boot.tcl"))
@@ -41,13 +45,13 @@ class TclBridge:
         self._hello.clear()
         self._hello_line = None
         self._dead.clear()
-        env = os.environ.copy()
+        env = dict(self.env) if self.env is not None else os.environ.copy()
         env["STC_TCL_LIB_DIR"] = self.lib_dir
         flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
         self._proc = subprocess.Popen(
             [self.tclsh, str(self.boot_path)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, creationflags=flags,
+            env=env, cwd=self.cwd, creationflags=flags,
         )
         self._job = JobObject()
         self._job.assign(self._proc)
@@ -97,6 +101,10 @@ class TclBridge:
                 q = self._queues.pop(resp.seq, None)
             if q:
                 q.put(resp)
+        if self.log_path and self._parser.noise:
+            with self.log_path.open("ab") as log:
+                log.write(self._parser.noise)
+            self._parser.noise.clear()
 
     def _drain_stderr(self) -> None:
         assert self._proc and self._proc.stderr
@@ -104,6 +112,9 @@ class TclBridge:
             line = self._proc.stderr.readline()
             if not line:
                 break
+            if self.log_path:
+                with self.log_path.open("ab") as log:
+                    log.write(line)
 
     def _fail_all(self, exc: MCPError) -> None:
         with self._lock:
@@ -112,9 +123,11 @@ class TclBridge:
         for q in queues:
             q.put(exc)  # type: ignore[arg-type]
 
-    def eval(self, tcl: str, timeout_s: float = 30.0) -> str:
+    def eval(self, tcl: str, timeout_s: float = 30.0, *, start_if_needed: bool = True) -> str:
         proc = self._proc
         if proc is None or proc.poll() is not None:
+            if not start_if_needed:
+                raise MCPError("E_TCL_DIED", "Session is closed", stage="bridge")
             self._proc = None
             self.start()
             proc = self._proc
@@ -168,6 +181,12 @@ class TclBridge:
         self._hello.clear()
         self._hello_line = None
         self._dead.set()
+
+    def interrupt(self) -> None:
+        """Interrupt a running request. Its owner closes the bridge after the reader exits."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.kill()
 
     def close(self) -> None:
         if self._proc and self._proc.poll() is None:

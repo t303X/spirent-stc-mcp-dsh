@@ -1,0 +1,168 @@
+"""Check TestCenter traffic and protocol XML against the saved request in a run folder."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import xml.etree.ElementTree as ET
+from decimal import Decimal
+from ipaddress import ip_address
+from pathlib import Path
+
+
+def _match(observed, expected, field: str) -> None:
+    if observed != expected:
+        raise ValueError(f"{field}: expected {expected!r}, found {observed!r}")
+
+
+def _one(elements: list[ET.Element], tag: str) -> ET.Element:
+    _match(len(elements), 1, tag + " count")
+    return elements[0]
+
+
+def _attrs(element: ET.Element, expected: dict) -> None:
+    for field, value in expected.items():
+        _match(element.get(field), str(value), f"{element.tag}.{field}")
+
+
+def _stream(element: ET.Element, row: dict, ports: dict, ids: dict) -> None:
+    _attrs(element, {"FrameLengthMode": "FIXED", "FixedFrameLength": row["frame_size"]})
+    if "name" in row:
+        _attrs(element, {"Name": row["name"]})
+    relations = element.findall("Relation")
+    rx = {rel.get("target") for rel in relations if rel.get("type") == "ExpectedRx"}
+    _match(rx, {ports[port].get("id") for port in row["rx_ports"]}, "ExpectedRx port IDs")
+    load = _one([ids[rel.get("target")] for rel in relations
+                 if rel.get("type") == "AffiliationStreamBlockLoadProfile"], "load profile")
+    for option, unit in {"rate_pps": "FRAMES_PER_SECOND", "rate_bps": "BITS_PER_SECOND",
+                         "rate_percent": "PERCENT_LINE_RATE"}.items():
+        if option in row:
+            _attrs(load, {"LoadUnit": unit})
+            _match(Decimal(load.get("Load", "NaN")), Decimal(str(row[option])), option)
+
+    check_headers(element, row)
+
+
+def check_headers(element: ET.Element, row: dict) -> None:
+    """Verify the actual packet header stack, including implicit TestCenter field defaults."""
+    pdus = ET.fromstring(element.attrib["FrameConfig"]).findall("./config/pdus/pdu")
+    l3, l4 = row.get("l3_protocol"), row.get("l4_protocol")
+    expected_pdus = ["ethernet:EthernetII"]
+    if l3:
+        expected_pdus.append({"ipv4": "ipv4:IPv4", "ipv6": "ipv6:IPv6"}[l3])
+    if l4:
+        expected_pdus.append({"tcp": "tcp:Tcp", "udp": "udp:Udp"}[l4])
+    _match([pdu.get("pdu") for pdu in pdus], expected_pdus, "frame headers")
+    l2 = pdus[0]
+    # FrameConfig omits attributes that match the installed 5.18 header defaults.
+    for field, key, default in (("srcMac", "mac_src", "00:10:94:00:00:02"),
+                                ("dstMac", "mac_dst", "00:00:01:00:00:01")):
+        _match(l2.findtext(field, default).lower(), row[key].lower(), field)
+    if "ether_type" in row:
+        _match(l2.findtext("etherType", "88B5").upper(), row["ether_type"], "EtherType")
+    tags = l2.findall("./vlans/Vlan")
+    if "vlan_id" in row:
+        vlan = _one(tags, "VLAN tag")
+        _match(vlan.findtext("id", "100"), str(row["vlan_id"]), "VLAN ID")
+        if "vlan_user_priority" in row:
+            _match(int(vlan.findtext("pri", "0"), 2), row["vlan_user_priority"], "VLAN priority")
+    else:
+        _match(len(tags), 0, "VLAN tag count")
+
+    if l3:
+        ip = pdus[1]
+        ip_key = "ip" if l3 == "ipv4" else "ipv6"
+        default_addresses = ("192.85.1.2", "192.0.0.1") if l3 == "ipv4" else ("2000::2", "2000::1")
+        for field, key, default in (
+            ("sourceAddr", "src", default_addresses[0]), ("destAddr", "dst", default_addresses[1]),
+        ):
+            address = ip_address(row[f"{ip_key}_{key}_addr"])
+            _match(ip_address(ip.findtext(field, default)), address, field)
+        if "ip_dscp" in row:
+            high = int(ip.findtext("./tosDiffserv/diffServ/dscpHigh", "0"))
+            low = int(ip.findtext("./tosDiffserv/diffServ/dscpLow", "0"))
+            _match(high * 8 + low, row["ip_dscp"], "IPv4 DSCP")
+    if l4:
+        l4_pdu = pdus[2]
+        for field, key in (("sourcePort", "src"), ("destPort", "dst")):
+            _match(l4_pdu.findtext(field, "1024"), str(row[f"{l4}_{key}_port"]), field)
+
+
+def _protocol(root: ET.Element, row: dict, port: ET.Element) -> None:
+    protocol = row["protocol"]
+    tag = {"bgp": "BgpRouterConfig", "ospf": "Ospfv2RouterConfig", "dhcp": "Dhcpv4BlockConfig"}[
+        protocol
+    ]
+    config = _one(list(root.iter(tag)), tag)
+    owner = next(element for element in root.iter() if config in element)
+    affiliations = port.findall("./Relation[@type='AffiliationPort']")
+    if owner.get("id") not in {item.get("source") for item in affiliations}:
+        raise ValueError(f"{tag} is not affiliated with {row['port']}")
+
+    if protocol == "dhcp":
+        _attrs(owner, {"DeviceCount": row["num_sessions"]})
+        config_port = _one(port.findall("Dhcpv4PortConfig"), "Dhcpv4PortConfig")
+        _attrs(config_port, {
+            "RequestRate": row["request_rate"], "ReleaseRate": row["release_rate"],
+        })
+        ethernet = _one(owner.findall("EthIIIf"), "EthIIIf")
+        _match(ethernet.attrib["SourceMac"].replace(".", ":").lower(),
+               row["mac_addr"].lower(), "DHCP client MAC")
+        return
+
+    _attrs(owner, {"DeviceCount": 1})
+    interface = _one(owner.findall("Ipv4If"), "Ipv4If")
+    if protocol == "bgp":
+        _attrs(config, {"AsNum": row["local_as"], "DutAsNum": row["remote_as"],
+                        "DutIpv4Addr": row["remote_ip_addr"], "IpVersion": "IPV4"})
+        _attrs(owner, {"RouterId": row["local_router_id"]})
+        _attrs(interface, {"Address": row["local_ip_addr"], "PrefixLength": row["netmask"],
+                           "Gateway": row["next_hop_ip"]})
+    else:
+        network_type = {"broadcast": "BROADCAST", "ptop": "P2P", "native": "NATIVE"}
+        _attrs(config, {"NetworkType": network_type[row["network_type"]], "AreaId": row["area_id"]})
+        _attrs(owner, {"RouterId": row["router_id"]})
+        _attrs(interface, {
+            "Address": row["intf_ip_addr"], "PrefixLength": row["intf_prefix_length"],
+            "Gateway": row["gateway_ip_addr"],
+        })
+
+
+def check_export(path: str | Path, params: dict) -> None:
+    """Validate the submitted ports and traffic or protocol fields exported to XML."""
+    data = Path(path).read_bytes()
+    encoding = re.search(br"encoding=['\"]([^'\"]+)['\"]", data[:100])
+    root = ET.fromstring(data.decode(encoding[1].decode("ascii") if encoding else "utf-8-sig"))
+    row = params
+    ports = {"/".join(port.attrib["Location"].split("/")[-2:]): port for port in root.iter("Port")}
+    _match(set(ports), set(row["ports"]), "connected logical ports")
+    ids = {element.get("id"): element for element in root.iter() if "id" in element.attrib}
+    streams = row.get("streams", [])
+    for location, port in ports.items():
+        submitted = [stream for stream in streams if stream["tx_port"] == location]
+        exported = port.findall("StreamBlock")
+        _match(len(exported), len(submitted), f"{location} stream count")
+        for element, stream in zip(exported, submitted, strict=True):
+            _stream(element, stream, ports, ids)
+    if "protocol" in row:
+        _protocol(root, row, ports[row["port"]])
+
+
+def main() -> None:
+    """Verify each requested run directory and fail at the first mismatch."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", nargs="+", type=Path)
+    for directory in parser.parse_args().run:
+        try:
+            request = json.loads((directory / "params.json").read_text(encoding="utf-8"))
+            if request["method"] not in {"traffic", "protocol"}:
+                raise ValueError("Expected a traffic or protocol run folder")
+            check_export(directory / "config.xml", request["params"])
+        except (ValueError, OSError, ET.ParseError, KeyError) as error:
+            parser.exit(1, f"{directory}: {error}\n")
+        print(f"{directory}: exported fields match")
+
+
+if __name__ == "__main__":
+    main()

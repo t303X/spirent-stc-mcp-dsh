@@ -1,12 +1,17 @@
 #requires -Version 7.0
-# TclLibPaths accepts directories containing pkgIndex.tcl for TclX, tDOM and Tcllib (json/rest).
-# Example from this checkout: -TclLibPaths @('output/tclx-build/packages', 'output/vendor-deps/magicsplat/Tcl8.6/lib/tdom0.9.6', 'output/vendor-deps/magicsplat/Tcl8.6/lib/tcllib')
+# Explicit TclLibPaths can be supplied for independent vendor installation diagnostics.
 param([ValidateSet('throughput','latency','fl','b2b','forwarding_test','max_forward_test',
     'addr_caching_capacity','addr_learn_rate','broadcast','vlan_broadcast','bgp','ospf','dhcp')]
     [string[]]$Cases = @('throughput','latency','fl','b2b','forwarding_test','max_forward_test',
     'addr_caching_capacity','addr_learn_rate','broadcast','vlan_broadcast','bgp','ospf','dhcp'),
     [string[]]$TclLibPaths = @(), [string]$ReadbackXml)
 $ErrorActionPreference = 'Stop'
+if (-not $TclLibPaths -and -not $ReadbackXml) {
+    $python = Join-Path $PSScriptRoot '../../.venv/Scripts/python.exe'
+    $report = & $python -I -m spirent_mcp.vendor_runtime check --packages-only
+    if ($LASTEXITCODE -ne 0) { throw "Vendor Tcl dependency check failed: $report" }
+    $TclLibPaths = ($report | Out-String | ConvertFrom-Json).lib_paths
+}
 $reg = 'HKLM:/SOFTWARE/WOW6432Node/Spirent Communications/Spirent TestCenter x64/5.18/Components/Spirent TestCenter Application x64'
 $app = Join-Path (Get-ItemProperty -LiteralPath $reg).TARGETDIR 'Spirent TestCenter Application'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../output/vendor-offline'))

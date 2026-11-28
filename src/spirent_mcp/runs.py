@@ -1,0 +1,202 @@
+"""One offline vendor session per export. Each run owns its Tcl process and files."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from . import benchmark_xml
+from .bridge.tcl_bridge import TclBridge
+from .core.errors import MCPError
+from .core.safety import allowlisted, validate_chassis
+from .core.tcl import tcl_value
+from .traffic_xml import check_export as check_traffic_export
+from .vendor_runtime import discover_runtime
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNS = ROOT / "output" / "runs"
+VENDOR = Path(__file__).with_name("vendor")
+SCRIPTS = {"rfc2544": "bench", "rfc2889": "bench", "traffic": "traffic",
+           "protocol": "traffic", "native": "native"}
+
+
+def labs() -> dict:
+    return json.loads((ROOT / "config" / "labs.json").read_text(encoding="utf-8"))
+
+
+def validate_lab(lab: str, ports: list[str]) -> str:
+    profile = labs().get(lab)
+    if not profile:
+        raise ValueError(f"Unknown lab {lab!r}. See stc_labs.")
+    if not ports or len(set(ports)) != len(ports) or not profile["ports"]:
+        raise ValueError("Supply distinct ports from the lab profile.")
+    allowlisted(ports, profile["ports"])
+    return validate_chassis(profile["chassis"])
+
+
+def save_json(path: Path, data: dict) -> None:
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def literal(value) -> str:
+    if isinstance(value, dict):
+        items = " ".join(f"{tcl_value(k)} {literal(v)}" for k, v in value.items())
+        return f"[dict create {items}]"
+    if isinstance(value, list):
+        return "[list " + " ".join(map(literal, value)) + "]"
+    return tcl_value(value)
+
+
+@dataclass
+class Job:
+    bridge: TclBridge | None = None
+    cancelled: bool = False
+    phase: str = "queued"
+    done: threading.Event = field(default_factory=threading.Event)
+
+
+_jobs: dict[str, Job] = {}
+_lock = threading.RLock()
+_vendor_slot = threading.Lock()
+
+
+def status(run_id: str | None = None) -> dict:
+    if run_id is None:
+        with _lock:
+            return {"active_in_this_service": list(_jobs)}
+    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}", run_id):
+        raise ValueError("Invalid run ID")
+    with _lock:
+        if run_id in _jobs:
+            job = _jobs[run_id]
+            return {"run_id": run_id, "state": "stopping" if job.cancelled else job.phase}
+    result = RUNS / run_id / "results.json"
+    if result.exists():
+        return json.loads(result.read_text(encoding="utf-8"))
+    if (result.parent / "params.json").exists():
+        return {"run_id": run_id, "state": "no_final_receipt"}
+    raise ValueError("Unknown run ID")
+
+
+def _interrupt(job: Job) -> None:
+    job.cancelled = True
+    if job.bridge:
+        job.bridge.interrupt()
+
+
+def stop(run_id: str) -> dict:
+    with _lock:
+        job = _jobs.get(run_id)
+        if job is None:
+            return status(run_id)
+        _interrupt(job)
+    job.done.wait(timeout=8)
+    return status(run_id)
+
+
+def panic() -> dict:
+    with _lock:
+        ids = list(_jobs)
+        for job in _jobs.values():
+            _interrupt(job)
+    return {"mode": "offline", "runs": [stop(key) for key in ids]}
+
+
+def run(method: str, lab: str, params: dict, mode: str) -> dict:
+    if mode != "offline":
+        raise ValueError("Live mode requires a commissioned hardware lab. Available mode: offline.")
+    chassis = validate_lab(lab, params["ports"])
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id = f"{stamp}-{uuid4().hex[:12]}"
+    folder = RUNS / run_id
+    folder.mkdir(parents=True)
+    save_json(folder / "params.json", dict(method=method, lab=lab, mode=mode, params=params))
+    log = folder / "run.log"
+    log.touch()
+    xml = folder / "config.xml"
+    # Only publish the final XML after native SaveAsXml reports completion.
+    pending = folder / "pending.xml"
+    job = Job()
+    result = {"run_id": run_id, "mode": mode, "method": method, "verdict": "NOT_EVALUATED",
+              "rows": [], "sanity": {"traffic_sent": False}, "directory": str(folder)}
+    with _lock:
+        _jobs[run_id] = job
+    bridge = None
+    scratch = None
+    acquired = False
+    try:
+        # Independent cold BLL startups can exceed the vendor startup timeout under contention.
+        while not acquired:
+            with _lock:
+                if job.cancelled:
+                    raise InterruptedError()
+            acquired = _vendor_slot.acquire(timeout=0.25)
+        with _lock:
+            if job.cancelled:
+                raise InterruptedError()
+            job.phase = "running"
+        runtime = discover_runtime()
+        scratch = tempfile.TemporaryDirectory(
+            dir=RUNS.parent, prefix="tc-", ignore_cleanup_errors=True)
+        cwd = Path(scratch.name)
+        env = runtime.environment(cwd)
+        env["STC_DEFER_PACKAGE_LOAD"] = "1"
+        bridge = TclBridge(str(runtime.tclsh), str(runtime.app), env=env,
+                           cwd=cwd, log_path=log, boot_timeout=30)
+        bridge.start()
+        with _lock:
+            if job.cancelled:
+                raise InterruptedError()
+            job.bridge = bridge
+        modules = [VENDOR / "session.tcl", VENDOR / (SCRIPTS[method] + ".tcl")]
+        script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
+        script += [f"source {literal(p.as_posix())}" for p in modules]
+        script += [f"set ports [stage2_open {literal(chassis)} {literal(params['ports'])}]",
+                   f"puts [stage2_{method} {literal(params)} $ports]",
+                   f"stage2_save {literal(pending.as_posix())}"]
+        receipt = bridge.eval("\n".join(script), timeout_s=240, start_if_needed=False)
+        with log.open("a", encoding="utf-8") as file:
+            file.write(receipt + "\n")
+        if method in {"rfc2544", "rfc2889"}:
+            benchmark_xml.check_export(pending, params)
+            result["sanity"]["xml_fields_verified"] = True
+        elif method in {"traffic", "protocol"}:
+            check_traffic_export(pending, params)
+            result["sanity"]["xml_fields_verified"] = True
+        with _lock:
+            if not job.cancelled:
+                pending.replace(xml)
+                result.update(state="exported", xml=str(xml), params=params)
+    except Exception as exc:
+        raw = (exc.raw or str(exc)) if isinstance(exc, MCPError) else str(exc)
+        with log.open("a", encoding="utf-8") as file:
+            file.write(raw + "\n")
+        result.update(state="error", error=raw)
+    finally:
+        try:
+            if bridge:
+                bridge.close()
+            if scratch:
+                scratch.cleanup()
+        finally:
+            if acquired:
+                _vendor_slot.release()
+            with _lock:
+                if job.cancelled and not xml.exists():
+                    result.update(state="stopped")
+                    result.pop("error", None)
+                pending.unlink(missing_ok=True)
+                try:
+                    save_json(folder / "results.json", result)
+                finally:
+                    _jobs.pop(run_id, None)
+                    job.done.set()
+    return result

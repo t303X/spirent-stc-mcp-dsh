@@ -1,5 +1,15 @@
 # mcp_dev — 通用 TestCenter 测试 Agent
 
+## 当前入口 · 阶段 2
+
+本轮验证结果和三份厂商 XML 路径见[一页核实报告](docs/stage2/阶段2核实报告.pdf)。
+
+DSH 桌面通过一个名为 `stc` 的 stdio 服务使用 TestCenter。四个配置工具接收结构化参数，调用本机 5.18 高层接口并导出 XML。每次导出的参数、XML、结果和日志保存在 `output/runs/`。离线会话的性能结论为 `NOT_EVALUATED`。
+
+在这个 Git 工作副本用 Python 3.10 或更高版本建立 `.venv`，运行 `.venv\Scripts\python -m pip install -e .`。按[运行环境说明](docs/vendor-runtime.md)准备 Tcl 扩展，再运行 `.venv\Scripts\python scripts/register_dsh.py` 注册桌面连接。开发时可用 `.venv\Scripts\python scripts/check_stage2.py tagged monitor` 通过真实 MCP 入口复核两项扩展配置。台架端口配置在 `config/labs.json`。
+
+## R9 历史资料
+
 2026-11-28 的产品使用方式、常用台架和第一版停止条件见[产品验收](docs/产品验收.md)。后续工程约定见 [GOAL.md](GOAL.md)。
 
 下述 **771 通过、1 跳过、0 失败** 是 2026-11-15 源码基线的历史记录。

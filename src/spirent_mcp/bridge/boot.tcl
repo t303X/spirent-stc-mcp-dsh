@@ -7,7 +7,7 @@ encoding system utf-8
 if {[info exists env(STC_TCL_LIB_DIR)] && $env(STC_TCL_LIB_DIR) ne ""} {
     lappend auto_path $env(STC_TCL_LIB_DIR)
 }
-if {[catch {package require SpirentTestCenter} err]} {
+if {![info exists env(STC_DEFER_PACKAGE_LOAD)] && [catch {package require SpirentTestCenter} err]} {
     puts "HELLO 0 [info patchlevel] [string map {\n { }} $err]"
     flush stdout
     exit 1
