@@ -61,7 +61,7 @@ def xml_root(xml_path: Path) -> ET.Element:
     return ET.fromstring(raw.decode(declaration[1].decode("ascii")) if declaration else raw)
 
 
-def check_broadcast_export(xml_path: Path, params: dict) -> None:
+def check_broadcast_export(xml_path: Path, params: dict) -> list[str]:
     """Verify the native broadcast benchmark's executable export and endpoint bindings."""
     root = xml_root(xml_path)
     name = "Rfc2889BroadcastFrameForwarding"
@@ -168,7 +168,8 @@ def check_broadcast_export(xml_path: Path, params: dict) -> None:
                 if targets(child, "AffiliationStreamBlock") == [stream_id]]
     verify({port.attrib["id"] for port, _ in children}, {port_ids[0]}, "broadcast source port")
     verify(len(children), 1, "broadcast executable stream count")
-    for block in [stream, *(child for _, child in children)]:
+    (source, child), = children
+    for block in (stream, child):
         verify(targets(block, "SrcBinding"), endpoint_ids[:1], "stream TX interface")
         verify(sorted(targets(block, "ExpectedRx")), sorted(port_ids[1:]), "stream RX ports")
         frame = ET.fromstring(block.attrib["FrameConfig"])
@@ -176,6 +177,10 @@ def check_broadcast_export(xml_path: Path, params: dict) -> None:
         verify(dst.lower(), "ff:ff:ff:ff:ff:ff", "stream broadcast destination MAC")
         src = frame.findtext("./config/pdus/pdu[@pdu='ethernet:EthernetII']/srcMac", default="")
         verify(src.lower(), macs[0], "stream broadcast source MAC")
+    locations = dict(zip(port_ids, params["ports"], strict=True))
+    return format_traffic_paths(
+        {source.attrib["id"]: set(targets(child, "ExpectedRx"))}, locations,
+    )
 
 
 def executable_steps(container: ET.Element):
@@ -354,7 +359,16 @@ def check_benchmark_configs(config: ET.Element, clone: ET.Element, params: dict)
             )
 
 
-def check_export(xml_path: Path, params: dict) -> None:
+def format_traffic_paths(paths: dict[str, set[str]], locations: dict[str, str]) -> list[str]:
+    return [
+        f"{source} -> {destination}"
+        for source_id, source in locations.items()
+        for destination_id, destination in locations.items()
+        if destination_id in paths.get(source_id, ())
+    ]
+
+
+def check_export(xml_path: Path, params: dict) -> list[str]:
     root = xml_root(xml_path)
     project = root.find("Project")
     sequencer = root.find("Sequencer")
@@ -404,7 +418,7 @@ def check_export(xml_path: Path, params: dict) -> None:
         "traffic direction",
     )
     if "stream" in params:
-        check_supplied_streams(command, clone, active, objects, params)
+        paths = check_supplied_streams(command, clone, active, objects, params)
     else:
         source = active_ids if topology == "mesh" else active_ids[:1]
         destination = active_ids if topology == "mesh" else active_ids[1:]
@@ -413,7 +427,7 @@ def check_export(xml_path: Path, params: dict) -> None:
         stream_ids = set(command.attrib["StreamBlockList"].split())
         verify(stream_ids, set(targets(descriptor, "StreamBlockBinding")),
                "benchmark command stream bindings")
-        check_generated_streams(
+        paths = check_generated_streams(
             list(by_location.values()), active_ids, objects, stream_ids, topology, bidirectional,
         )
     if not rfc2544:
@@ -421,11 +435,13 @@ def check_export(xml_path: Path, params: dict) -> None:
         verify(command.attrib["MonitorPortList"].split(), monitor, "command monitor port")
         verify(writer.attrib["MonitorPortList"].split(), monitor,
                "executable results command monitor port")
+    locations = {by_location[location].attrib["id"]: location for location in params["ports"]}
+    return format_traffic_paths(paths, locations)
 
 
 def check_generated_streams(ports: list[ET.Element], active: list[str],
                             objects: dict[str, ET.Element], stream_ids: set[str],
-                            topology: str, bidirectional: bool) -> None:
+                            topology: str, bidirectional: bool) -> dict[str, set[str]]:
     endpoint_ports = {}
     paths = {}
     expanded = set()
@@ -461,10 +477,11 @@ def check_generated_streams(ports: list[ET.Element], active: list[str],
     elif bidirectional:
         expected.update({port: {first} for port in others})
     verify(paths, expected, "generated traffic port paths")
+    return paths
 
 
 def check_supplied_streams(command: ET.Element, clone: ET.Element, ports: list[ET.Element],
-                           objects: dict[str, ET.Element], params: dict) -> None:
+                           objects: dict[str, ET.Element], params: dict) -> dict[str, set[str]]:
     stream_ids = command.attrib["StreamBlockList"].split()
     directions = [(ports[0], ports[1], "src", "dst")]
     if params["direction"] == "bidirectional":
@@ -481,20 +498,23 @@ def check_supplied_streams(command: ET.Element, clone: ET.Element, ports: list[E
         rate = params["loads_pct"][0]
     else:
         rate = params["rate_pct"]
+    paths = {}
     for source, destination, src, dst in directions:
         matches = [stream for stream in source.findall("StreamBlock")
                    if stream.attrib["id"] in stream_ids]
         verify(len(matches), 1, "supplied stream source port")
         stream = matches[0]
         verify_active(stream)
-        verify(targets(stream, "ExpectedRx"), [destination.attrib["id"]],
-               "supplied stream destination")
+        receivers = targets(stream, "ExpectedRx")
+        verify(receivers, [destination.attrib["id"]], "supplied stream destination")
+        paths[source.attrib["id"]] = set(receivers)
         verify(stream.attrib["FrameLengthMode"], "FIXED", "supplied stream frame mode")
         number_fields(stream, {"FixedFrameLength": params["frame_sizes"][0]})
         load = objects[targets(stream, "AffiliationStreamBlockLoadProfile")[0]]
         verify(load.attrib["LoadUnit"], "PERCENT_LINE_RATE", "supplied stream load unit")
         number_fields(load, {"Load": rate})
         check_frame(stream, params["stream"], src, dst)
+    return paths
 
 
 def check_frame(stream: ET.Element, params: dict, src: str, dst: str) -> None:

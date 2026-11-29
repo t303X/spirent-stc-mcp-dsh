@@ -42,6 +42,8 @@ def test_real_stdio_surface_and_offline_guards():
             labs = await call("stc_labs")
             assert labs["available_modes"] == ["offline"]
             assert labs["labs"]["offline-demo"]["ports"] == ["1/1", "1/2", "1/3", "1/4"]
+            demo = labs["labs"]["offline-demo"]
+            assert demo["port_speed_bps"] == dict.fromkeys(demo["ports"])
             methods = await call("stc_methods")
             assert methods["methods"] == {name: tools[name] for name in BENCHMARK_TOOLS}
             assert methods["broadcast"]["requires_user_confirmed_plan"] is True

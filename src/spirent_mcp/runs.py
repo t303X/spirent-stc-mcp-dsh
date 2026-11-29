@@ -6,6 +6,8 @@ import os
 import re
 import tempfile
 import threading
+from concurrent.futures import Future, wait
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,12 +63,13 @@ class Job:
     bridge: TclBridge | None = None
     cancelled: bool = False
     phase: str = "queued"
-    done: threading.Event = field(default_factory=threading.Event)
+    receipt: Future[dict] = field(default_factory=Future)
 
 
 _jobs: dict[str, Job] = {}
 _lock = threading.RLock()
-_vendor_slot = threading.Lock()
+_changed = threading.Condition(_lock)
+_inflight: dict[str, Job] = {}
 
 
 def status(run_id: str | None = None) -> dict:
@@ -89,6 +92,7 @@ def status(run_id: str | None = None) -> dict:
 
 def _interrupt(job: Job) -> None:
     job.cancelled = True
+    _changed.notify_all()
     if job.bridge:
         job.bridge.interrupt()
 
@@ -99,7 +103,7 @@ def stop(run_id: str) -> dict:
         if job is None:
             return status(run_id)
         _interrupt(job)
-    job.done.wait(timeout=8)
+    wait([job.receipt], timeout=8)
     return status(run_id)
 
 
@@ -115,34 +119,59 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
     if mode != "offline":
         raise ValueError("Live mode requires a commissioned hardware lab. Available mode: offline.")
     chassis = validate_lab(lab, params["ports"])
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"{stamp}-{uuid4().hex[:12]}"
-    folder = RUNS / run_id
-    folder.mkdir(parents=True)
-    save_json(folder / "params.json", dict(method=method, lab=lab, mode=mode, params=params))
+    params = deepcopy(params)
+    manifest = dict(method=method, lab=lab, mode=mode, params=params)
+    key = json.dumps([chassis, manifest], sort_keys=True)
+    with _changed:
+        job = _inflight.get(key)
+        owner = job is None or job.cancelled
+        if owner:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            run_id = f"{stamp}-{uuid4().hex[:12]}"
+            folder = RUNS / run_id
+            folder.mkdir(parents=True)
+            save_json(folder / "params.json", manifest)
+            (folder / "run.log").touch()
+            job = _jobs[run_id] = _inflight[key] = Job()
+    if not owner:
+        return deepcopy(job.receipt.result())
+
+    error = None
+    try:
+        result = _execute(run_id, folder, job, method, chassis, params, mode)
+        shared_result = deepcopy(result)
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        with _changed:
+            _jobs.pop(run_id)
+            if _inflight.get(key) is job:
+                del _inflight[key]
+            if error is None:
+                job.receipt.set_result(shared_result)
+            else:
+                job.receipt.set_exception(error)
+            _changed.notify_all()
+    return result
+
+
+def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
+             params: dict, mode: str) -> dict:
     log = folder / "run.log"
-    log.touch()
     xml = folder / "config.xml"
     # Only publish the final XML after native SaveAsXml reports completion.
     pending = folder / "pending.xml"
-    job = Job()
     result = {"run_id": run_id, "mode": mode, "method": method, "verdict": "NOT_EVALUATED",
               "rows": [], "sanity": {"traffic_sent": False}, "directory": str(folder)}
-    with _lock:
-        _jobs[run_id] = job
     bridge = None
     scratch = None
-    acquired = False
     verified = False
     failure: Exception | None = None
     try:
-        # Independent cold BLL startups can exceed the vendor startup timeout under contention.
-        while not acquired:
-            with _lock:
-                if job.cancelled:
-                    raise InterruptedError()
-            acquired = _vendor_slot.acquire(timeout=0.25)
-        with _lock:
+        # Registration order is FIFO. A stopped job can finalize without taking the vendor slot.
+        with _changed:
+            _changed.wait_for(lambda: job.cancelled or next(iter(_jobs)) == run_id)
             if job.cancelled:
                 raise InterruptedError()
             job.phase = "running"
@@ -172,14 +201,16 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
         with log.open("a", encoding="utf-8") as file:
             file.write(receipt + "\n")
         if method in {"rfc2544", "rfc2889"}:
-            benchmark_xml.check_export(pending, params)
+            result["sanity"]["traffic_paths"] = benchmark_xml.check_export(pending, params)
             result["sanity"]["xml_fields_verified"] = True
         elif method in {"traffic", "protocol"}:
             check_traffic_export(pending, params)
             result["sanity"]["xml_fields_verified"] = True
         elif method == "native":
             if params["kind"] == "broadcast_forwarding":
-                benchmark_xml.check_broadcast_export(pending, params)
+                result["sanity"]["traffic_paths"] = benchmark_xml.check_broadcast_export(
+                    pending, params,
+                )
             else:
                 check_objects_export(pending, params, cwd)
             result["sanity"]["xml_fields_verified"] = True
@@ -196,30 +227,24 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
             if failure is None:
                 failure = exc
         finally:
-            if acquired:
-                _vendor_slot.release()
             with _lock:
-                try:
-                    if job.cancelled:
-                        result.update(state="stopped")
-                    elif verified and failure is None:
-                        try:
-                            pending.replace(xml)
-                        except OSError as exc:
-                            failure = exc
-                        else:
-                            result.update(state="exported", xml=str(xml), params=params)
-                    if failure is not None:
-                        raw = (failure.raw or str(failure)) if isinstance(
-                            failure, MCPError,
-                        ) else str(failure)
-                        with log.open("a", encoding="utf-8") as file:
-                            file.write(raw + "\n")
-                        if not job.cancelled:
-                            result.update(state="error", error=raw)
-                    pending.unlink(missing_ok=True)
-                    save_json(folder / "results.json", result)
-                finally:
-                    _jobs.pop(run_id, None)
-                    job.done.set()
+                if job.cancelled:
+                    result.update(state="stopped")
+                elif verified and failure is None:
+                    try:
+                        pending.replace(xml)
+                    except OSError as exc:
+                        failure = exc
+                    else:
+                        result.update(state="exported", xml=str(xml), params=params)
+                if failure is not None:
+                    raw = (failure.raw or str(failure)) if isinstance(
+                        failure, MCPError,
+                    ) else str(failure)
+                    with log.open("a", encoding="utf-8") as file:
+                        file.write(raw + "\n")
+                    if not job.cancelled:
+                        result.update(state="error", error=raw)
+                pending.unlink(missing_ok=True)
+                save_json(folder / "results.json", result)
     return result

@@ -103,20 +103,37 @@ class Preview(native_plan.StrictModel):
 class Confirm(native_plan.StrictModel):
     action: Literal["confirm"]
     plan_id: str = Field(description="ID returned by the plan preview")
-    confirmed_by_user: StrictBool = Field(description="True after the user approves that plan")
+    confirmed_by_user: StrictBool = Field(
+        description="True only after the user explicitly approves this exact plan_id; "
+        "approval does not carry over to revised plans. "
+        + native_plan.CONFIRMATION_FAILURE_GUIDANCE,
+    )
 
 
 @mcp.tool()
 async def stc_api(
     request: Annotated[Lookup | Preview | Confirm, Field(discriminator="action")],
 ) -> dict[str, Any]:
-    """request specifies a catalog query, an offline plan, or its ID and user confirmation."""
+    """Query the catalog, preview an offline plan, or confirm the exact user-approved plan ID."""
     if isinstance(request, Lookup):
         return native_plan.lookup(request.query, request.action == "describe")
     if isinstance(request, Preview):
         return native_plan.preview(request.lab, request.plan)
     lab, params = native_plan.claim(request.plan_id, request.confirmed_by_user)
-    return await asyncio.to_thread(runs.run, "native", lab, params, "offline")
+    failure_guidance = (
+        f"This plan ID has been consumed. {native_plan.CONFIRMATION_FAILURE_GUIDANCE}"
+    )
+    try:
+        result = await asyncio.to_thread(runs.run, "native", lab, params, "offline")
+    except Exception as error:
+        raise RuntimeError(f"{error}\n{failure_guidance}") from error
+    if result["state"] in {"error", "stopped"}:
+        return {
+            **result,
+            "plan_id": request.plan_id,
+            "confirmation_guidance": failure_guidance,
+        }
+    return result
 
 
 def main():

@@ -36,7 +36,7 @@ py -3.10 -m venv .venv
 | 查询、停止单次导出、停止本服务所有活动导出 | `stc_status`、`stc_stop`、`stc_panic` |
 | 查询原生 API、预览或确认一个原生配置计划 | `stc_api` |
 
-台架及允许使用的端口见 [labs.json](config/labs.json)。原厂会话通过 `sth::connect -offline 1` 建立。每次导出在 `output/runs/<run_id>/` 保存请求参数、日志、原厂 XML 和结果回执。普通广播验证逐口核对预期；需要 RFC 2889 广播转发速率时，助手先展示原生计划，确认后才生成配置。
+台架及允许使用的端口见 [labs.json](config/labs.json)。演示台架的端口角色由需求指定，每口的物理速率均未知。百分比折算为精确 bps 需要实际端口速率。原厂会话通过 `sth::connect -offline 1` 建立。每次导出在 `output/runs/<run_id>/` 保存请求参数、日志、原厂 XML 和结果回执。普通广播验证逐口核对预期；需要 RFC 2889 广播转发速率时，助手先展示原生计划，确认后才生成配置。
 
 `state=exported` 表示配置已被 TestCenter 接受。离线的 `rows` 为空，`verdict=NOT_EVALUATED`。核对字段、端口绑定和报文头可以发现配置错误；设备的吞吐、收发、丢包及通过条件留待仪表实测。
 

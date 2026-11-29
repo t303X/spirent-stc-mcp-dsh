@@ -6,7 +6,7 @@ from copy import deepcopy
 from functools import lru_cache
 from ipaddress import IPv4Address
 from threading import Lock
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -17,6 +17,23 @@ ObjectType = Literal["EmulatedDevice", "EthIIIf", "Ipv4If", "Ipv6If", "VlanIf", 
                      "Rfc2889BroadcastFrameForwardingConfig"]
 Ref = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
 Port = Annotated[str, Field(pattern=r"^[0-9]+/[0-9]+$")]
+INTERFACE_TYPES = frozenset({"EthIIIf", "Ipv4If", "Ipv6If", "VlanIf"})
+RELATION_TARGET_TYPES = {
+    "AffiliationPort": frozenset({"Port"}),
+    "StackedOnEndpoint": INTERFACE_TYPES,
+    "OptionallyStackedOnEndpoint": INTERFACE_TYPES,
+    "TopLevelIf": INTERFACE_TYPES,
+}
+CONFIRMATION_GUIDANCE = (
+    "Show the complete plan and its plan_id to the user, then wait for the user's explicit "
+    "approval of that plan before calling confirm. If the plan changes, show the new plan "
+    "and obtain fresh approval before confirming its new plan_id."
+)
+CONFIRMATION_FAILURE_GUIDANCE = (
+    "Stop immediately after a confirm error. If the plan needs changes, show the revised "
+    "plan and its new plan_id, then wait for the user's explicit approval in a subsequent "
+    "turn before confirming it."
+)
 
 
 class StrictModel(BaseModel):
@@ -64,9 +81,20 @@ def catalog():
 def lookup(query: str, exact: bool) -> dict:
     if not query.strip():
         raise ValueError("Supply a TestCenter object or command name.")
+    creatable_types = list(get_args(ObjectType))
     if exact:
-        return catalog()[query]
-    return {"matches": [name for name in catalog() if query.casefold() in name.casefold()][:40]}
+        return {
+            **catalog()[query],
+            "creatable_in_plan": query in creatable_types,
+            "creatable_types": creatable_types,
+        }
+    term = query.casefold()
+    matches = [name for name in catalog() if term in name.casefold()][:40]
+    return {
+        "matches": matches,
+        "creatable_in_plan": {name: name in creatable_types for name in matches},
+        "creatable_types": creatable_types,
+    }
 
 
 _pending: dict[str, tuple[str, dict]] = {}
@@ -87,6 +115,15 @@ def preview(lab: str, plan: Objects | Broadcast) -> dict:
             for relation, refs in step.targets.items():
                 if relation not in entry["relations"] or not refs or set(refs) - aliases.keys():
                     raise ValueError(f"Unknown relation or target in {step.name}: {relation}")
+                allowed_types = RELATION_TARGET_TYPES.get(relation)
+                if allowed_types is not None:
+                    for ref in refs:
+                        if aliases[ref] not in allowed_types:
+                            expected = ", ".join(sorted(allowed_types))
+                            raise ValueError(
+                                f"Invalid target {ref} ({aliases[ref]}) for "
+                                f"{step.name}.{relation}. Expected: {expected}."
+                            )
             aliases[step.name] = step.object_type
         steps = [s.model_dump() for s in plan.steps]
     else:
@@ -104,13 +141,17 @@ def preview(lab: str, plan: Objects | Broadcast) -> dict:
     with _lock:
         _pending[key] = (lab, deepcopy(parameters))
     return {"state": "awaiting_user_confirmation", "plan_id": key, "lab": lab, "mode": "offline",
-            "parameters": parameters, "steps": steps}
+            "parameters": parameters, "steps": steps,
+            "confirmation_guidance": f"{CONFIRMATION_GUIDANCE} {CONFIRMATION_FAILURE_GUIDANCE}"}
 
 
 def claim(plan_id: str, confirmed_by_user: bool) -> tuple[str, dict]:
     if not confirmed_by_user:
-        raise ValueError("Show the plan to the user and obtain explicit confirmation first.")
+        raise ValueError(
+            "Show the plan to the user and obtain explicit confirmation first. "
+            f"{CONFIRMATION_FAILURE_GUIDANCE}"
+        )
     with _lock:
         if plan_id not in _pending:
-            raise ValueError("Unknown or already used plan ID. Generate a new plan.")
+            raise ValueError(f"Unknown or already used plan ID. {CONFIRMATION_FAILURE_GUIDANCE}")
         return _pending.pop(plan_id)
