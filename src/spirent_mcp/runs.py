@@ -19,7 +19,9 @@ from .core.errors import MCPError
 from .core.safety import allowlisted, validate_chassis
 from .core.tcl import tcl_value
 from .native_xml import check_objects_export
+from .native_xml import verified_scope as native_verified_scope
 from .traffic_xml import check_export as check_traffic_export
+from .traffic_xml import verified_scope as traffic_verified_scope
 from .vendor_runtime import discover_runtime
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -156,6 +158,30 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
     return result
 
 
+def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
+    """Verify the pending vendor XML against params and build factual sanity metadata."""
+    sanity: dict = {"traffic_sent": False, "xml_fields_verified": True}
+    if method in {"rfc2544", "rfc2889"}:
+        for key in ("direction", "trials", "topology"):
+            if key in params:
+                sanity[key] = params[key]
+        sanity["traffic_paths"] = benchmark_xml.check_export(pending, params)
+        sanity["verified_scope"] = benchmark_xml.verified_scope(method, params)
+    elif method in {"traffic", "protocol"}:
+        sanity["traffic_paths"] = check_traffic_export(pending, params)
+        sanity["verified_scope"] = traffic_verified_scope(params)
+    elif method == "native":
+        if params["kind"] == "broadcast_forwarding":
+            traffic_paths = benchmark_xml.check_broadcast_export(pending, params)
+            sanity.update(benchmark_xml.broadcast_sanity(traffic_paths))
+        else:
+            check_objects_export(pending, params, cwd)
+            sanity["verified_scope"] = native_verified_scope()
+    if "threshold" in params or "max_loss_pct" in params:
+        sanity["thresholds_in_xml"] = False
+    return sanity
+
+
 def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
              params: dict, mode: str) -> dict:
     log = folder / "run.log"
@@ -200,20 +226,7 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
         receipt = bridge.eval("\n".join(script), timeout_s=240, start_if_needed=False)
         with log.open("a", encoding="utf-8") as file:
             file.write(receipt + "\n")
-        if method in {"rfc2544", "rfc2889"}:
-            result["sanity"]["traffic_paths"] = benchmark_xml.check_export(pending, params)
-            result["sanity"]["xml_fields_verified"] = True
-        elif method in {"traffic", "protocol"}:
-            check_traffic_export(pending, params)
-            result["sanity"]["xml_fields_verified"] = True
-        elif method == "native":
-            if params["kind"] == "broadcast_forwarding":
-                result["sanity"]["traffic_paths"] = benchmark_xml.check_broadcast_export(
-                    pending, params,
-                )
-            else:
-                check_objects_export(pending, params, cwd)
-            result["sanity"]["xml_fields_verified"] = True
+        result["sanity"] = _verify_export(method, pending, params, cwd)
         verified = True
     except Exception as exc:
         failure = exc

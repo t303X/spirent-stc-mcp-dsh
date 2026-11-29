@@ -10,7 +10,7 @@ from decimal import Decimal
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from .traffic_xml import check_headers
+from .traffic_xml import check_headers, format_traffic_paths
 
 CONFIGS = {
     "throughput": "Rfc2544Throughput",
@@ -173,6 +173,9 @@ def check_broadcast_export(xml_path: Path, params: dict) -> list[str]:
         verify(targets(block, "SrcBinding"), endpoint_ids[:1], "stream TX interface")
         verify(sorted(targets(block, "ExpectedRx")), sorted(port_ids[1:]), "stream RX ports")
         frame = ET.fromstring(block.attrib["FrameConfig"])
+        pdus = [pdu.get("pdu") for pdu in frame.findall("./config/pdus/pdu")]
+        verify(pdus, ["ethernet:EthernetII"], "stream broadcast headers")
+        verify(len(frame.findall(".//vlans/Vlan")), 0, "stream broadcast VLAN tag count")
         dst = frame.findtext("./config/pdus/pdu[@pdu='ethernet:EthernetII']/dstMac", default="")
         verify(dst.lower(), "ff:ff:ff:ff:ff:ff", "stream broadcast destination MAC")
         src = frame.findtext("./config/pdus/pdu[@pdu='ethernet:EthernetII']/srcMac", default="")
@@ -181,6 +184,24 @@ def check_broadcast_export(xml_path: Path, params: dict) -> list[str]:
     return format_traffic_paths(
         {source.attrib["id"]: set(targets(child, "ExpectedRx"))}, locations,
     )
+
+
+def broadcast_sanity(traffic_paths: list[str]) -> dict:
+    """Return factual sanity metadata verified for native broadcast forwarding exports."""
+    return {
+        "direction": "unidirectional",
+        "traffic_paths": traffic_paths,
+        "frame_layer": "ethernet_broadcast",
+        "absent_layers": ["vlan", "l4_5tuple"],
+        "verified_scope": [
+            "ports",
+            "endpoints_mac_ipv4",
+            "ethernet_broadcast_mac",
+            "frame_sizes",
+            "rate_search",
+            "sequencer",
+        ],
+    }
 
 
 def executable_steps(container: ET.Element):
@@ -359,13 +380,19 @@ def check_benchmark_configs(config: ET.Element, clone: ET.Element, params: dict)
             )
 
 
-def format_traffic_paths(paths: dict[str, set[str]], locations: dict[str, str]) -> list[str]:
-    return [
-        f"{source} -> {destination}"
-        for source_id, source in locations.items()
-        for destination_id, destination in locations.items()
-        if destination_id in paths.get(source_id, ())
+def verified_scope(method: str, params: dict) -> list[str]:
+    """Return the exact XML aspects verified for an RFC 2544 or RFC 2889 export."""
+    scope = [
+        "ports",
+        "topology",
+        "stream_headers" if "stream" in params else "generated_streams",
+        "sequencer",
     ]
+    topology = params.get("topology", "pair")
+    has_monitor = "monitor_port" in params or (topology == "pair" and len(params["ports"]) == 3)
+    if method == "rfc2889" and has_monitor:
+        scope.append("monitor_port")
+    return scope
 
 
 def check_export(xml_path: Path, params: dict) -> list[str]:

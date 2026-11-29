@@ -49,7 +49,7 @@ async def export(method, lab, params, mode):
 
 @mcp.tool()
 async def stc_rfc2544(lab: str, params: RFC2544, mode: Mode = "offline") -> dict[str, Any]:
-    """Export RFC 2544 for lab and port pair in params. Returns the checked XML receipt."""
+    """Export RFC 2544 for lab and port pair (custom stream: L2/VLAN or IPv4 only, no IPv6/L4)."""
     return await export("rfc2544", lab, params, mode)
 
 
@@ -61,7 +61,7 @@ async def stc_rfc2889(lab: str, params: RFC2889, mode: Mode = "offline") -> dict
 
 @mcp.tool()
 async def stc_traffic(lab: str, params: Traffic, mode: Mode = "offline") -> dict[str, Any]:
-    """Export fixed streams for lab. params.ports covers every role, rx_ports lists receivers."""
+    """Export fixed streams for lab; rx_ports lists receivers, omit TX-only ports from expect."""
     return await export("traffic", lab, params, mode)
 
 

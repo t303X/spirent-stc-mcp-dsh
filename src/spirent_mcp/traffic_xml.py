@@ -133,7 +133,35 @@ def _protocol(root: ET.Element, row: dict, port: ET.Element) -> None:
         })
 
 
-def check_export(path: str | Path, params: dict) -> None:
+def format_traffic_paths(paths: dict[str, set[str]], locations: dict[str, str]) -> list[str]:
+    return [
+        f"{source} -> {destination}"
+        for source_id, source in locations.items()
+        for destination_id, destination in locations.items()
+        if destination_id in paths.get(source_id, ())
+    ]
+
+
+def verified_scope(params: dict) -> list[str]:
+    """Return the exact XML aspects verified for a traffic or protocol export."""
+    scope = ["ports"]
+    streams = params.get("streams", [])
+    if streams:
+        scope.append("l2_ethernet")
+        if any("vlan_id" in stream for stream in streams):
+            scope.append("vlan")
+        for layer, key in (("ipv4", "l3_protocol"), ("ipv6", "l3_protocol")):
+            if any(stream.get(key) == layer for stream in streams):
+                scope.append(layer)
+        for transport in ("tcp", "udp"):
+            if any(stream.get("l4_protocol") == transport for stream in streams):
+                scope.append(transport)
+    if "protocol" in params:
+        scope.append(params["protocol"])
+    return scope
+
+
+def check_export(path: str | Path, params: dict) -> list[str]:
     """Validate the submitted ports and traffic or protocol fields exported to XML."""
     data = Path(path).read_bytes()
     encoding = re.search(br"encoding=['\"]([^'\"]+)['\"]", data[:100])
@@ -143,14 +171,18 @@ def check_export(path: str | Path, params: dict) -> None:
     _match(set(ports), set(row["ports"]), "connected logical ports")
     ids = {element.get("id"): element for element in root.iter() if "id" in element.attrib}
     streams = row.get("streams", [])
-    for location, port in ports.items():
+    paths: dict[str, set[str]] = {}
+    for location in row["ports"]:
+        port = ports[location]
         submitted = [stream for stream in streams if stream["tx_port"] == location]
         exported = port.findall("StreamBlock")
         _match(len(exported), len(submitted), f"{location} stream count")
         for element, stream in zip(exported, submitted, strict=True):
             _stream(element, stream, ports, ids)
+            paths.setdefault(location, set()).update(stream["rx_ports"])
     if "protocol" in row:
         _protocol(root, row, ports[row["port"]])
+    return format_traffic_paths(paths, {location: location for location in row["ports"]})
 
 
 def main() -> None:

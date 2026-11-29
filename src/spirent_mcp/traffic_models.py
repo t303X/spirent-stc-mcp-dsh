@@ -166,7 +166,12 @@ class _TrafficObservation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expect: Expectation | None = Field(
-        default=None, description="Planned receive or silent outcome by logical port.",
+        default=None,
+        description=(
+            "Planned outcome for receive ('receive') or silent observation ('silent') ports only. "
+            "Omit TX-only ports (ports sending traffic that are neither in any stream's rx_ports "
+            "nor monitored as 'silent' for loop/drop isolation)."
+        ),
     )
     duration_sec: float | None = Field(
         default=None, strict=True, gt=0,

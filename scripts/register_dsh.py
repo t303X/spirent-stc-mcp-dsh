@@ -40,15 +40,69 @@ def register(profile: Path) -> None:
     # Cordis can retain the previous apply() when a slot keeps the same ID.
     skill = {"id": f"stc-skill-{module_version}", "name": f"{module.as_uri()}?v={module_version}",
              "config": {"contentVersion": hashlib.sha256(b"\0".join(content)).hexdigest()}}
+    preset = {
+        "id": "preset-testcenter",
+        "name": "@deepseek-ai/dsh-agent-preset",
+        "config": {
+            "id": "testcenter",
+            "name": "TestCenter",
+            "description": "TestCenter 离线测试专用会话（仅用 stc 工具与问答）",
+            "order": 5,
+            "plugins": [
+                {
+                    "id": "persona",
+                    "name": "@deepseek-ai/dsh-persona",
+                    "config": {
+                        "prefix": (
+                            "You are a Spirent TestCenter offline network testing agent powered by "
+                            "the {{model}} model. Use only the testcenter skill, stc MCP tools, "
+                            "and ask_user_question."
+                        ),
+                    },
+                },
+                {"id": "time-context", "name": "@deepseek-ai/dsh-time-context"},
+                {"id": "tool-skill", "name": "@deepseek-ai/dsh-tool-skill"},
+                {"id": "tool-ask-user", "name": "@deepseek-ai/dsh-tool-ask-user"},
+                {
+                    "id": "compaction",
+                    "name": "cordis:group",
+                    "group": True,
+                    "isolate": {"compaction": True, "toolResultPruner": True},
+                    "config": [
+                        {"id": "compaction-basic", "name": "@deepseek-ai/dsh-compaction-basic"},
+                        {"id": "command-compact", "name": "@deepseek-ai/dsh-command-compact"},
+                        {
+                            "id": "tool-result-pruner",
+                            "name": "@deepseek-ai/dsh-compaction-tool-result-pruner",
+                            "config": {
+                                "thresholdChars": 8192,
+                                "headChars": 4096,
+                                "tailChars": 1024,
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
+    }
     eol = "\r\n" if "\r\n" in original else "\n"
-    entries = json.dumps({"insert": [connector, skill]}, ensure_ascii=False)
+    entries = json.dumps({"insert": [connector, skill, preset]}, ensure_ascii=False)
     section = eol.join((BEGIN, "- " + entries, END))
     if BEGIN in original or END in original:
         if original.count(BEGIN) != 1 or original.count(END) != 1:
             raise ValueError("Incomplete or duplicate TestCenter section")
         start, end = original.index(BEGIN), original.index(END) + len(END)
-        ids = re.findall(r'"id"\s*:\s*"([^"]+)"', original[start:end])
-        if not ids or any(i not in {"stc-mcp", "stc-skill", "stc-orchestrator-mcp"} and
+        lines = original[start:end].splitlines()
+        payloads = [line[2:] for line in lines if line.startswith("- {")]
+        if payloads and len(payloads) == len(lines) - 2:
+            try:
+                ids = [item["id"] for raw in payloads for item in json.loads(raw)["insert"]]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                ids = re.findall(r'"id"\s*:\s*"([^"]+)"', original[start:end])
+        else:
+            ids = re.findall(r'"id"\s*:\s*"([^"]+)"', original[start:end])
+        allowed_ids = {"stc-mcp", "stc-skill", "stc-orchestrator-mcp", "preset-testcenter"}
+        if not ids or any(i not in allowed_ids and
                           not re.fullmatch(r"stc-skill-[0-9a-f]{16}", i) and
                           not i.startswith("stc-adapter-") for i in ids):
             raise ValueError("Unrecognized entry inside TestCenter section")

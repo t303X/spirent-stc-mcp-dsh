@@ -20,22 +20,46 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setitem(registration["register"].__globals__, "ROOT", root)
 
 
-def test_desktop_registers_one_connector_and_skill_and_is_idempotent(tmp_path):
+def test_desktop_registers_connector_skill_and_preset_and_is_idempotent(tmp_path):
     (tmp_path / "cordis.yml").touch()
     patch = tmp_path / "cordis.patch.yml"
-    prefix = b'\xef\xbb\xbf- {"insert":[{"id":"unrelated","name":"user-plugin"}]}\r\n'
+    prefix = (
+        b'\xef\xbb\xbf- {"insert":[{"id":"unrelated","name":"user-plugin"}]}\r\n'
+        b'- id: agent-preset-registry\r\n'
+        b'  name: "@deepseek-ai/dsh-agent-preset-registry"\r\n'
+        b'  config:\r\n'
+        b'    default: standard\r\n'
+        b'    selectedDefault: standard\r\n'
+    )
     patch.write_bytes(prefix)
     registration["register"](tmp_path)
     installed = patch.read_bytes()
     assert installed.startswith(prefix)
     records = json.loads(installed[len(prefix):].decode().splitlines()[1][2:])["insert"]
-    connector, skill = records
+    connector, skill, preset = records
     assert connector["id"] == "stc-mcp"
     assert skill["id"] == "stc-skill-" + skill["name"].split("?v=")[1]
     assert connector["config"]["args"][-2:] == ["-m", "spirent_mcp"]
     assert connector["config"]["serverName"] == "stc"
     assert "/dsh/skill.mjs?v=" in skill["name"]
     assert "webui" not in skill["name"]
+    assert preset["id"] == "preset-testcenter"
+    assert preset["name"] == "@deepseek-ai/dsh-agent-preset"
+    assert preset["config"]["id"] == "testcenter"
+    assert preset["config"]["name"] == "TestCenter"
+    assert preset["config"]["order"] == 5
+    plugins = preset["config"]["plugins"]
+    assert [plugin["id"] for plugin in plugins] == [
+        "persona", "time-context", "tool-skill", "tool-ask-user", "compaction",
+    ]
+    compaction = plugins[-1]
+    assert compaction["name"] == "cordis:group"
+    assert compaction["group"] is True
+    assert compaction["isolate"] == {"compaction": True, "toolResultPruner": True}
+    assert [child["id"] for child in compaction["config"]] == [
+        "compaction-basic", "command-compact", "tool-result-pruner",
+    ]
+    assert b"selectedDefault: standard" in installed
     registration["register"](tmp_path)
     assert patch.read_bytes() == installed
     reference = tmp_path / "project/dsh/testcenter/references/methods-and-report.md"
@@ -46,13 +70,29 @@ def test_desktop_registers_one_connector_and_skill_and_is_idempotent(tmp_path):
     updated = json.loads(patch.read_bytes()[len(prefix):].decode().splitlines()[1][2:])["insert"]
     assert updated[0] == connector
     assert updated[1]["config"]["contentVersion"] != skill["config"]["contentVersion"]
+    assert updated[2] == preset
     source = tmp_path / "project/src/spirent_mcp/vendor/bench.tcl"
     source.parent.mkdir(parents=True)
     source.write_text("# changed vendor code", encoding="utf-8")
     registration["register"](tmp_path)
     refreshed = json.loads(patch.read_bytes()[len(prefix):].decode().splitlines()[1][2:])["insert"]
     assert refreshed[1] == updated[1]
+    assert refreshed[2] == preset
     assert refreshed[0]["config"]["env"] != connector["config"]["env"]
+
+
+def test_desktop_rejects_unrecognized_entry_inside_managed_section(tmp_path):
+    (tmp_path / "cordis.yml").touch()
+    patch = tmp_path / "cordis.patch.yml"
+    original = (
+        f'{registration["BEGIN"]}\n'
+        '- {"insert":[{"id":"unexpected-entry","name":"other"}]}\n'
+        f'{registration["END"]}\n'
+    ).encode()
+    patch.write_bytes(original)
+    with pytest.raises(ValueError, match="Unrecognized entry"):
+        registration["register"](tmp_path)
+    assert patch.read_bytes() == original
 
 
 def test_desktop_preserves_an_incomplete_managed_section(tmp_path):

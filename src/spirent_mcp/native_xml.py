@@ -33,6 +33,11 @@ def _semantic_value(field: str, kind: str, value):
     return text
 
 
+def verified_scope() -> list[str]:
+    """Return the exact XML aspects verified for a native objects export."""
+    return ["ports", "native_objects", "relations_and_attributes"]
+
+
 def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> None:
     """Resolve created aliases by scoped vendor export IDs and check the published graph."""
     from .native_plan import catalog

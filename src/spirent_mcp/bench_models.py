@@ -43,6 +43,8 @@ class Search(BenchmarkModel):
 
 
 class BenchmarkStream(BenchmarkModel):
+    """Custom L2 Ethernet/VLAN or IPv4 header for RFC 2544 (IPv6 and L4 ports unsupported)."""
+
     src_mac: MAC
     dst_mac: MAC
     src_ip: IPv4Address | None = None
@@ -97,7 +99,10 @@ class RFC2544(BenchmarkPorts):
     rate_pct: Percent | None = Field(default=None, description="Back-to-back burst load")
     stream: BenchmarkStream | None = Field(
         default=None,
-        description="Explicit Ethernet or IPv4 stream. Bidirectional reverses the addresses.",
+        description=(
+            "Explicit L2 Ethernet/VLAN or IPv4 (src_ip/dst_ip) stream only; IPv6 and L4 ports "
+            "are unsupported. Bidirectional reverses the addresses."
+        ),
     )
     learning: Literal["none", "l2", "l3"] = "none"
 

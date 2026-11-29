@@ -47,6 +47,13 @@ def test_real_stdio_surface_and_offline_guards():
             methods = await call("stc_methods")
             assert methods["methods"] == {name: tools[name] for name in BENCHMARK_TOOLS}
             assert methods["broadcast"]["requires_user_confirmed_plan"] is True
+            traffic_schema = tools["stc_traffic"]
+            expect_desc = traffic_schema["$defs"]["Traffic"]["properties"]["expect"]["description"]
+            assert "TX-only" in expect_desc
+            assert "receive" in expect_desc and "silent" in expect_desc
+            rfc2544_schema = tools["stc_rfc2544"]
+            stream_desc = rfc2544_schema["$defs"]["RFC2544"]["properties"]["stream"]["description"]
+            assert "IPv4" in stream_desc and "IPv6" in stream_desc and "L4" in stream_desc
 
             matches = await call("stc_api", request={"action": "search", "query": "broadcast"})
             assert "Rfc2889BroadcastFrameForwardingConfig" in matches["matches"]
