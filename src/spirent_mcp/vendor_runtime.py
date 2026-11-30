@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .bridge.job_object import JobObject
+from .bridge.job_object import JobObject, confined_flags, contain
 
 _PACKAGE_DIRS = ("tclx8.6", "tdom0.9.6", "tcllib")
 _CHECK_SCRIPT = r"""
@@ -82,43 +82,48 @@ class VendorRuntime:
 
     def check(self, *, verify_application: bool = True) -> dict[str, Any]:
         """Load exact runtime packages and optionally verify the local vendor session."""
+        holder = None
         try:
             scratch = _check_work_root() if verify_application else None
-            with tempfile.TemporaryDirectory(
-                prefix="stc-", dir=scratch, ignore_cleanup_errors=True,
-            ) as path:
-                work = Path(path).resolve()
-                script = work / "check.tcl"
-                script.write_text(_CHECK_SCRIPT, encoding="ascii")
-                command = [str(self.tclsh), str(script), str(int(verify_application)),
-                           str(self.app), *map(str, self.lib_paths)]
-                with (work / "stdout.log").open("w+b") as out, (work / "stderr.log").open(
-                    "w+b"
-                ) as err:
+            holder = tempfile.TemporaryDirectory(prefix="stc-", dir=scratch)
+            work = Path(holder.name).resolve()
+            script = work / "check.tcl"
+            script.write_text(_CHECK_SCRIPT, encoding="ascii")
+            command = [str(self.tclsh), str(script), str(int(verify_application)),
+                       str(self.app), *map(str, self.lib_paths)]
+            flags = confined_flags()
+            with (work / "stdout.log").open("w+b") as out, (work / "stderr.log").open(
+                "w+b"
+            ) as err:
+                job = JobObject(required=True)
+                try:
                     with subprocess.Popen(
-                        command, cwd=work, env=self.environment(work), stdin=subprocess.DEVNULL,
-                        stdout=out, stderr=err,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        command, cwd=work, env=self.environment(work),
+                        stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                        creationflags=flags,
                     ) as process:
-                        job = JobObject()
-                        job.assign(process)
+                        _contain_check_process(job, process, flags)
                         try:
                             process.wait(timeout=150 if verify_application else 15)
                         except subprocess.TimeoutExpired as exc:
+                            job.close()  # KILL_ON_JOB_CLOSE stops the whole vendor tree
                             process.kill()
                             out.seek(0)
                             detail = out.read().decode("utf-8", errors="replace").strip()[-1200:]
                             raise VendorRuntimeError(
                                 f"TestCenter runtime check timed out: {detail}"
                             ) from exc
-                        finally:
-                            job.close()
-                    out.seek(0)
-                    err.seek(0)
-                    stdout = out.read().decode("utf-8", errors="replace")
-                    stderr = err.read().decode("utf-8", errors="replace")
+                finally:
+                    job.close()
+                out.seek(0)
+                err.seek(0)
+                stdout = out.read().decode("utf-8", errors="replace")
+                stderr = err.read().decode("utf-8", errors="replace")
         except OSError as exc:
             raise VendorRuntimeError(f"Could not check TestCenter runtime: {exc}") from exc
+        finally:
+            if holder is not None:
+                _cleanup_work_dir(holder)
         versions = dict(
             line.split(maxsplit=2)[1:] for line in stdout.splitlines()
             if line.startswith("RUNTIME ") and len(line.split(maxsplit=2)) == 3
@@ -141,6 +146,39 @@ class VendorRuntime:
         if verify_application:
             result["session"] = "loopback"
         return result
+
+
+def _contain_check_process(job: JobObject, process: subprocess.Popen, flags: int) -> None:
+    """Assign the suspended check process to its Job Object before it can fork."""
+    try:
+        contain(job, process, flags)
+    except OSError as exc:
+        process.kill()
+        raise VendorRuntimeError(
+            f"Could not isolate the TestCenter runtime check process: {exc}"
+        ) from exc
+
+
+def _cleanup_work_dir(holder: tempfile.TemporaryDirectory) -> None:
+    """Remove the check work directory, recording leftovers instead of hiding them."""
+    try:
+        holder.cleanup()
+    except OSError as exc:
+        _log_check_warning(f"could not remove {holder.name}: {exc}")
+        return
+    if Path(holder.name).exists():
+        _log_check_warning(f"leftover check directory: {holder.name}")
+
+
+def _log_check_warning(message: str) -> None:
+    """Append a runtime check warning under the per-user system temp directory."""
+    try:
+        path = Path(tempfile.gettempdir()) / "SpirentSTCMCP" / "vendor-check.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as file:
+            file.write(message.rstrip("\n") + "\n")
+    except OSError:
+        pass
 
 
 def _runtime_directory() -> Path:

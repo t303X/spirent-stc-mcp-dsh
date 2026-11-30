@@ -133,6 +133,15 @@ async def stc_api(
             "plan_id": request.plan_id,
             "confirmation_guidance": failure_guidance,
         }
+    if result.get("state") == "running":
+        return {
+            **result,
+            "plan_id": request.plan_id,
+            "confirmation_guidance": (
+                "An identical run is still in progress; this is not a final receipt. "
+                f"Poll stc_status(run_id={result['run_id']}) before reporting the result."
+            ),
+        }
     return result
 
 

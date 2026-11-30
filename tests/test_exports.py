@@ -399,7 +399,7 @@ def test_run_sanity_for_rfc2544_generated_and_rfc2889_with_monitor_and_threshold
         "direction": "unidirectional",
         "trials": 1,
         "traffic_paths": ["1/1 -> 1/2"],
-        "verified_scope": ["ports", "topology", "generated_streams", "sequencer"],
+        "verified_scope": ["ports", "topology", "generated_stream_bindings", "sequencer"],
         "thresholds_in_xml": False,
     }
 
@@ -421,7 +421,9 @@ def test_run_sanity_for_rfc2544_generated_and_rfc2889_with_monitor_and_threshold
         "trials": 2,
         "topology": "pair",
         "traffic_paths": ["1/1 -> 1/2"],
-        "verified_scope": ["ports", "topology", "generated_streams", "sequencer", "monitor_port"],
+        "verified_scope": [
+            "ports", "topology", "generated_stream_bindings", "sequencer", "monitor_port",
+        ],
         "thresholds_in_xml": False,
     }
 
@@ -443,7 +445,7 @@ def test_run_sanity_for_native_broadcast_and_rejects_extra_pdus(vendor_bridge, d
         "frame_layer": "ethernet_broadcast",
         "absent_layers": ["vlan", "l4_5tuple"],
         "verified_scope": [
-            "ports", "endpoints_mac_ipv4", "ethernet_broadcast_mac",
+            "ports", "ethernet_broadcast_mac",
             "frame_sizes", "rate_search", "sequencer",
         ],
     }
@@ -601,3 +603,30 @@ def test_run_sanity_for_traffic_l3_l4_and_protocol_exports(vendor_bridge):
         "traffic_paths": ["1/1 -> 1/2"],
         "verified_scope": ["ports", "l2_ethernet", "ipv4", "tcp", "bgp"],
     }
+
+
+def test_broadcast_sanity_claims_endpoints_only_when_supplied(docs):
+    params = {"ports": ["1/4", "1/2", "1/1", "1/3"], "frame_sizes": [128, 512], "duration_sec": 17,
+              "min_pct": 9, "initial_pct": 41, "max_pct": 83}
+    paths = benchmark_xml.check_broadcast_export(
+        docs / "pre-stage5" / "native-2889-broadcast.xml", params,
+    )
+    plain = benchmark_xml.broadcast_sanity(paths, params)
+    assert plain["verified_scope"] == [
+        "ports", "ethernet_broadcast_mac",
+        "frame_sizes", "rate_search", "sequencer",
+    ]
+    assert "endpoints_mac_ipv4" not in plain["verified_scope"]
+
+    requested = native_plan.Broadcast(kind="broadcast_forwarding", **params)
+    preview = native_plan.preview("offline-demo", requested)
+    _, claimed = native_plan.claim(preview["plan_id"], True)
+    assert claimed["endpoints"]
+    assert benchmark_xml.check_broadcast_export(
+        docs / "pre-stage5" / "native-2889-broadcast.xml", claimed,
+    ) == paths
+    scoped = benchmark_xml.broadcast_sanity(paths, claimed)
+    assert scoped["verified_scope"] == [
+        "ports", "endpoints_mac_ipv4", "ethernet_broadcast_mac",
+        "frame_sizes", "rate_search", "sequencer",
+    ]

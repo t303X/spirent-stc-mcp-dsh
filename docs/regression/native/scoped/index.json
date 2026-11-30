@@ -1,0 +1,26 @@
+{
+  "objects": [
+    {
+      "alias": "node",
+      "file": "native/scoped/1.xml.gz",
+      "id": "7341",
+      "index": 1,
+      "object_type": "EmulatedDevice"
+    },
+    {
+      "alias": "eth",
+      "file": "native/scoped/2.xml.gz",
+      "id": "7342",
+      "index": 2,
+      "object_type": "EthIIIf"
+    },
+    {
+      "alias": "ip",
+      "file": "native/scoped/3.xml.gz",
+      "id": "7343",
+      "index": 3,
+      "object_type": "Ipv4If"
+    }
+  ],
+  "source": "output/review/probe-native/scratch"
+}

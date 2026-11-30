@@ -9,6 +9,7 @@ from ctypes import wintypes
 KILL_ON_JOB_CLOSE = 0x2000
 JobObjectExtendedLimitInformation = 9
 CREATE_SUSPENDED = 0x00000004
+CREATE_NO_WINDOW = 0x08000000
 TH32CS_SNAPTHREAD = 0x00000004
 THREAD_SUSPEND_RESUME = 0x0002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -146,3 +147,21 @@ class JobObject:
         if self.handle and self._k32:
             self._k32.CloseHandle(self.handle)
             self.handle = None
+
+
+def confined_flags() -> int:
+    """Start a child suspended so it cannot run before Job Object assignment."""
+    return CREATE_NO_WINDOW | CREATE_SUSPENDED if os.name == "nt" else 0
+
+
+def contain(job: JobObject, proc: subprocess.Popen, flags: int) -> None:
+    """Assign a suspended child to its Job Object, then resume it.
+
+    Raises OSError when the child cannot be isolated. The caller owns the
+    process and must kill it, because a suspended child never runs on its own.
+    """
+    if not flags:
+        return
+    if not job.assign(proc):
+        raise OSError("Could not assign the child process to its Job Object")
+    job.resume(proc)

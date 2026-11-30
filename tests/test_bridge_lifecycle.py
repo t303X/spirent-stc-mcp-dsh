@@ -1,6 +1,7 @@
 """Offline cancellation checks using real Windows processes and inherited Job Objects."""
 from __future__ import annotations
 
+import queue
 import subprocess
 import sys
 import threading
@@ -14,7 +15,7 @@ import pytest
 
 from spirent_mcp import runs
 from spirent_mcp.bridge.job_object import JobObject
-from spirent_mcp.bridge.tcl_bridge import TclBridge
+from spirent_mcp.bridge.tcl_bridge import RAW_ERROR_LIMIT, TclBridge
 from spirent_mcp.core.errors import MCPError
 from spirent_mcp.traffic_models import Traffic
 from spirent_mcp.vendor_runtime import VendorRuntime
@@ -229,3 +230,96 @@ def test_stop_during_owner_cleanup_cannot_publish_verified_export(
             assert not list(runs.RUNS.glob("*/*.xml"))
         finally:
             release.set()
+
+
+def test_close_is_bounded_when_child_ignores_stdin_eof(tmp_path):
+    script = tmp_path / "boot.py"
+    script.write_text("import time\nprint('HELLO 1', flush=True)\ntime.sleep(30)\n")
+    bridge = TclBridge(sys.executable, "", boot_path=script, boot_timeout=10)
+    bridge.start()
+    session = bridge._session
+    assert session is not None and session.proc is not None
+    process = session.proc
+    started = time.monotonic()
+    bridge.close()
+    elapsed = time.monotonic() - started
+    assert elapsed < 6, f"close() waited {elapsed:.1f}s for a child that ignores EOF"
+    assert bridge._session is None
+    assert process.poll() is not None
+    assert process.stdin.closed and process.stdout.closed and process.stderr.closed
+
+
+def test_interrupt_closes_pipes_and_wakes_every_pending_eval(tmp_path):
+    script = tmp_path / "boot.py"
+    script.write_text("import time\nprint('HELLO 1', flush=True)\ntime.sleep(30)\n")
+    bridge = TclBridge(sys.executable, "", boot_path=script, boot_timeout=10)
+    try:
+        bridge.start()
+        session = bridge._session
+        assert session is not None and session.proc is not None
+        process = session.proc
+        waiters = {101: queue.Queue(maxsize=1), 102: queue.Queue(maxsize=1)}
+        session.queues.update(waiters)
+        bridge.interrupt()
+        assert session.ready.is_set()
+        assert session.queues == {}
+        for waiter in waiters.values():
+            error = waiter.get_nowait()
+            assert isinstance(error, MCPError)
+            assert error.code == "E_TCL_DIED"
+        assert process.poll() is not None
+        assert process.stdin.closed and process.stdout.closed and process.stderr.closed
+    finally:
+        bridge.close()
+
+
+def test_wait_exit_is_bounded_when_process_never_exits(tmp_path):
+    class HungProcess:
+        pid = 4242
+        stdin = stdout = stderr = None
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("tclsh", timeout)
+
+        def kill(self):
+            pass
+
+        def poll(self):
+            return None
+
+    log = tmp_path / "bridge.log"
+    bridge = TclBridge(sys.executable, "", log_path=log)
+    started = time.monotonic()
+    bridge._wait_exit(HungProcess(), timeout=0.1)
+    assert time.monotonic() - started < 2
+    assert "pid 4242 did not exit within 0.1s after close" in log.read_text(encoding="utf-8")
+
+
+def test_eval_truncates_huge_raw_error_but_keeps_full_text_in_log(tmp_path):
+    script = tmp_path / "boot.py"
+    script.write_text(
+        "import base64, sys\n"
+        "out = sys.stdout.buffer\n"
+        "out.write(b'HELLO 1\\n')\n"
+        "out.flush()\n"
+        "header = sys.stdin.buffer.readline()\n"
+        "_, seq, size = header.split()\n"
+        "sys.stdin.buffer.read(int(size))\n"
+        "sys.stdin.buffer.readline()\n"
+        "out.write(b'RES %s ERR %s\\n' % (seq, base64.b64encode(b'E' * 9000)))\n"
+        "out.flush()\n"
+    )
+    log = tmp_path / "run.log"
+    bridge = TclBridge(sys.executable, "", boot_path=script, log_path=log)
+    try:
+        bridge.start()
+        with pytest.raises(MCPError) as caught:
+            bridge.eval("error big")
+        error = caught.value
+        assert error.code == "E_TCL_ERROR"
+        assert error.raw is not None
+        assert error.raw.endswith("...[truncated 808 bytes]")
+        assert len(error.raw) <= RAW_ERROR_LIMIT + 64
+        assert log.read_text(encoding="utf-8").count("E") == 9000
+    finally:
+        bridge.close()

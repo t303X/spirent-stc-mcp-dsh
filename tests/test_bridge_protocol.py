@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from spirent_mcp import runs
+from spirent_mcp.bridge import protocol
 from spirent_mcp.bridge.protocol import Response, ResponseParser, encode_request, encode_response
 from spirent_mcp.bridge.tcl_bridge import TclBridge
 from spirent_mcp.core.errors import MCPError
@@ -91,3 +92,29 @@ def test_validate_lab_rejects_injected_port_or_chassis(monkeypatch):
     })
     with pytest.raises(MCPError, match="E_CHASSIS_INVALID"):
         runs.validate_lab("offline-demo", ["1/1"])
+
+
+def test_response_parser_resynchronizes_after_unterminated_vendor_output():
+    parser = ResponseParser()
+    assert parser.feed(b"vendor progress 50% ") == []
+    assert parser.feed(encode_response(7, True, b"ok")) == [Response(7, True, b"ok")]
+    assert bytes(parser.noise) == b"vendor progress 50% "
+
+
+def test_response_parser_skips_bogus_res_frame_before_valid_one():
+    parser = ResponseParser()
+    noise = b"warning: RES 3 BAD payload "
+    assert parser.feed(noise + encode_response(9, False, b"bad")) == [
+        Response(9, False, b"bad"),
+    ]
+    assert bytes(parser.noise) == noise
+
+
+def test_response_parser_rejects_unterminated_line_beyond_pending_limit(monkeypatch):
+    monkeypatch.setattr(protocol, "MAX_PENDING", 32)
+    parser = ResponseParser()
+    assert parser.feed(b"x" * 32) == []
+    with pytest.raises(MCPError) as caught:
+        parser.feed(b"y")
+    assert caught.value.code == "E_TCL_PROTOCOL"
+    assert "without a line break" in caught.value.message

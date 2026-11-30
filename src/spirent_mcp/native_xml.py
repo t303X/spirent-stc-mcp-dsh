@@ -71,8 +71,25 @@ def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> No
 
     for index, step in enumerate(params["steps"], 1):
         alias = step["name"]
-        scoped = xml_root(readback_dir / f"{index}.xml")
-        object_id = scoped.attrib["id"]
+        scoped_path = readback_dir / f"{index}.xml"
+        if not scoped_path.is_file():
+            raise ValueError(
+                f"Missing scoped readback {scoped_path.name} for alias {alias} "
+                f"in {readback_dir}"
+            )
+        try:
+            scoped = xml_root(scoped_path)
+        except (ET.ParseError, OSError, LookupError, ValueError) as exc:
+            raise ValueError(
+                f"Cannot parse scoped readback {scoped_path.name} for alias {alias}: {exc}"
+            ) from exc
+        object_id = scoped.get("id")
+        if not object_id:
+            raise ValueError(
+                f"Scoped readback {scoped_path.name} for alias {alias} has no root id "
+                f"(root <{scoped.tag}>); SaveAsXml -Scope must export the object itself"
+            )
+        verify(scoped.tag, step["object_type"], f"{scoped_path.name} root object type")
         obj = objects.get(object_id)
         if obj is None or obj in aliases.values():
             raise ValueError(f"Missing or duplicate XML object for alias {alias}")

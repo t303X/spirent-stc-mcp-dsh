@@ -1,0 +1,45 @@
+{
+  "kind": "objects",
+  "ports": [
+    "1/1",
+    "1/2"
+  ],
+  "steps": [
+    {
+      "name": "node",
+      "object_type": "EmulatedDevice",
+      "parent": "project",
+      "attributes": {
+        "Name": "probe-node"
+      },
+      "targets": {
+        "AffiliationPort": [
+          "port1"
+        ]
+      }
+    },
+    {
+      "name": "eth",
+      "object_type": "EthIIIf",
+      "parent": "node",
+      "attributes": {
+        "SourceMac": "02:00:AB:00:00:01"
+      },
+      "targets": {}
+    },
+    {
+      "name": "ip",
+      "object_type": "Ipv4If",
+      "parent": "node",
+      "attributes": {
+        "Address": "192.0.2.10",
+        "PrefixLength": 24
+      },
+      "targets": {
+        "StackedOnEndpoint": [
+          "eth"
+        ]
+      }
+    }
+  ]
+}

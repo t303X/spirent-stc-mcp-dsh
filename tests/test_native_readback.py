@@ -1,6 +1,9 @@
 """Native plans require matching vendor XML before publication."""
 
+import gzip
+import json
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 
@@ -173,3 +176,62 @@ def test_broadcast_requires_unique_endpoints_without_expected_map(
     ET.ElementTree(root).write(changed, encoding="utf-8")
     with pytest.raises(ValueError, match=error):
         benchmark_xml.check_broadcast_export(changed, params)
+
+
+GOLDEN = Path(__file__).resolve().parents[1] / "docs" / "regression"
+
+
+def golden_native(tmp_path):
+    """Unpack the real three-step native export from docs/regression."""
+    full = tmp_path / "full-config.xml"
+    full.write_bytes(gzip.decompress((GOLDEN / "native" / "full-config.xml.gz").read_bytes()))
+    scoped = tmp_path / "scoped"
+    scoped.mkdir()
+    for number in (1, 2, 3):
+        source = GOLDEN / "native" / "scoped" / f"{number}.xml.gz"
+        (scoped / f"{number}.xml").write_bytes(gzip.decompress(source.read_bytes()))
+    params = json.loads((GOLDEN / "native" / "params.json").read_text(encoding="utf-8"))
+    return full, scoped, params
+
+
+def test_golden_scoped_readback_resolves_alias_ids(tmp_path):
+    full, scoped, params = golden_native(tmp_path)
+    check_objects_export(full, params, scoped)
+
+
+def test_missing_scoped_readback_names_file_and_alias(tmp_path):
+    full, scoped, params = golden_native(tmp_path)
+    (scoped / "2.xml").unlink()
+    with pytest.raises(ValueError) as error:
+        check_objects_export(full, params, scoped)
+    assert "Missing scoped readback 2.xml for alias eth" in str(error.value)
+
+
+def test_scoped_readback_without_root_id_names_file(tmp_path):
+    full, scoped, params = golden_native(tmp_path)
+    root = benchmark_xml.xml_root(scoped / "3.xml")
+    del root.attrib["id"]
+    ET.ElementTree(root).write(scoped / "3.xml", encoding="utf-8")
+    with pytest.raises(ValueError) as error:
+        check_objects_export(full, params, scoped)
+    assert "Scoped readback 3.xml for alias ip has no root id" in str(error.value)
+
+
+def test_scoped_readback_with_wrapper_root_names_file(tmp_path):
+    full, scoped, params = golden_native(tmp_path)
+    root = ET.Element("StcSystem", {"id": "1"})
+    root.append(ET.Element("Ipv4If", {"id": "7343"}))
+    ET.ElementTree(root).write(scoped / "3.xml", encoding="utf-8")
+    with pytest.raises(ValueError) as error:
+        check_objects_export(full, params, scoped)
+    message = str(error.value)
+    assert "3.xml root object type" in message
+    assert "expected 'Ipv4If', got 'StcSystem'" in message
+
+
+def test_unparsable_scoped_readback_names_file(tmp_path):
+    full, scoped, params = golden_native(tmp_path)
+    (scoped / "1.xml").write_bytes(b"<EmulatedDevice id='7341'")
+    with pytest.raises(ValueError) as error:
+        check_objects_export(full, params, scoped)
+    assert "Cannot parse scoped readback 1.xml for alias node" in str(error.value)

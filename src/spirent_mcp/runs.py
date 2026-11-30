@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from concurrent.futures import Future, wait
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -29,6 +30,8 @@ RUNS = ROOT / "output" / "runs"
 VENDOR = Path(__file__).with_name("vendor")
 SCRIPTS = {"rfc2544": "bench", "rfc2889": "bench", "traffic": "traffic",
            "protocol": "traffic", "native": "native"}
+DUPLICATE_WAIT_SECONDS = 300.0
+SAVE_JSON_ATTEMPTS = 3
 
 
 def labs() -> dict:
@@ -60,11 +63,21 @@ def literal(value) -> str:
     return tcl_value(value)
 
 
+def _append_log(log: Path, text: str) -> None:
+    """Diagnostics are best effort: logging must never fail the run."""
+    try:
+        with log.open("a", encoding="utf-8") as file:
+            file.write(text.rstrip("\n") + "\n")
+    except OSError:
+        pass
+
+
 @dataclass
 class Job:
     bridge: TclBridge | None = None
     cancelled: bool = False
     phase: str = "queued"
+    run_id: str = ""
     receipt: Future[dict] = field(default_factory=Future)
 
 
@@ -72,6 +85,28 @@ _jobs: dict[str, Job] = {}
 _lock = threading.RLock()
 _changed = threading.Condition(_lock)
 _inflight: dict[str, Job] = {}
+
+
+def _recover_receipt(run_id: str, folder: Path) -> dict:
+    """Rebuild a minimal receipt from disk when results.json could not be written."""
+    xml = folder / "config.xml"
+    exported = xml.is_file()
+    receipt = {
+        "run_id": run_id,
+        "mode": "offline",
+        "verdict": "NOT_EVALUATED",
+        "state": "exported" if exported else "error",
+        "rows": [],
+        "sanity": {"traffic_sent": False},
+        "directory": str(folder),
+        "recovered_from_disk": True,
+        "note": ("results.json is missing; receipt rebuilt from the run directory"
+                 if exported else
+                 "results.json is missing and no config.xml was published"),
+    }
+    if exported:
+        receipt["xml"] = str(xml)
+    return receipt
 
 
 def status(run_id: str | None = None) -> dict:
@@ -88,7 +123,7 @@ def status(run_id: str | None = None) -> dict:
     if result.exists():
         return json.loads(result.read_text(encoding="utf-8"))
     if (result.parent / "params.json").exists():
-        return {"run_id": run_id, "state": "no_final_receipt"}
+        return _recover_receipt(run_id, result.parent)
     raise ValueError("Unknown run ID")
 
 
@@ -105,7 +140,13 @@ def stop(run_id: str) -> dict:
         if job is None:
             return status(run_id)
         _interrupt(job)
-    wait([job.receipt], timeout=8)
+    if not wait([job.receipt], timeout=8)[0]:
+        _append_log(RUNS / run_id / "run.log",
+                    "receipt still pending 8s after stop; interrupting the tcl session again")
+        with _lock:
+            bridge = job.bridge
+        if bridge:
+            bridge.interrupt()
     return status(run_id)
 
 
@@ -115,6 +156,29 @@ def panic() -> dict:
         for job in _jobs.values():
             _interrupt(job)
     return {"mode": "offline", "runs": [stop(key) for key in ids]}
+
+
+def _shared_receipt(job: Job, method: str) -> dict:
+    """Join the owner's receipt with a bound; report a running placeholder on timeout."""
+    box: dict = {}
+    done = threading.Event()
+
+    def await_receipt() -> None:
+        try:
+            box["result"] = job.receipt.result()
+        except BaseException as exc:
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=await_receipt, name="stc-duplicate-wait", daemon=True).start()
+    if not done.wait(timeout=DUPLICATE_WAIT_SECONDS):
+        return {"run_id": job.run_id, "method": method, "state": "running",
+                "shared": True,
+                "note": "identical run in progress; poll stc_status with run_id"}
+    if "error" in box:
+        raise box["error"]
+    return deepcopy(box["result"])
 
 
 def run(method: str, lab: str, params: dict, mode: str) -> dict:
@@ -134,9 +198,9 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
             folder.mkdir(parents=True)
             save_json(folder / "params.json", manifest)
             (folder / "run.log").touch()
-            job = _jobs[run_id] = _inflight[key] = Job()
+            job = _jobs[run_id] = _inflight[key] = Job(run_id=run_id)
     if not owner:
-        return deepcopy(job.receipt.result())
+        return _shared_receipt(job, method)
 
     error = None
     try:
@@ -173,13 +237,68 @@ def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
     elif method == "native":
         if params["kind"] == "broadcast_forwarding":
             traffic_paths = benchmark_xml.check_broadcast_export(pending, params)
-            sanity.update(benchmark_xml.broadcast_sanity(traffic_paths))
+            sanity.update(benchmark_xml.broadcast_sanity(traffic_paths, params))
         else:
             check_objects_export(pending, params, cwd)
             sanity["verified_scope"] = native_verified_scope()
     if "threshold" in params or "max_loss_pct" in params:
         sanity["thresholds_in_xml"] = False
     return sanity
+
+
+def _failure_text(failure: Exception) -> str:
+    if isinstance(failure, MCPError):
+        return failure.raw or str(failure)
+    return str(failure)
+
+
+def _clean_scratch(scratch: tempfile.TemporaryDirectory, log: Path) -> None:
+    """Remove the Tcl working directory, recording leftovers instead of masking them."""
+    name = Path(scratch.name)
+    try:
+        scratch.cleanup()
+    except OSError as exc:
+        _append_log(log, f"could not remove scratch directory {name}: {exc}")
+        return
+    if name.exists():
+        _append_log(log, f"scratch directory left behind: {name}")
+
+
+def _settle_pending(pending: Path, result: dict, job: Job, log: Path) -> None:
+    """Keep the only unverified vendor XML for diagnosis; a stop drops it."""
+    if not pending.exists():
+        return
+    if job.cancelled:
+        try:
+            pending.unlink(missing_ok=True)
+        except OSError as exc:
+            result["failed_xml"] = pending.name
+            result["failed_xml_note"] = f"could not remove stopped pending XML: {exc}"
+            _append_log(log, f"could not remove {pending.name} after stop: {exc}")
+        return
+    failed = pending.with_name("pending.failed.xml")
+    try:
+        pending.replace(failed)
+    except OSError as exc:
+        result["failed_xml"] = pending.name
+        result["failed_xml_note"] = f"could not rename to {failed.name}: {exc}"
+        _append_log(log, f"could not rename {pending.name} to {failed.name}: {exc}")
+        return
+    result["failed_xml"] = failed.name
+
+
+def _save_results(path: Path, result: dict, log: Path) -> None:
+    """Persist the receipt with bounded retries; disk pressure must not lose the run."""
+    for attempt in range(1, SAVE_JSON_ATTEMPTS + 1):
+        try:
+            save_json(path, result)
+            return
+        except OSError as exc:
+            if attempt == SAVE_JSON_ATTEMPTS:
+                _append_log(log, f"could not write {path.name} after "
+                                 f"{SAVE_JSON_ATTEMPTS} attempts: {exc}")
+                return
+            time.sleep(0.05 * attempt)
 
 
 def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
@@ -202,8 +321,7 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
                 raise InterruptedError()
             job.phase = "running"
         runtime = discover_runtime()
-        scratch = tempfile.TemporaryDirectory(
-            dir=RUNS.parent, prefix="tc-", ignore_cleanup_errors=True)
+        scratch = tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="tc-")
         cwd = Path(scratch.name)
         env = runtime.environment(cwd)
         env["STC_DEFER_PACKAGE_LOAD"] = "1"
@@ -234,30 +352,25 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
         try:
             if bridge:
                 bridge.close()
-            if scratch:
-                scratch.cleanup()
         except Exception as exc:
             if failure is None:
                 failure = exc
-        finally:
-            with _lock:
-                if job.cancelled:
-                    result.update(state="stopped")
-                elif verified and failure is None:
-                    try:
-                        pending.replace(xml)
-                    except OSError as exc:
-                        failure = exc
-                    else:
-                        result.update(state="exported", xml=str(xml), params=params)
-                if failure is not None:
-                    raw = (failure.raw or str(failure)) if isinstance(
-                        failure, MCPError,
-                    ) else str(failure)
-                    with log.open("a", encoding="utf-8") as file:
-                        file.write(raw + "\n")
-                    if not job.cancelled:
-                        result.update(state="error", error=raw)
-                pending.unlink(missing_ok=True)
-                save_json(folder / "results.json", result)
+        if scratch is not None:
+            _clean_scratch(scratch, log)
+        with _lock:
+            if job.cancelled:
+                result.update(state="stopped")
+            elif verified and failure is None:
+                try:
+                    pending.replace(xml)
+                except OSError as exc:
+                    failure = exc
+                else:
+                    result.update(state="exported", xml=str(xml), params=params)
+            if failure is not None and not job.cancelled:
+                result.update(state="error", error=_failure_text(failure))
+        if failure is not None:
+            _append_log(log, _failure_text(failure))
+        _settle_pending(pending, result, job, log)
+        _save_results(folder / "results.json", result, log)
     return result

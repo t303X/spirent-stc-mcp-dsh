@@ -1,0 +1,25 @@
+{
+  "frame_sizes": [
+    64,
+    128,
+    256,
+    512,
+    1024,
+    1280,
+    1518
+  ],
+  "trials": 1,
+  "direction": "unidirectional",
+  "test_type": "frame_loss",
+  "ports": [
+    "1/1",
+    "1/2"
+  ],
+  "duration_sec": 60,
+  "loads_pct": [
+    100.0,
+    90.0,
+    10.0
+  ],
+  "learning": "none"
+}

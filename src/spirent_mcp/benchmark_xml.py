@@ -186,21 +186,23 @@ def check_broadcast_export(xml_path: Path, params: dict) -> list[str]:
     )
 
 
-def broadcast_sanity(traffic_paths: list[str]) -> dict:
+def broadcast_sanity(traffic_paths: list[str], params: dict) -> dict:
     """Return factual sanity metadata verified for native broadcast forwarding exports."""
+    verified_scope = ["ports"]
+    if params.get("endpoints"):
+        verified_scope.append("endpoints_mac_ipv4")
+    verified_scope += [
+        "ethernet_broadcast_mac",
+        "frame_sizes",
+        "rate_search",
+        "sequencer",
+    ]
     return {
         "direction": "unidirectional",
         "traffic_paths": traffic_paths,
         "frame_layer": "ethernet_broadcast",
         "absent_layers": ["vlan", "l4_5tuple"],
-        "verified_scope": [
-            "ports",
-            "endpoints_mac_ipv4",
-            "ethernet_broadcast_mac",
-            "frame_sizes",
-            "rate_search",
-            "sequencer",
-        ],
+        "verified_scope": verified_scope,
     }
 
 
@@ -381,11 +383,18 @@ def check_benchmark_configs(config: ET.Element, clone: ET.Element, params: dict)
 
 
 def verified_scope(method: str, params: dict) -> list[str]:
-    """Return the exact XML aspects verified for an RFC 2544 or RFC 2889 export."""
+    """Return the exact XML aspects verified for an RFC 2544 or RFC 2889 export.
+
+    ``generated_stream_bindings`` covers only the vendor-generated streams' port/path
+    bindings (SrcBinding, DstBinding, StreamBlockList expansion). Frame length, frame
+    mode and FrameConfig of generated streams are wizard defaults driven by
+    ``CustomFrameSizeList``, so they are intentionally not asserted against
+    ``frame_sizes``; see ``check_generated_stream_bindings``.
+    """
     scope = [
         "ports",
         "topology",
-        "stream_headers" if "stream" in params else "generated_streams",
+        "stream_headers" if "stream" in params else "generated_stream_bindings",
         "sequencer",
     ]
     topology = params.get("topology", "pair")
@@ -428,6 +437,8 @@ def check_export(xml_path: Path, params: dict) -> list[str]:
     monitor_location = params.get("monitor_port")
     if not rfc2544 and topology == "pair" and len(params["ports"]) == 3:
         # Earlier saved manifests used the third position without an explicit monitor_port.
+        # Same inference as vendor/bench.tcl:102-105 (reserved monitor) and
+        # bench_models.py:180-181 (pair + 3 ports -> monitor_port = ports[2]).
         monitor_location = monitor_location or params["ports"][2]
     active = [by_location[location] for location in params["ports"] if location != monitor_location]
     active_ids = [port.attrib["id"] for port in active]
@@ -454,7 +465,7 @@ def check_export(xml_path: Path, params: dict) -> list[str]:
         stream_ids = set(command.attrib["StreamBlockList"].split())
         verify(stream_ids, set(targets(descriptor, "StreamBlockBinding")),
                "benchmark command stream bindings")
-        paths = check_generated_streams(
+        paths = check_generated_stream_bindings(
             list(by_location.values()), active_ids, objects, stream_ids, topology, bidirectional,
         )
     if not rfc2544:
@@ -466,9 +477,17 @@ def check_export(xml_path: Path, params: dict) -> list[str]:
     return format_traffic_paths(paths, locations)
 
 
-def check_generated_streams(ports: list[ET.Element], active: list[str],
-                            objects: dict[str, ET.Element], stream_ids: set[str],
-                            topology: str, bidirectional: bool) -> dict[str, set[str]]:
+def check_generated_stream_bindings(
+    ports: list[ET.Element], active: list[str], objects: dict[str, ET.Element],
+    stream_ids: set[str], topology: str, bidirectional: bool,
+) -> dict[str, set[str]]:
+    """Check generated-stream bindings only: port paths and command expansion.
+
+    The stream's own frame fields (FrameLengthMode/FixedFrameLength/FrameConfig) are
+    vendor wizard defaults that the RFC iteration commands override, so they are not
+    compared with ``frame_sizes`` here. Supplied-stream mode (``check_supplied_streams``)
+    does check those fields because the user configured them explicitly.
+    """
     endpoint_ports = {}
     paths = {}
     expanded = set()
@@ -491,11 +510,20 @@ def check_generated_streams(ports: list[ET.Element], active: list[str],
             origin = stream_id if not parents else parents[0]
             verify(origin in stream_ids, True, "generated stream in the benchmark command")
             expanded.add(origin)
-            verify({endpoint_ports[endpoint] for endpoint in targets(stream, "SrcBinding")},
-                   {port_id}, "generated stream source port")
-            paths.setdefault(port_id, set()).update(
-                endpoint_ports[endpoint] for endpoint in targets(stream, "DstBinding")
-            )
+            source_ports = set()
+            for endpoint in targets(stream, "SrcBinding"):
+                if endpoint not in endpoint_ports:
+                    raise ValueError(
+                        f"SrcBinding {endpoint} does not resolve to an emulated interface"
+                    )
+                source_ports.add(endpoint_ports[endpoint])
+            verify(source_ports, {port_id}, "generated stream source port")
+            for endpoint in targets(stream, "DstBinding"):
+                if endpoint not in endpoint_ports:
+                    raise ValueError(
+                        f"DstBinding {endpoint} does not resolve to an emulated interface"
+                    )
+                paths.setdefault(port_id, set()).add(endpoint_ports[endpoint])
     verify(expanded, stream_ids, "expanded generated stream bindings")
     first, *others = active
     expected = {first: set(others)}
