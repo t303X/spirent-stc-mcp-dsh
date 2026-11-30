@@ -17,13 +17,13 @@ Usage::
     py -3.10 scripts/verify/start.py [--foreground]
 """
 
+import argparse
 import datetime
 import hashlib
 import json
 import os
 import re
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -122,23 +122,33 @@ def current_revision() -> str:
     return digest.hexdigest()[:16]
 
 
-def testcenter_section() -> str:
-    profile = Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
-    text = profile.read_text(encoding="utf-8")
+def testcenter_section(profile: Path | None = None, section_file: Path | None = None) -> str:
+    """Extract the owned block from the desktop profile or a pre-extracted section file."""
     begin = "# BEGIN TESTCENTER OFFLINE DESKTOP\n"
     end = "\n# END TESTCENTER OFFLINE DESKTOP"
-    if begin not in text or end not in text:
-        raise SystemExit(f"No TESTCENTER OFFLINE DESKTOP block in {profile}")
-    section = text.split(begin, 1)[1].split(end, 1)[0]
+    if section_file is not None:
+        text = section_file.read_text(encoding="utf-8")
+        if begin not in text or end not in text:
+            raise SystemExit(f"No TESTCENTER block in {section_file}")
+        section = text.split(begin, 1)[1].split(end, 1)[0]
+        source = section_file
+    else:
+        profile = profile or (Path.home() / ".dsh" / "profiles" / "desktop"
+                              / "cordis.patch.yml")
+        text = profile.read_text(encoding="utf-8")
+        if begin not in text or end not in text:
+            raise SystemExit(f"No TESTCENTER OFFLINE DESKTOP block in {profile}")
+        section = text.split(begin, 1)[1].split(end, 1)[0]
+        source = profile
     match = re.search(r'"STC_SERVICE_REVISION":\s*"([0-9a-f]{16})"', section)
     if not match:
         raise SystemExit(
-            f"Section in {profile} has no STC_SERVICE_REVISION; run scripts/register_dsh.py"
+            f"Section in {source} has no STC_SERVICE_REVISION; run scripts/register_dsh.py"
         )
     expected = current_revision()
     if match[1] != expected:
         raise SystemExit(
-            f"Stale TestCenter registration: profile has {match[1]}, repository is {expected}. "
+            f"Stale TestCenter section: {source} has {match[1]}, repository is {expected}. "
             "Run scripts/register_dsh.py before starting the verification host."
         )
     return section
@@ -161,10 +171,18 @@ def api_key() -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--foreground", action="store_true")
+    parser.add_argument("--profile", type=Path, default=None,
+                        help="desktop cordis.patch.yml holding the TESTCENTER block")
+    parser.add_argument("--section-file", type=Path, default=None,
+                        help="pre-extracted TESTCENTER block (advanced/offline)")
+    args = parser.parse_args()
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     write_workspace()
     patch = RUN_DIR / "web.yml"
-    patch.write_text(PATCH_HEAD + testcenter_section() + "\n" + PATCH_TAIL, encoding="utf-8")
+    patch.write_text(PATCH_HEAD + testcenter_section(args.profile, args.section_file)
+                     + "\n" + PATCH_TAIL, encoding="utf-8")
 
     app = Path(r"D:\DSH\DeepSeek Harness.exe")
     # cli.js lives inside app.asar; Python cannot stat it, but Electron resolves
@@ -226,7 +244,7 @@ def main() -> None:
             process.terminate()
             raise SystemExit(1)
 
-        if "--foreground" in sys.argv:
+        if args.foreground:
             try:
                 process.wait()
             finally:

@@ -44,6 +44,15 @@ node scripts/verify/run_verify.cjs 06 15 22 24 26 29
 ```
 
 `start.py` 打印 `PID` 与 `URL`，宿主日志在 `output/verify/host.log`。
+当沙箱或权限不允许改写桌面 profile 时，可把已注册的 TESTCENTER 段导出到
+工作区，再用 `--section-file` 启动（段内 `STC_SERVICE_REVISION` 仍会与当前
+源码哈希比对，过期直接拒绝）：
+
+```powershell
+.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, r'scripts'); import register_dsh; open(r'output/verify/cordis.section.yml','w',encoding='utf-8',newline='').write(register_dsh.build_patch_section(''))"
+py -3.10 scripts/verify/start.py --section-file output/verify/cordis.section.yml
+```
+
 `run_verify.cjs` 从该日志取 URL，用 `output/verify/edge-profile` 启动
 Edge，默认选中 `TestCenter` 预设（`--preset` 可改），`--headed` 显示窗口。
 每题结束会自动调用 `collect.py` 刷新证据；`ask_user_question` 卡片使用
