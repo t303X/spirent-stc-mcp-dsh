@@ -1,5 +1,23 @@
 # 变更记录
 
+## 2026-11-30 · 阶段 5 验收与交付治理
+
+- 在 774e94d 上做 7 题定向复测（9 个会话）：06、15、24、26、29 修复；22 仍在确认前无可见正文，未通过；17 只做离线导出，不计通过。按系统提示词复核，9 个会话中只有 2 个真正加载 TestCenter 预设，且这 2 个仍暴露 `working_directory` 等 4 个禁用工具。
+- 新增[阶段 5 验收现状](docs/stage5-acceptance.md)：首轮 16/30（72324b2）、综合检查点 23/29（db2ddae）、终轮 20/29（774e94d 前）、774e94d 后定向复测。27/30 达标线尚未达到；“29/30 等效”只是推算，不能作达标证据。
+- 新增[真机测试清单](docs/real-device-checklist.md)，按 30 题列出真机验证点与通过标准；README 补真机边界、API catalog 来源与重建、清理与交付分类。
+- 新增 `scripts/verify/`（隔离宿主、定向复测、会话证据采集，以及工具面与预设断言）与 `tests/data/stage5-prompts.json`（30 题）；`collect.py` 采集会话 preset persona 与 `STC_SERVICE_REVISION`，缺字段时只告警；新运行证据写入 `output/verify/`。
+- `.gitignore` 增加 `*.zip`、`Microsoft/`、`node_modules/`。约 969 MB（924 MiB）的工作树快照保留原位，不作为交付包。
+- 修复 Tcl 桥与运行队列：帧协议重同步（未换行厂商输出不再吞掉下一条回执）、失败导出保留 `pending.failed.xml`、`results.json` 写入重试与磁盘回退、去重等待返回共享回执并带 300 s 超时、`stop`/`panic` 幂等中断、诊断截断；运行时检查改用 Job Object fail-closed。
+- 校验层：`broadcast_sanity` 按实际 `endpoints` 派生核对范围；`generated_streams` 更名为 `generated_stream_bindings` 并写明只核绑定；新增 `docs/regression/` 24 份真实厂商 XML 金标（gzip，附 params 与 manifest）及生成/校验脚本；原生 scoped 回读错误信息可读化。
+- 契约层：拒绝 TX-only 端口写 `silent` 的 `expect`；`stc_api` 未知对象返回友好错误；原生计划 `_pending` 增加 1800 s TTL 与 32 条上限；Skill 去掉“错题本”式否定并补默认值口径；TestCenter 预设用 `dsh/tool-scope.mjs` 的 `ctx.tools.restrict` 收窄工具面；`register_dsh.py` 兼容 DSH 重写后的多行 patch 段。
+- 测试：170 项收集，169 passed；唯一未运行项是宿主沙箱禁止命名管道导致的真实 stdio 用例。
+
+## 2026-11-29 · 774e94d
+
+- 收紧 TestCenter Skill 的确认与追问约束；为工具回执增加 sanity 元数据。
+- 隔离 DSH 预设，使 TestCenter 服务和 Skill 在独立预设下加载；工具面仍未完全收敛，后续定向复测记录了 22 的交互缺陷。
+- 本次提交 13 个文件、+488/−54。
+
 ## 2026-11-28 · 阶段 5 前修正
 
 - 按原厂主序列的 CommandList 核对八种 RFC 配置，修正 RFC 2889 监听口在执行循环中的结果写入绑定。保留原有 XML 样本作为历史证据。

@@ -10,3 +10,12 @@ output/
 
 # local subagent/agent run workspaces (generated evidence, not source)
 agent_runs/
+
+# local Node tooling for scripts/verify (not part of the deliverable)
+node_modules/
+
+# full-worktree snapshots are not deliverables (see README cleanup policy)
+*.zip
+
+# PowerShell module cache picked up by the shell, not project source
+Microsoft/

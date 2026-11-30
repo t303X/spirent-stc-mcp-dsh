@@ -4,7 +4,7 @@
 
 ## 工作边界
 
-在 `E:\GPT_WORK\MCP_Dev\spirent-dsh-deploy-20261127\project` 开发，以 Git 记录版本；R9 基线为 `r9-baseline`。原始方向见 `E:\DSH_WORK\MCP_Dev\给Agent的方向指引_TestCenter.md`。当前范围为离线配置。实验台和现场网络须待用户开放。版本目录或 ZIP 仅在用户提出交付需求时处理。
+当前工作副本位于 `D:\DSH_WORK\mcp_dev`，以 Git 记录版本；`E:\GPT_WORK\MCP_Dev\spirent-dsh-deploy-20261127\project` 为历史部署路径。R9 基线为 `r9-baseline`。原始方向文档《给Agent的方向指引_TestCenter.md》的历史路径为 `E:\DSH_WORK\MCP_Dev\`。当前范围为离线配置。实验台和现场网络须待用户开放。版本目录或 ZIP 仅在用户提出交付需求时处理。
 
 ## 分工与方法顺序
 

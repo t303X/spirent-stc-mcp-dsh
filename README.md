@@ -44,6 +44,12 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 普通流支持 IPv4/IPv6 组播、IPv4 有限和定向广播。定向广播需给目的前缀长度。全丢包预期用空的 `rx_ports` 配合静默观察口，有应收口时可设 `max_loss_pct`。地址映射、帧长和角色在导出时校验，丢包门槛留待实测。
 
+## 真机边界
+
+当前离线交付只验证配置是否被 TestCenter 接受：`state=exported`、`verdict=NOT_EVALUATED`、`rows` 为空、`traffic_sent=false`。端口预约与释放、实际发流、吞吐/时延/抖动/丢包、协议收敛与状态、以及停流确认，都必须在开放真机台架后另行验证；演示台架的每口物理速率未知，百分比折算和线速结论同样待实测。
+
+真机项清单、通过标准与当前禁止事项见[真机测试清单](docs/real-device-checklist.md)。
+
 ## 开发与核实
 
 ```powershell
@@ -53,16 +59,49 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 测试使用已保存的原厂 XML 核对关键字段，并覆盖真实 MCP stdio、参数边界和取消行为。工作约定见 [AGENTS.md](AGENTS.md)。阶段证据见[离线能力核实](docs/offline-5.18/原厂离线能力核实.pdf)、[单一服务核实报告](docs/stage2/阶段2核实报告.pdf)和[阶段 3–4 验收报告](docs/stage3-4/阶段3-4验收报告.pdf)。
 
+阶段 5 的 30 题验收按真实需求逐条记录；各轮评分、覆盖范围与“尚未达标”的结论见[阶段 5 验收现状](docs/stage5-acceptance.md)。需要在本机重跑部分题时，用 [scripts/verify](scripts/verify/README.md) 的隔离宿主与 Playwright 脚本，运行产物写入 `output/verify/`。定向复测不等于全量重跑：历史 9 个会话中只有 2 个真正加载 TestCenter 预设，不能作为预设生效或工具面收敛的证据。
+
+### API catalog 的来源与重建
+
+`capabilities/api_catalog.json`（约 4.9 MB）由 `scripts/build_api_catalog.py` 从厂商 `stc::help` 文本导出生成，入库的是生成结果。原始 dump 约 6.6 MB，只在本机重建时需要，因体积且内容与机器环境相关而不入库（`output/` 已被忽略）。阶段 5 使用的快照在 `output/legacy-20261114/api_catalog_raw.txt`。
+
+```powershell
+.\.venv\Scripts\python scripts\build_api_catalog.py <stc-help-dump.txt> capabilities\api_catalog.json
+```
+
+输入须是逐条 `===== COMMAND <name> =====` / `===== TYPE <name> =====` 块的 UTF-8 文本；脚本只解析该文本，不连接 TestCenter。干净检出无法仅凭仓库重建 catalog，需要在本机 TestCenter 5.18 Automation 环境中重新导出 `stc::help` 输出。用上述 2026-11 快照重建的结果与入库文件逐字节一致。
+
 阶段 5 前复核修正了两条历史结论。阶段 2 的监听口样本只把端口写进了未执行的结果循环。阶段 3 的原生广播样本使用了重复的仿真地址。回归测试保留两份原件并要求识别这些问题。当前正确样本见[执行循环中的学习速率监听口](docs/pre-stage5/rfc2889-learning-monitor.xml)和[各端口地址独立的原生广播](docs/pre-stage5/native-2889-broadcast.xml)。
 
-## 待负责人确认的清理清单
+## 工作区清理与交付边界
 
-| 位置（本机） | 内容及建议 |
+以下分类基于当前 `main`（`774e94d`）的实际状态。删除或移动任何条目之前仍需负责人确认。
+
+### 可删（可重建或本机缓存）
+
+| 位置 | 说明 |
 | --- | --- |
-| 本仓库上一级的 `install.ps1`、`register-dsh-desktop.ps1`、`dsh/`、`python-vendor/`、`DEPLOY.md`、`MANIFEST.sha256` | 属于旧部署包。当前入口为仓内 `scripts/register_dsh.py`。建议随旧包统一归档 |
-| `E:\GPT_WORK\运行版本\`、`E:\GPT_WORK\交付\`、`C:\spirent-stc-mcp` | 旧运行副本、候选目录、ZIP 与安装树。保留指定的 TestCenter518-R9，其他逐项确认后再处理 |
-| 两个工作区 `MCP_Dev` 下的部署 ZIP、`E:\DSH_WORK\MCP_Dev\spirent-dsh-deploy-20261127` | 原始交接材料，建议保留来源副本。TestCenter 5.18 安装程序另作安装介质保留 |
-| 工作区与外层部署目录的 `.ruff_cache`、本仓的 `.pytest_cache`、`__pycache__` | 可重建缓存，建议批准后清理 |
-| 本仓 `output/retired-*`、`output/tc-*`、旧工具探针目录 | 前者含历史残留，先核对证据。临时会话目录仅在关联进程结束后清理 |
-| `E:\GPT_WORK\src\spirent_mcp\vendor`、`E:\DSH_WORK\MCP_Dev\_diag`、外层部署目录的 `output/` | 源码树外的 Tcl 残件、旧桌面诊断脚本和审计记录。先核对来源，再决定归档或清理 |
-| 本仓 `docs/` 和 `output/runs/` | 前者含测试样本与阶段报告，后者含逐次真实运行证据，保留并另议留存期 |
+| 本仓 `.pytest_cache/`、`.ruff_cache/`、`__pycache__/`、`node_modules/` | 测试、lint、Python 字节码与本地 Node 依赖，均可重建；均已被 `.gitignore` 覆盖 |
+| 本仓 `Microsoft/` | PowerShell 终端留下的模块缓存，非项目源码；已忽略，可直接删 |
+| 上一级部署目录的 `.ruff_cache`、`__pycache__` | 同上，属于旧部署副本 |
+| 本仓 `output/retired-*`、`output/tc-*`、旧工具探针目录 | 历史残留；先核对是否被总结或报告引用，确认无引用后再删 |
+
+### 应保留（证据与来源）
+
+| 位置 | 说明 |
+| --- | --- |
+| `output/stage5-verify/` | 2026-11-30 定向复测的 9 个会话、host 日志与证据；`output/` 整体不入库，原件保留 |
+| `output/stage5-{acceptance,final,followup,retest}/` | 各轮评分 JSON、一页汇总与复测进度；`docs/stage5-acceptance.md` 只汇总并指向，不复制 |
+| `output/runs/`、`docs/` | 逐次真实运行证据与阶段样本/报告，保留并另议留存期 |
+| 上一级旧部署包与两个工作区 ZIP、`E:\DSH_WORK\MCP_Dev\spirent-dsh-deploy-20261127`（历史路径，若仍存在） | 原始交接来源，保留来源副本；TestCenter 5.18 安装程序另作安装介质保留 |
+| `E:\GPT_WORK\运行版本\`、`E:\GPT_WORK\交付\`、`C:\spirent-stc-mcp` | 旧运行副本、候选目录与 ZIP、安装树；保留指定的 TestCenter518-R9，其余逐项确认后再处理 |
+
+### 应移出仓库（不作为交付内容）
+
+| 位置 | 说明 |
+| --- | --- |
+| 仓库根 `spirent-stc-mcp-dsh-20261129.zip`（约 969 MB / 924 MiB） | 整个工作树的快照，含 `.git/`、`.venv/`、`output/`、`dsh/profile-desktop/`，不是干净交付包；已由 `*.zip` 忽略，**原件保留不删**，待负责人移出或归档 |
+| 仓库上一级 `install.ps1`、`register-dsh-desktop.ps1`、`dsh/`、`python-vendor/`、`DEPLOY.md`、`MANIFEST.sha256` | 旧部署包；当前入口为仓内 `scripts/register_dsh.py`，建议随旧包统一归档 |
+| `E:\GPT_WORK\src\spirent_mcp\vendor`、`E:\DSH_WORK\MCP_Dev\_diag`、外层部署目录的 `output/` | 源码树外的 Tcl 残件、旧桌面诊断脚本和审计记录；先核对来源再归档或清理 |
+
+交付包应由 `scripts/` 下的打包步骤生成，只含 project 源树与运行说明，不含 `.git/`、`.venv/`、`output/`；不要直接压缩当前工作树。
