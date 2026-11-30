@@ -59,7 +59,7 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 测试使用已保存的原厂 XML 核对关键字段，并覆盖真实 MCP stdio、参数边界和取消行为。工作约定见 [AGENTS.md](AGENTS.md)。阶段证据见[离线能力核实](docs/offline-5.18/原厂离线能力核实.pdf)、[单一服务核实报告](docs/stage2/阶段2核实报告.pdf)和[阶段 3–4 验收报告](docs/stage3-4/阶段3-4验收报告.pdf)。
 
-阶段 5 的 30 题验收按真实需求逐条记录；各轮评分、覆盖范围与“尚未达标”的结论见[阶段 5 验收现状](docs/stage5-acceptance.md)。需要在本机重跑部分题时，用 [scripts/verify](scripts/verify/README.md) 的隔离宿主与 Playwright 脚本，运行产物写入 `output/verify/`。定向复测不等于全量重跑：历史 9 个会话中只有 2 个真正加载 TestCenter 预设，不能作为预设生效或工具面收敛的证据。
+阶段 5 的 30 题验收按真实需求逐条记录。2026-11-30 22:11–22:41 已在隔离 DSH 宿主、单一 HEAD `ecd0947` 上全量复跑可执行的 29 题：**29/29 通过，按 30 题口径 29/30（`#17` 负责人留测），≥27/30 达标线已满足**。`#27`/`#28`/`#29` 属能力缺口、`#30` 需台架提供物理线速，真机判定仍待开放。各轮评分、覆盖范围与边界见[阶段 5 验收现状](docs/stage5-acceptance.md)。需要在本机重跑时，用 [scripts/verify](scripts/verify/README.md) 的隔离宿主与 Playwright 脚本，运行产物写入 `output/verify/`。历史 9 个会话中只有 2 个真正加载 TestCenter 预设，不能作为预设生效或工具面收敛的证据；当前 TestCenter 预设会话暴露 12 个允许工具，另有 4 个 DSH 调用方作用域只读工具为已知告警（不含文件/Shell/glob）。
 
 ### API catalog 的来源与重建
 

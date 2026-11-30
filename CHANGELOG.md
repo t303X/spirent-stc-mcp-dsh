@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2026-11-30（晚）· 阶段 5 全量复跑达标
+
+- 在单一 HEAD 上全量复跑可执行 29 题（`#17` 负责人留测）：**29/29 通过，30 题口径 29/30，达到 ≥27/30 的达标线**。证据为 `output/verify/evidence.json`（29 个会话）、`case-bundles/`、`scores-final.json`；每条导出 XML 都用 `benchmark_xml`/`traffic_xml` 重新回读校验。
+- `#22` 修复“确认前无正文”：原生计划先完整展示端口角色、参考值、占位编址与 VLAN 边界，再弹一次确认并用同一 `plan_id` 导出；本轮通过。
+- TestCenter 预设工具面收敛到 12 个允许工具（10 个 `stc_*` + `ask_user_question` + `skill`）；`tools.restrict` 无法移除调用方作用域的 4 个只读工具（`working_directory` 与 3 个 MCP 资源工具），已记为已知告警并写入文档，它们不含文件读写/Shell/glob。
+- 新增 `docs/stage5-acceptance.md` 的本轮结论与边界：`#27`/`#28`/`#29` 为能力缺口，`#30` 需台架 `port_speed_bps`；真机判定仍待开放。
+
 ## 2026-11-30 · 阶段 5 验收与交付治理
 
 - 在 774e94d 上做 7 题定向复测（9 个会话）：06、15、24、26、29 修复；22 仍在确认前无可见正文，未通过；17 只做离线导出，不计通过。按系统提示词复核，9 个会话中只有 2 个真正加载 TestCenter 预设，且这 2 个仍暴露 `working_directory` 等 4 个禁用工具。
