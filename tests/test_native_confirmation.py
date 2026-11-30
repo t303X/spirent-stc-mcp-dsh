@@ -32,6 +32,53 @@ def test_native_lookup_marks_catalog_only_entries_and_preserves_search_names():
         assert "creatable_in_plan" not in native_plan.catalog()[name]
 
 
+def test_native_lookup_unknown_exact_names_object_and_suggests_search():
+    with pytest.raises(ValueError, match="Unknown object") as raised:
+        native_plan.lookup("DefinitelyNotAVendorObject", exact=True)
+    assert 'use action="search"' in str(raised.value)
+
+
+def test_native_unconfirmed_claim_raises_without_popping_plan():
+    plan = native_plan.preview("offline-demo", object_stack())
+    with pytest.raises(ValueError, match="explicit confirmation"):
+        native_plan.claim(plan["plan_id"], False)
+    lab, parameters = native_plan.claim(plan["plan_id"], True)
+    assert lab == "offline-demo"
+    assert parameters == plan["parameters"]
+
+
+def test_native_expired_plan_is_popped_and_must_be_previewed_again(monkeypatch):
+    plan = native_plan.preview("offline-demo", object_stack())
+    monkeypatch.setattr(native_plan, "PENDING_TTL_SECONDS", 60)
+    with native_plan._lock:
+        stale = native_plan._pending[plan["plan_id"]]
+        native_plan._pending[plan["plan_id"]] = native_plan.PlanEntry(
+            stale.created_at - 61, stale.lab, stale.parameters,
+        )
+    with pytest.raises(ValueError, match="plan expired"):
+        native_plan.claim(plan["plan_id"], True)
+    with pytest.raises(ValueError, match="already used"):
+        native_plan.claim(plan["plan_id"], True)
+
+
+def test_native_pending_plans_are_capped_and_fifo_evicted():
+    with native_plan._lock:
+        native_plan._pending.clear()
+    try:
+        plan_ids = [
+            native_plan.preview("offline-demo", object_stack())["plan_id"] for _ in range(33)
+        ]
+        with native_plan._lock:
+            assert len(native_plan._pending) <= native_plan.PENDING_MAX
+            assert isinstance(native_plan._pending[plan_ids[-1]], native_plan.PlanEntry)
+        with pytest.raises(ValueError, match="already used"):
+            native_plan.claim(plan_ids[0], True)
+        assert native_plan.claim(plan_ids[-1], True)[0] == "offline-demo"
+    finally:
+        with native_plan._lock:
+            native_plan._pending.clear()
+
+
 def object_stack() -> native_plan.Objects:
     return native_plan.Objects.model_validate({
         "kind": "objects",

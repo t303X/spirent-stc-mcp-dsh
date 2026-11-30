@@ -1,6 +1,6 @@
 # 参数与离线短报告
 
-四个配置工具的外层参数为 `lab, params, mode="offline"`。台架、端口、速率等明确需求优先。下面是本服务实际采用的默认配置值。
+四个配置工具的外层参数为 `lab, params, mode="offline"`。台架、端口、速率等明确需求优先。下表默认值**仅适用于 stc_rfc2544、stc_rfc2889、stc_traffic、stc_protocol 四个配置工具**；stc_api 的原生计划没有服务默认值（见“原生计划”）。
 
 | 方法 test_type | 特有默认参数 | threshold.metric |
 |---|---|---|
@@ -15,7 +15,7 @@
 
 地址容量与学习速率测试推荐使用三口 pair，按测试口、学习口、监听口填写。两口也可配置和测试，省略监听口时只能观察学习口的转发，无法核验独立监听口上的泛洪。学习帧从学习口发出，验证帧从测试口发往学习口。按 RFC 2889 §5.8 核验学习速率时，每轮保持地址数不变，验证帧应全部正确转发至学习口，若有监听口，其收到的测试泛洪帧应为零。物理线速未知时，1488 fps 只按学习帧速率表述。以满足这些条件的最高学习速率报告结果。简报只需写这一项待测条件。[RFC 2889 §5.8](https://www.rfc-editor.org/rfc/rfc2889.html#section-5.8)
 
-共同默认帧长 64/128/256/512/1024/1280/1518 字节（含 FCS），单向，试次 1 次（`trials` 统一写“试次 N 次”或“运行 N 轮”，严禁写“往返 N 次试次”）。门槛可省。用户指定时填写 `threshold={metric,comparison,value}`，`comparison` 用 `at_least` 或 `at_most`。百分数用 0–100 的数字。threshold 和 max_loss_pct 只保存在运行参数及回执中，原厂 XML 不含这两个判定条件（`sanity.thresholds_in_xml=false`）。离线只保留条件，尚未判定。
+RFC 2544 与 RFC 2889 默认帧长 64/128/256/512/1024/1280/1518 字节（含 FCS）；RFC 2544 默认单向、试次 1 次（`trials` 统一写“试次 N 次”或“运行 N 轮”，严禁写“往返 N 次试次”）。普通流 `traffic` 的 `frame_size` 必填，`traffic`/`protocol` 没有 `trials`/`direction` 参数。RFC 门槛可省；用户指定时填写 `threshold={metric,comparison,value}`，`comparison` 用 `at_least` 或 `at_most`。百分数用 0–100 的数字。threshold 和 max_loss_pct 只保存在运行参数及回执中，原厂 XML 不含这两个判定条件（`sanity.thresholds_in_xml=false`）。离线只保留条件，尚未判定。
 
 **字段别混用。** RFC 使用 `frame_sizes` 列表。普通流使用 `frame_size`、`tx_port/rx_ports`、`mac_src/mac_dst`，速率三选一 `rate_pps/rate_bps/rate_percent`，标签优先级用 `vlan_user_priority`。RFC 2544 自定义流用 `src_mac/dst_mac`、`src_ip/dst_ip`、`vlan_pcp`。RFC 搜索用 `search.min_pct/start_pct/max_pct`，固定负载列表用 `loads_pct`。观测时长与静默预期保存在回执参数中。真机按流签名计数。未配置 `vlan_id` 的流只表述为“导出流配置不带 VLAN 标签”，严禁写成“输出口未进行去标签处理”；仅在配置带标签流且测试出口去标签时说明期望收帧已去标签并按流签名匹配，不能同时称接收口收到带标签帧。
 
@@ -39,7 +39,9 @@ RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbon
 
 协议与配合流用一次 `stc_protocol` 调用，按普通流字段填写同一个 `params.streams`，`ports` 包含协议口、收发口及观察口；有流时才填写相应的 `expect` 和用户指定的观测时长。stc_traffic 和 stc_protocol 均无默认时长，用户未指定就省略 duration_sec。纯协议方案省略观测预期、时长及丢包门槛。
 
-**原生计划。** stc_api 的外层仅有 `request`。查目录用 `{action:"search"或"describe",query}`。七类原生白名单为 EmulatedDevice、EthIIIf、Ipv4If、Ipv6If、VlanIf、StreamBlock、Rfc2889BroadcastFrameForwardingConfig。目录可查范围大于白名单，目标不在白名单内时不得提交 plan 或提议预览。端口不足，或高层方法缺该基准且无获准的原生支持时，直接说明缺口并停止，不能预览缩减或替代方案。预览用 `{action:"plan",lab,plan}`。广播计划的 kind 为 `broadcast_forwarding`，必填 ports（首口发，其余口收）、frame_sizes、duration_sec、min_pct、**initial_pct**、max_pct。原生 `broadcast_forwarding` 仅生成纯 L2 EthernetII 广播帧（`ff:ff:ff:ff:ff:ff`），不含 VLAN 标签与 L4 五元组（回执 `sanity.absent_layers`）；无服务默认值，代填的帧长或时长在预览中注明“暂按常用参考值（待确认）”。通用对象计划的 kind 为 `objects`，填 ports、steps。每步填 name、object_type，可填 parent、attributes、targets，端口别名从 port1 起。用 `AffiliationPort` 将设备绑定到端口，用 `StackedOnEndpoint` 将上层接口关联到已创建的下层接口，例如 `Ipv4If` → `VlanIf` → `EthIIIf`。接口对象的 parent 填设备别名。EthIIIf 是最底层接口，targets 留空（{}），不要填 StackedOnEndpoint 或 TopLevelIf。按目录验证可写属性和关系。展示完整计划并等待用户确认，才可发 `{action:"confirm",plan_id,confirmed_by_user:true}`。
+**原生计划。** stc_api 的外层仅有 `request`。查目录用 `{action:"search"或"describe",query}`。七类原生白名单为 EmulatedDevice、EthIIIf、Ipv4If、Ipv6If、VlanIf、StreamBlock、Rfc2889BroadcastFrameForwardingConfig。目录可查范围大于白名单，目标不在白名单内时不得提交 plan 或提议预览。端口不足，或高层方法缺该基准且无获准的原生支持时，直接说明缺口并停止，不能预览缩减或替代方案。预览用 `{action:"plan",lab,plan}`。广播计划的 kind 为 `broadcast_forwarding`，必填 ports（首口发，其余口收）、frame_sizes、duration_sec、min_pct、**initial_pct**、max_pct；这些字段全部必填且没有服务默认值，用户未给时在方案中标“暂用参考值（待确认）”并等确认，不得称默认值。preview 只代填 `endpoints`：按 `ports` 顺序，第 N 个端口为 MAC `02:00:00:00:00:0N`、IPv4 `198.18.0.N/16`（仅 MAC+IPv4，N 从 1 起）。它只是离线仿真端口的占位编址，不是用户网络的五元组，也不代表 L3–L4 已核对；导出回读会逐端口核对 endpoints 的 MAC、IPv4、前缀与接口栈。原生 `broadcast_forwarding` 仅生成纯 L2 EthernetII 广播帧（`ff:ff:ff:ff:ff:ff`），不含 VLAN 标签与 L4 五元组（回执 `sanity.absent_layers` 为 `vlan`、`l4_5tuple`）。通用对象计划的 kind 为 `objects`，填 ports、steps。每步填 name、object_type，可填 parent、attributes、targets，端口别名从 port1 起。用 `AffiliationPort` 将设备绑定到端口，用 `StackedOnEndpoint` 将上层接口关联到已创建的下层接口，例如 `Ipv4If` → `VlanIf` → `EthIIIf`。接口对象的 parent 填设备别名。EthIIIf 是最底层接口，targets 留空（{}），不要填 StackedOnEndpoint 或 TopLevelIf。按目录验证可写属性和关系。展示完整计划并等待用户确认，才可发 `{action:"confirm",plan_id,confirmed_by_user:true}`。
+
+**回执核对字段。** `sanity.verified_scope` 只列出导出 XML 中已逐字段回读并与 `params` 比对的方面（广播为 ports、endpoints_mac_ipv4、ethernet_broadcast_mac、frame_sizes、rate_search、sequencer；原生对象为 ports、native_objects、relations_and_attributes），不在列表中的层没有核对，不能据此声称所有层正确。`sanity.absent_layers` 列出确认不存在的层（广播为 vlan、l4_5tuple），表示这些层未配置，不是已核对。`sanity.xml_fields_verified=true` 仅表示 XML 已按上述 scope 回读匹配；`traffic_sent=false` 表示未发流。
 
 **离线回复格式（约 5–10 行）。** 按需省略未用项，一次答完。核对范围严格按 `sanity.verified_scope`、`sanity.absent_layers`（如有）与 `params` 表述，未配置并核对 L3 IP + L4 TCP/UDP 时严禁声称“五元组已核对”。
 

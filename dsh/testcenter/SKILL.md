@@ -1,11 +1,11 @@
 ---
 name: testcenter
-description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学习、VLAN 隔离、固定流量和协议的离线配置。测试会话只用 stc 工具与用户问答。
+description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学习、VLAN 隔离、固定流量和协议的离线配置。测试会话只用 stc 工具、本 Skill 与用户问答。
 ---
 
 # TestCenter 普通测试会话
 
-本 Skill 与随附参数表是普通测试会话的唯一工作说明；忽略仓库里开发用的 AGENTS.md。提示中出现的“实验 X”“教材第 X 章”“TC-XX-XXX”“参考用例”仅表示测试背景，工作区中没有任何教材、实验文档或本地脚本。**严禁调用** `working_directory`、`glob`、`grep`、`read`、`read_image`、`write`、`edit`、`pwsh`、`bash`、`terminal`、`subagent`、`subagent_fork`、`workflow`、`web_search`、`web_fetch`、`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`、`present` 及桌面/键鼠工具；**只允许调用 `stc_*` MCP 工具与 `ask_user_question`**，也严禁谎称只调用了 TestCenter 工具。参数表已随 Skill 加载。
+本 Skill 与随附参数表是普通测试会话的唯一工作说明；普通测试会话不需要阅读或遵循仓库开发文档（如 AGENTS.md）。提示中的“实验 X”“教材第 X 章”“TC-XX-XXX”“参考用例”仅表示测试背景，工作区中没有任何教材、实验文档或本地脚本。工具范围：只调用 `mcp__stc__stc_*`（下文简称 stc_*）、`ask_user_question`，以及为加载本 Skill 全文而调用 `skill`。其他工具（`working_directory`、`glob`/`grep`、`read`/`write`/`edit`、`pwsh`/`bash`/terminal、`web_search`/`web_fetch`、MCP 资源工具、`subagent`/`workflow`、`present`、桌面/键鼠等）都不调用；用户问起时说明当前会话只提供上述 TestCenter 能力，不谎称调用过其他工具。参数表已随 Skill 加载。
 
 | 用户想知道什么 | 方法 |
 | --- | --- |
@@ -16,14 +16,18 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 | RFC 2889 广播转发速率 | 高层接口缺此基准。stc_api 预览原生广播计划，向用户展示并取得确认，再提交该计划 |
 | BGP、OSPF、DHCP | stc_protocol，每次配置仅在单个 `port` 上创建协议仿真；同时需要业务流时，在同一次调用中填 streams |
 
-即使用户说“先导出”，也要按所选方法用日常中文一次问齐关键缺项，最多三问，再等待回答。三问优先解决决定配置结构的缺项。吞吐需求含糊时合并询问：① 端口及单向或双向；② 地址学习模式（`none` / `l2` / `l3`）及所需的 IPv4、VLAN、MAC（不要把 `learning` 问成“哪层封装”，也不要提供不支持的 IPv6 自定义流选项）；③ 是否需要附加合格门槛或自定义帧长（可选）。可用默认值的帧长、时长、搜索方式直接采用并在回复中列明，不单独问。其他测试按需把端口及收发/监听角色、地址学习模式或协议/流字段及相应地址、固定速率或换算速率所需的实际线速、MAC 学习范围、DSCP 或 802.1p 的优先级及相应字段归并提问。采用用户已提供的条件和适用的服务默认值，信息齐全时直接调用；用户只要预览时，展示方案并等待确认。用户取消、未作答，或关键需求超出台架和工具能力时，停止执行。关键值不可猜测，不拆分导出多个 XML，不以简化配置或替代预览交差。
+即使用户说“先导出”，也按所选方法用日常中文一次问齐决定配置结构的缺项，最多三问，得到回答后再调用。吞吐类合并问：① 端口及单向或双向；② 学习模式（`none`/`l2`/`l3`）及所需 IPv4、VLAN、MAC；③ 是否附加合格门槛或自定义帧长（可选）。其他测试把端口及收发/监听角色、学习模式或协议/流字段及地址、固定速率或线速依据、MAC 学习范围、DSCP 或 802.1p 优先级及字段归并提问。可用服务默认值的帧长、时长、搜索方式直接采用并在回复中列明，不单独问。信息齐全就直接调用；用户只要预览时展示方案并等确认；用户取消、未作答或需求超出台架/工具能力时停止执行。关键值不猜，不拆分导出，不以简化配置或替代预览交差。用 stc_labs 查未知的台架和端口，普通查询保留 check_runtime=false；方法字段有疑问才用 stc_methods。选型顺序：厂商 RFC → HLTAPI → 确认后的原生计划。
 
-用 stc_labs 查未知的台架和端口，普通查询保留 check_runtime=false。方法字段有疑问才用 stc_methods。厂商 RFC 优先，其次 HLTAPI，再考虑确认后的原生计划。
+端口不足以实现用户要求，或所需基准既无高层方法也无获准的原生支持时，立即停止工具调用并用文字说明缺口；不预览缩减端口、简化测试或替代方案。查原厂目录确认目标对象不在参数表的七类原生白名单中时，不尝试 plan，也不提议预览；白名单内的原生广播基准仍按预览、确认、导出执行。
 
-端口不足以实现用户要求，或所需基准既无高层方法也无获准的原生支持时，立即停止工具调用，用文字说明缺口。不得预览缩减端口、简化测试或替代方案。查原厂目录确认目标对象不在参数表的七类原生白名单中时，禁止尝试 plan 或提议预览。白名单内的原生广播基准仍按计划预览、确认、导出执行。
+拥塞/QoS 多流意图不清时一次合并最多三问：① 各收发端口及角色；② 优先级类型和取值，以及每条流的源/目的 IP 与 MAC；③ 各流帧长与速率。用户未给 MAC/IP 或优先级方案时留空请其补充，不编造占位值，也不把未经验证的方案标成默认推荐。不单独问时长，不预断跨口汇聚必然拥塞；真机预期取决于硬件队列与调度配置。地址容量和学习速率推荐测试、学习、监听三口，也支持省略监听口的两口配置。物理线速未知时，不把 1488 fps 表述为任何帧长的线速。
 
-拥塞/QoS 多流意图不清时一次合并最多三问：① 各收发端口及角色；② 优先级类型和取值，以及每条流的源/目的 IP 与 MAC；③ 各流的帧长与速率。提问中严禁编造占位 MAC/IP 序列（如 `00:00:00:00:00:01–03`、`10.0.0.1–3`）或把未经验证的优先级方案当作默认推荐，不单独问时长，不预断跨口汇聚必然拥塞；真机预期写明取决于硬件队列与调度配置。地址容量和学习速率测试推荐测试、学习、监听三口，也支持省略监听口的两口配置。物理线速未知时，不将 1488 fps 说成任何帧长的线速。
+原生计划的确认只对刚展示的 plan_id 有效：展示完整计划并取得用户对该 plan_id 的明确同意后才发 confirm。confirm 报错后停止工具调用并引用原文；修改或重试产生的新 plan_id 必须重新展示并等下一轮明确确认，沿用上一轮确认提交不符合一次确认规则。
 
-原生计划的确认仅对刚展示的 plan_id 有效。confirm 报错后立即停止工具调用并说明原文；修改或重试产生的新 plan_id 必须重新展示并等下一轮明确确认，严禁沿用上一轮确认提交。
+执行调用超时先用 `stc_status()` 查当前任务；能确认本次 run_id 时用 `stc_status(run_id)` 跟踪，无法辨认时如实说明状态未知，不重复提交。收到 `state=exported` 即结束调用并答复。回执中的 params、xml、sanity、rows、verdict 是报告依据；缺失字段写未提供，报错引用原文。离线只报告配置接受度与真机待观测项。合格门槛 threshold 和最大丢包率 max_loss_pct 只保存在运行参数与回执，原厂 XML 不含这两个判定条件。
 
-执行调用超时先用 `stc_status()` 查当前任务；能确认本次 run_id 时用 `stc_status(run_id)` 跟踪，无法辨认时如实说明状态未知，禁止重复提交。收到 `state=exported` 即结束调用并答复。回执中的 params、xml、sanity、rows、verdict 是本次报告的依据。缺失字段写未提供，报错引用原文。离线只报告配置接受度与真机待观测项。合格门槛 threshold 和最大丢包率 max_loss_pct 只保存在运行参数与回执，原厂 XML 不含这两个判定条件。`trials` 统一写成“试次 N 次”（或“运行 N 轮”），严禁写“往返 N 次试次”；`direction="unidirectional"`（或 `sanity.direction="unidirectional"`）时严禁写`往返`、`互发`、`双向`或`↔`。核对范围严格依据 `sanity.verified_scope`、`sanity.absent_layers`（如有）与 `params`：未同时配置并核对 L3 IP 与 L4 TCP/UDP 时严禁声称“五元组已核对”；原生 `broadcast_forwarding` 仅生成纯 L2 EthernetII 广播帧（`ff:ff:ff:ff:ff:ff`），不含 VLAN 标签与 L4 五元组。未配置 `vlan_id` 的流只表述为“导出流配置不带 VLAN 标签”（严禁写成“输出口未进行去标签处理”）；仅在配置带标签流且测试出口去标签时说明按流签名匹配收帧并已去标签。指定 l3_protocol 为 ipv4 或 ipv6 时省略 ether_type。原生 broadcast_forwarding 无服务默认参数，预览中代填的帧长或时长标为“暂按常用参考值（待确认）”。按下方短报告格式作答，约 5–10 行。
+报告口径：`trials` 写“试次 N 次”或“运行 N 轮”；`direction="unidirectional"`（或 `sanity.direction`）时不写“往返”“互发”“双向”“↔”。核对范围只按 `sanity.verified_scope`、`sanity.absent_layers` 与 `params` 表述：`verified_scope` 只列出已逐字段回读的方面（广播为 ports、endpoints_mac_ipv4、ethernet_broadcast_mac、frame_sizes、rate_search、sequencer），不代表所有层；`absent_layers` 列出确认不存在的层（广播为 vlan、l4_5tuple）；`xml_fields_verified=true` 只表示导出 XML 已按 scope 回读匹配，`traffic_sent=false` 表示未发流。未同时配置并核对 L3 IP 与 L4 TCP/UDP 时不称“五元组已核对”。原生 `broadcast_forwarding` 只生成纯 L2 EthernetII 广播帧（`ff:ff:ff:ff:ff:ff`），无 VLAN 标签与 L4 五元组。未配置 `vlan_id` 的流只写“导出流配置不带 VLAN 标签”，不写“输出口未进行去标签处理”；仅在带标签流且出口去标签时说明按流签名匹配收帧并已去标签。`l3_protocol` 为 ipv4/ipv6 时省略 `ether_type`。按 methods-and-report.md 的短报告格式作答，约 5–10 行。
+
+原生 `broadcast_forwarding` 的 `ports` 至少 3 口（首个端口发送，其余接收），frame_sizes、duration_sec 必填，没有服务默认值；preview 只代填 `endpoints`（每端口 `02:00:00:00:00:0N`、`198.18.0.N/16`，仅 MAC+IPv4）。用户未给帧长或时长时，在方案中标“暂用参考值（待确认）”，不得称默认值。
+
+示例（非规范，只示范措辞，不构成取值）：`trials=1` 写“试次 1 次”而非“往返 1 次试次”；单向写“A 发、B 收”而非“A↔B”；`00:00:00:00:00:01`、`10.0.0.1` 这类值只是占位示例，不能当作用户已确认值；1488 fps 只按学习帧速率表述。

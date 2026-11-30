@@ -151,8 +151,20 @@ def _validate_ports(
     protocol_port: Port | None = None,
 ) -> None:
     rx_ports = {port for stream in streams for port in stream.rx_ports}
-    used = rx_ports | {stream.tx_port for stream in streams}
+    tx_ports = {stream.tx_port for stream in streams}
+    tx_only = tx_ports - rx_ports
+    used = rx_ports | tx_ports
+    if protocol_port is not None and (expect or {}).get(protocol_port) == "silent":
+        raise ValueError(
+            f"expect[{protocol_port}] is a protocol emulation port, not a silent observation "
+            "port; omit it from expect"
+        )
     for port, expected in (expect or {}).items():
+        if expected == "silent" and port in tx_only:
+            raise ValueError(
+                f"expect[{port}] is a transmit-only port and must be omitted from expect; "
+                "silent is only for observation ports that neither send nor receive traffic"
+            )
         if (port in rx_ports) != (expected == "receive"):
             raise ValueError(f"expect[{port}] conflicts with the stream receiving ports")
         used.add(port)
@@ -168,9 +180,9 @@ class _TrafficObservation(BaseModel):
     expect: Expectation | None = Field(
         default=None,
         description=(
-            "Planned outcome for receive ('receive') or silent observation ('silent') ports only. "
-            "Omit TX-only ports (ports sending traffic that are neither in any stream's rx_ports "
-            "nor monitored as 'silent' for loop/drop isolation)."
+            "Planned outcome keyed by logical port. Use 'receive' for a port listed in a "
+            "stream's rx_ports and 'silent' for an observation or isolation port that neither "
+            "sends nor receives traffic. Omit every transmit-only port from expect."
         ),
     )
     duration_sec: float | None = Field(

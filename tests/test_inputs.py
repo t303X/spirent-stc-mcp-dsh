@@ -76,6 +76,23 @@ def test_traffic_rejects_inconsistent_observation_ports(vlan_broadcast, updates,
         Traffic.model_validate({**vlan_broadcast, **updates})
 
 
+def test_traffic_rejects_silent_for_transmit_only_port(vlan_broadcast):
+    with pytest.raises(ValidationError, match="transmit-only port"):
+        Traffic.model_validate({**vlan_broadcast, "expect": {"1/1": "silent"}})
+
+
+def test_traffic_accepts_receive_for_expected_receiver(vlan_broadcast):
+    request = Traffic.model_validate({**vlan_broadcast, "expect": {"1/2": "receive"}})
+    assert request.expect == {"1/2": "receive"}
+
+
+def test_traffic_accepts_silent_for_observation_port(vlan_broadcast):
+    request = Traffic.model_validate({
+        **vlan_broadcast, "ports": ["1/1", "1/2", "1/3"], "expect": {"1/3": "silent"},
+    })
+    assert request.expect == {"1/3": "silent"}
+
+
 @pytest.mark.parametrize(
     ("updates", "error"),
     [
@@ -118,3 +135,20 @@ def test_protocol_discriminator_and_port_scope(protocol):
         Protocol.model_validate({**params, "port": "1/2"})
     with pytest.raises(ValidationError, match="at least one stream"):
         Protocol.model_validate({**params, "duration_sec": 10})
+
+
+def test_protocol_rejects_silent_for_the_protocol_port():
+    params = {
+        "protocol": "bgp", "ports": ["1/1", "1/2"], "port": "1/1",
+        "local_as": 64512, "remote_as": 64513,
+        "local_ip_addr": "192.0.2.2", "remote_ip_addr": "192.0.2.1",
+        "next_hop_ip": "192.0.2.1", "netmask": 24, "local_router_id": "192.0.2.2",
+        "expect": {"1/1": "silent"},
+        "streams": [{
+            "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128,
+            "rate_pps": 1000,
+            "mac_src": "00:10:94:00:01:01", "mac_dst": "00:10:94:00:02:01",
+        }],
+    }
+    with pytest.raises(ValidationError, match="protocol emulation port"):
+        Protocol.model_validate(params)

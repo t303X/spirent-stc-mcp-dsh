@@ -4,12 +4,20 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BEGIN = "# BEGIN TESTCENTER OFFLINE DESKTOP"
 END = "# END TESTCENTER OFFLINE DESKTOP"
+# Top-level rows plus the plugin ids nested inside preset-testcenter: DSH may
+# reformat the section after applying it, so a regex fallback sees every id.
+ALLOWED_IDS = {
+    "stc-mcp", "stc-skill", "stc-orchestrator-mcp", "preset-testcenter", "testcenter",
+    "persona", "time-context", "tool-skill", "tool-ask-user", "tool-scope",
+    "compaction", "compaction-basic", "command-compact", "tool-result-pruner",
+}
 
 
 def service_revision() -> str:
@@ -20,13 +28,9 @@ def service_revision() -> str:
     return digest.hexdigest()[:16]
 
 
-def register(profile: Path) -> None:
+def build_entries() -> list[dict]:
+    """Build the connector, skill, and preset rows without reading a profile."""
     python = ROOT / ".venv" / "Scripts" / "python.exe"
-    if not python.is_file() or not (profile / "cordis.yml").is_file():
-        raise ValueError("Expected a DSH profile and the project Python 3.10+ virtual environment")
-    path = profile / "cordis.patch.yml"
-    old = path.read_bytes() if path.exists() else b""
-    original = old.decode("utf-8")
     connector = {"id": "stc-mcp", "name": "@deepseek-ai/dsh-mcp-client", "config": {
         "serverName": "stc", "transport": "stdio", "failOnStartupError": True,
         "toolCallTimeoutMs": 480000, "command": str(python),
@@ -40,6 +44,17 @@ def register(profile: Path) -> None:
     # Cordis can retain the previous apply() when a slot keeps the same ID.
     skill = {"id": f"stc-skill-{module_version}", "name": f"{module.as_uri()}?v={module_version}",
              "config": {"contentVersion": hashlib.sha256(b"\0".join(content)).hexdigest()}}
+    scope_module = ROOT / "dsh" / "tool-scope.mjs"
+    if scope_module.is_file():
+        scope_version = hashlib.sha256(scope_module.read_bytes()).hexdigest()[:16]
+        tool_scope = [{"id": "tool-scope",
+                       "name": f"{scope_module.as_uri()}?v={scope_version}"}]
+    else:
+        # A bundle copied without the scope plugin still registers a loadable preset;
+        # a row that points at a missing module would break preset mounting.
+        print(f"warning: {scope_module} not found; preset registered without tool scoping",
+              file=sys.stderr)
+        tool_scope = []
     preset = {
         "id": "preset-testcenter",
         "name": "@deepseek-ai/dsh-agent-preset",
@@ -63,6 +78,7 @@ def register(profile: Path) -> None:
                 {"id": "time-context", "name": "@deepseek-ai/dsh-time-context"},
                 {"id": "tool-skill", "name": "@deepseek-ai/dsh-tool-skill"},
                 {"id": "tool-ask-user", "name": "@deepseek-ai/dsh-tool-ask-user"},
+                *tool_scope,
                 {
                     "id": "compaction",
                     "name": "cordis:group",
@@ -85,9 +101,20 @@ def register(profile: Path) -> None:
             ],
         },
     }
+    return [connector, skill, preset]
+
+
+def build_patch_section(original: str = "") -> str:
+    """Return the BEGIN/END block this project owns, matching the file's line endings."""
     eol = "\r\n" if "\r\n" in original else "\n"
-    entries = json.dumps({"insert": [connector, skill, preset]}, ensure_ascii=False)
-    section = eol.join((BEGIN, "- " + entries, END))
+    entries = json.dumps({"insert": build_entries()}, ensure_ascii=False)
+    return eol.join((BEGIN, "- " + entries, END))
+
+
+def merge_patch(original: str) -> str:
+    """Return patch content with this project's section inserted or replaced."""
+    section = build_patch_section(original)
+    eol = "\r\n" if "\r\n" in original else "\n"
     if BEGIN in original or END in original:
         if original.count(BEGIN) != 1 or original.count(END) != 1:
             raise ValueError("Incomplete or duplicate TestCenter section")
@@ -101,16 +128,25 @@ def register(profile: Path) -> None:
                 ids = re.findall(r'"id"\s*:\s*"([^"]+)"', original[start:end])
         else:
             ids = re.findall(r'"id"\s*:\s*"([^"]+)"', original[start:end])
-        allowed_ids = {"stc-mcp", "stc-skill", "stc-orchestrator-mcp", "preset-testcenter"}
-        if not ids or any(i not in allowed_ids and
+        if not ids or any(i not in ALLOWED_IDS and
                           not re.fullmatch(r"stc-skill-[0-9a-f]{16}", i) and
                           not i.startswith("stc-adapter-") for i in ids):
             raise ValueError("Unrecognized entry inside TestCenter section")
-        updated = original[:start] + section + original[end:]
-    elif original.lstrip("\ufeff").strip() in {"", "[]"}:
-        updated = section + eol
-    else:
-        updated = original.rstrip("\r\n") + eol + section + eol
+        return original[:start] + section + original[end:]
+    if original.lstrip("\ufeff").strip() in {"", "[]"}:
+        return section + eol
+    return original.rstrip("\r\n") + eol + section + eol
+
+
+def register(profile: Path) -> None:
+    """Write the section into one profile, keeping its other patch content intact."""
+    python = ROOT / ".venv" / "Scripts" / "python.exe"
+    if not python.is_file() or not (profile / "cordis.yml").is_file():
+        raise ValueError("Expected a DSH profile and the project Python 3.10+ virtual environment")
+    path = profile / "cordis.patch.yml"
+    old = path.read_bytes() if path.exists() else b""
+    original = old.decode("utf-8")
+    updated = merge_patch(original)
     if updated == original:
         return
     with tempfile.NamedTemporaryFile(dir=profile, delete=False) as file:

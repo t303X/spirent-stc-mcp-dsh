@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache
 from ipaddress import IPv4Address
 from threading import Lock
+from time import monotonic
 from typing import Annotated, Literal, get_args
 from uuid import uuid4
 
@@ -34,6 +36,8 @@ CONFIRMATION_FAILURE_GUIDANCE = (
     "plan and its new plan_id, then wait for the user's explicit approval in a subsequent "
     "turn before confirming it."
 )
+PENDING_TTL_SECONDS = 1800
+PENDING_MAX = 32
 
 
 class StrictModel(BaseModel):
@@ -83,8 +87,13 @@ def lookup(query: str, exact: bool) -> dict:
         raise ValueError("Supply a TestCenter object or command name.")
     creatable_types = list(get_args(ObjectType))
     if exact:
+        row = catalog().get(query)
+        if row is None:
+            raise ValueError(
+                f"Unknown object '{query}'; use action=\"search\" to find vendor object names."
+            )
         return {
-            **catalog()[query],
+            **row,
             "creatable_in_plan": query in creatable_types,
             "creatable_types": creatable_types,
         }
@@ -97,8 +106,28 @@ def lookup(query: str, exact: bool) -> dict:
     }
 
 
-_pending: dict[str, tuple[str, dict]] = {}
+@dataclass(frozen=True)
+class PlanEntry:
+    created_at: float
+    lab: str
+    parameters: dict
+
+
+_pending: dict[str, PlanEntry] = {}
 _lock = Lock()
+
+
+def _prune_pending(now: float) -> None:
+    """Drop expired entries and the oldest entries above the size cap. Call under _lock."""
+    expired = [
+        key for key, entry in _pending.items()
+        if now - entry.created_at > PENDING_TTL_SECONDS
+    ]
+    for key in expired:
+        del _pending[key]
+    while len(_pending) >= PENDING_MAX:
+        oldest = min(_pending, key=lambda key: _pending[key].created_at)
+        del _pending[oldest]
 
 
 def preview(lab: str, plan: Objects | Broadcast) -> dict:
@@ -138,8 +167,10 @@ def preview(lab: str, plan: Objects | Broadcast) -> dict:
                  "Rfc2889SetupBroadcastFrameForwardingTest (first port TX, remaining ports RX).",
                  "Check the native configuration and sequencer, then export XML."]
     key = uuid4().hex
+    now = monotonic()
     with _lock:
-        _pending[key] = (lab, deepcopy(parameters))
+        _prune_pending(now)
+        _pending[key] = PlanEntry(now, lab, deepcopy(parameters))
     return {"state": "awaiting_user_confirmation", "plan_id": key, "lab": lab, "mode": "offline",
             "parameters": parameters, "steps": steps,
             "confirmation_guidance": f"{CONFIRMATION_GUIDANCE} {CONFIRMATION_FAILURE_GUIDANCE}"}
@@ -152,6 +183,13 @@ def claim(plan_id: str, confirmed_by_user: bool) -> tuple[str, dict]:
             f"{CONFIRMATION_FAILURE_GUIDANCE}"
         )
     with _lock:
-        if plan_id not in _pending:
+        entry = _pending.get(plan_id)
+        if entry is None:
             raise ValueError(f"Unknown or already used plan ID. {CONFIRMATION_FAILURE_GUIDANCE}")
-        return _pending.pop(plan_id)
+        if monotonic() - entry.created_at > PENDING_TTL_SECONDS:
+            del _pending[plan_id]
+            raise ValueError(
+                f"This plan expired; preview it again. {CONFIRMATION_FAILURE_GUIDANCE}"
+            )
+        del _pending[plan_id]
+        return entry.lab, deepcopy(entry.parameters)
