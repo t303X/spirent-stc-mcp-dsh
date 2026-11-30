@@ -1,5 +1,17 @@
 # 变更记录
 
+## 2026-11-30（深夜）· #06 RFC 2889 learning 边界修复与复测
+
+- 独立复核发现 `#06` 全量首轮未过：助手问了 RFC 2889 的“学习模式”并承诺
+  `none`，但 `stc_rfc2889` 没有 `learning` 参数，导出 XML 实为
+  `LearningMode=L2_LEARNING`/`EnableLearning=TRUE`，终稿未披露。
+- `dsh/testcenter/SKILL.md` 与 `references/methods-and-report.md` 增加约束：
+  RFC 2889 `forwarding`/`max_forwarding` 不得问学习模式、不得承诺关闭厂商
+  默认二层学习；用户明确要求不学习时先说明工具边界。
+- 23:00 单题复测 `#06` 通过（0 问、默认二层学习、无错误承诺）；按最新会话
+  合并为 29/29（30 题口径 29/30），`docs/stage5-acceptance.md` 与 README
+  同步记录首轮失败与复测结论。
+
 ## 2026-11-30（晚）· 阶段 5 全量复跑达标
 
 - 在单一 HEAD 上全量复跑可执行 29 题（`#17` 负责人留测）：**29/29 通过，30 题口径 29/30，达到 ≥27/30 的达标线**。证据为 `output/verify/evidence.json`（29 个会话）、`case-bundles/`、`scores-final.json`；每条导出 XML 都用 `benchmark_xml`/`traffic_xml` 重新回读校验。

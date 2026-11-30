@@ -9,9 +9,18 @@
 - 达标线为 **30 题中 27 题通过**（`#17` 由负责人在桌面留测，实际可自动执行
   29 题）。
 - **2026-11-30 22:11–22:41 已在本机隔离 DSH 宿主、单一 HEAD `ecd0947` 上
-  全量复跑可执行 29 题：29/29 通过，按 30 题口径 29/30（`#17` 留测未计入），
-  ≥27/30 的达标线已满足。**
-- 29 个会话每条均满足：首个工具为 `skill`；工具面断言 `tool_surface=PASS`、
+  全量复跑可执行 29 题：28/29 通过（`#06` 未过，见下）；补 RFC 2889 learning
+  边界说明后于 23:00–23:02 单题复测 `#06` 通过。按最新会话计 29/29，30 题
+  口径 29/30（`#17` 留测未计入），≥27/30 的达标线已满足。**
+- `#06` 首轮未过的原因：助手在澄清中问了“学习模式”并承诺 `none`，但
+  `stc_rfc2889` 没有 `learning` 参数，导出 XML 实为
+  `LearningMode=L2_LEARNING`/`EnableLearning=TRUE`，终稿未披露；属“问了
+  不可落地的参数、承诺被静默忽略”。已在 `dsh/testcenter/SKILL.md` 与
+  `references/methods-and-report.md` 明确：RFC 2889 `forwarding`/
+  `max_forwarding` 没有学习模式参数，不得发问或承诺关闭厂商默认二层学习。
+  复测会话 0 问、直接按默认二层学习导出、终稿未作错误承诺，判通过。
+- 29 个题（30 个会话，`#06` 含修复前失败与修复后复测各一次）每条均满足：
+  首个工具为 `skill`；工具面断言 `tool_surface=PASS`、
   `preset=PASS`（`tools=16` = 12 个允许工具 + 4 个调用方作用域的只读工具，
   见下文“已知告警”）；每条导出的 XML 都用 `benchmark_xml`/`traffic_xml`
   重新回读校验通过；最终回复均写明离线、未发流、`verdict=NOT_EVALUATED`。
@@ -36,7 +45,8 @@
 | 综合检查点 11:41 | `output/stage5-followup/一页汇总.md` | `db2ddae`，tag `stage5-checkpoint-23of29` | 复测 13 题（7 过 / 6 未过），其余 16 项沿用 | **23/29 跨提交综合**，不是单轮成绩 |
 | 自动复测 14:04–14:16 | `output/stage5-retest/evidence.json`（会话证据） | 未记录 | 8 个会话（02,06,08,09,10,14,15,26） | 该目录 `start.txt` 为 14:04:43，但混入 04:08 的 `#10`，不能当作 followup 后的完整复测 |
 | 定向复测 11-30 00:23–00:38 | `output/stage5-verify/evidence.json` | `774e94d`；服务 revision `2a449c6f` | 9 个会话 / 7 题（06,15,17,22,24,26×2,29×2） | 7 份导出；实际问题修复 5 题（06,15,24,26,29）；`#22` 未过；`#17` 只导出配置，不计通过；`#29` 两次拒答 |
-| **全量复跑 11-30 22:11–22:41** | `output/verify/{evidence.json,case-bundles/,scores-final.json}` | **`ecd0947`**；服务 revision `cef555e9a4c6ff9d` | 29 题串行实测（`#17` 留测），TestCenter 隔离预设 | **29/29 通过（30 题口径 29/30）**：#27/#28/#29/#30 为诚实边界题；`#22` 修复后通过 |
+| **全量复跑 11-30 22:11–22:41** | `output/verify/{evidence.json,case-bundles/,scores-final.json}` | **`ecd0947`**；服务 revision `cef555e9a4c6ff9d` | 29 题串行实测（`#17` 留测），TestCenter 隔离预设 | **首轮 28/29**：`#06` 未过（见结论）；其余 28 题通过，`#22` 修复后通过 |
+| `#06` 单题复测 11-30 23:00–23:02 | `output/verify/evidence.json`（同 `case-bundles/`，`#06` 取最新会话） | `ecd0947` + learning 边界文档修复 | 1 题 | **`#06` 通过**：0 问、按默认二层学习导出、无错误承诺；合并最新会话为 29/29（30 题口径 29/30） |
 
 评分文件的 mtime 因 00:01 的一次批量拷贝不可靠，上表使用会话或日志时间。
 
@@ -103,6 +113,9 @@
 - `#17`：按约定由负责人桌面留测，仓库内没有自动通过记录；本轮未执行。
 - `#22`：曾因确认前正文缺失被记未过；本轮复跑已先展示完整计划正文再确认，
   判定通过（修复见 `dsh/testcenter` 与 `native_plan` 的门禁约定）。
+- `#06`：全量首轮未过（问了 `stc_rfc2889` 不支持的 learning 并承诺 `none`），
+  修复 Skill/参数表后单题复测通过；这是本轮唯一一次“实测发现的契约口径
+  缺陷”，复测证据在 `output/verify/` 的 `#06` 最新会话。
 - `#27`：OSPF 双邻居/LSA 注入/收敛/FIB 属能力缺口，`stc_protocol` 与原生
   白名单都覆盖不到，离线无法只验证配置结构。
 - `#28`：错帧过滤（坏 CRC/Undersize/Oversize）不在 `stc_rfc2889` 与原生
@@ -121,7 +134,7 @@
 git rev-parse HEAD
 git log --oneline -5
 git tag --list 'stage5-*'
-Get-Content output/verify/scores-final.json       # 本轮全量复跑评分（29/29）
+Get-Content output/verify/scores-final.json       # 本轮全量复跑评分（29/29，含 #06 复测）
 Get-Content output/verify/evidence.json           # 本轮 29 个会话原始证据
 Get-Content output/stage5-final/终轮评分.json     # 历史轮次评分
 Get-Content output/stage5-followup/一页汇总.md
