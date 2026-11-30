@@ -190,7 +190,9 @@ def test_register_requires_a_profile(tmp_path: Path) -> None:
 
 def test_tool_scope_module_exports_a_local_plugin() -> None:
     source = (ROOT / "dsh" / "tool-scope.mjs").read_text(encoding="utf-8")
-    assert re.search(r"export const inject = \['tools'\]", source)
+    assert re.search(r"export const inject = \['tools', 'agentPresets'\]", source)
     assert "export function apply(ctx)" in source
+    assert "presetForSession" in source
     assert "agent.ctx.tools.restrict({ allow })" in source
     assert "'agent/created'" in source
+    assert "{ global: true }" in source

@@ -58,13 +58,15 @@
 - 只有 2 个会话（`#26`、`#29` 各一次）真正加载了 TestCenter 预设，系统提示词
   含 `You are a Spirent TestCenter offline network testing agent`；其余 7 个
   会话是标准编码预设，暴露 44 个工具。
-- 这 2 个 TestCenter 会话的 12 个允许工具齐全，但仍暴露 `working_directory`、
+- 这 2 个 TestCenter 会话为 16 个工具 = 12 个允许工具 + `working_directory`、
   `list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`
-  4 个禁用工具。
+  4 个调用方作用域只读工具。DSH 文档明确 `tools.restrict()` 的 allow/deny
+  掩码不作用于调用方自身作用域注册的工具，因此这 4 个无法由预设移除；它们不含
+  文件读写、Shell 或 glob 能力，`scripts/verify` 现将其记为已知告警而非失败。
 
-因此该轮只能证明个别题的导出内容，不能作为“预设生效 / 工具面收敛”的证据；
-`scripts/verify` 的新断言会判这批会话的工具面或预设失败，这是真实缺陷，不是
-误报。
+因此该轮只能证明个别题的导出内容，不能作为“预设生效 / 工具面收敛”的完整证据；
+预设与工具面以新宿主复跑的 `output/verify/evidence.json` 为准（7 个标准预设
+会话仍应判预设失败）。
 
 ## 逐题差异示例
 

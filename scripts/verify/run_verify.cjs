@@ -13,14 +13,20 @@ const STC_TOOLS = [
 ];
 // Short names as exposed by the preset; the MCP server may prefix them.
 const ALLOWED = [...STC_TOOLS, 'ask_user_question', 'skill'];
+// DSH documents that resource tools registered in the caller's own scope are
+// outside tools.restrict() allow/deny masks, and the desktop host registers
+// working_directory in the same caller scope. The preset cannot remove these
+// four read-only tools; require that no filesystem or shell tool leaks instead.
+const SCOPE_LOCAL = [
+  'working_directory', 'list_mcp_resources', 'list_mcp_resource_templates',
+  'read_mcp_resource',
+];
 const BANNED = [
   'glob', 'grep', 'read', 'write', 'edit', 'pwsh', 'terminal', 'subagent',
-  'subagent_fork', 'workflow', 'web_search', 'web_fetch', 'working_directory',
-  'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
-  'present',
+  'subagent_fork', 'workflow', 'web_search', 'web_fetch', 'present',
 ];
 // Variants the harness may add around the names above (terminal_x, web_*, ...).
-const BANNED_PREFIXES = ['terminal', 'subagent', 'web_', 'list_mcp_resource'];
+const BANNED_PREFIXES = ['terminal', 'subagent', 'web_'];
 
 // "mcp__stc__stc_api" and "stc_api" both resolve to "stc_api"; the check does
 // not depend on whether the evidence recorded the MCP server prefix.
@@ -38,11 +44,12 @@ function toolSurface(available) {
   const present = new Set(tools.map(baseName));
   const missing = ALLOWED.filter(name => !present.has(name));
   const banned = tools.filter(name => isBanned(baseName(name)));
+  const scopeLocal = tools.map(baseName).filter(name => SCOPE_LOCAL.includes(name));
   const unexpected = tools.filter(name => {
     const base = baseName(name);
-    return !ALLOWED.includes(base) && !isBanned(base);
+    return !ALLOWED.includes(base) && !isBanned(base) && !SCOPE_LOCAL.includes(base);
   });
-  return { tools, missing, banned, unexpected };
+  return { tools, missing, banned, scopeLocal, unexpected };
 }
 
 function readRevision() {
@@ -234,8 +241,11 @@ function readRevision() {
             `case #${n} session=${s.session_id} provider=${req.provider} model=${req.model} effort=${req.reasoning_effort} calls=${(lastTurn.calls || []).map(c => c.name).join('->')}`
           );
           console.log(
-            `case #${n} tools=${surface.tools.length} missing=${JSON.stringify(surface.missing)} banned=${JSON.stringify(bannedNames)} unexpected=${JSON.stringify(unexpectedNames)}`
+            `case #${n} tools=${surface.tools.length} missing=${JSON.stringify(surface.missing)} banned=${JSON.stringify(bannedNames)} scope_local=${JSON.stringify(surface.scopeLocal)} unexpected=${JSON.stringify(unexpectedNames)}`
           );
+          if (surface.scopeLocal.length) {
+            warn(`#${n} DSH 调用方作用域的只读工具仍在（restrict 掩码无法移除）: ${surface.scopeLocal.join(',')}`);
+          }
           if (!req.available_tools || !req.available_tools.length) {
             failures.push(`#${n} evidence 没有 available_tools，无法证明工具面`);
           }

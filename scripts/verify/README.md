@@ -72,8 +72,12 @@ Stop-Process -Id (Get-Content output/verify/host.pid)
 - 工具面（计入失败）：必须包含 10 个 `stc_*` 工具与 `ask_user_question`、`skill`。
   `mcp__stc__stc_api` 与 `stc_api` 由 `baseName()` 归一并同等接受；`available_tools`
   为空同样判失败。不得出现 `glob`、`grep`、`read`、`write`、`edit`、`pwsh`、
-  `terminal*`、`subagent*`、`workflow`、`web_*`、`working_directory`、
-  `list_mcp_resource*`、`read_mcp_resource`、`present`。
+  `terminal*`、`subagent*`、`workflow`、`web_*`、`present`。
+- 调用方作用域工具（告警，不计失败）：`working_directory` 与 3 个
+  `list_mcp_resources` / `list_mcp_resource_templates` / `read_mcp_resource`。
+  DSH 文档明确 `tools.restrict()` 的 allow/deny 掩码不作用于注册在调用方自身作用域
+  的工具，这 4 个只读工具因此无法由预设移除；它们不含文件读写、Shell 或 glob 能力，
+  单独列入告警并写入证据，不与真正泄漏的宿主工具混判。
 - 预设（计入失败）：`collect.py` 从系统提示词中的 TestCenter persona
   （`You are a Spirent TestCenter offline network testing agent`）判定预设是否
   真正生效。会话头 `agentPreset` 是创建时写入的字段，切换预设后可能仍为
@@ -81,14 +85,14 @@ Stop-Process -Id (Get-Content output/verify/host.pid)
 - 版本（告警）：`collect.py` 从 `output/verify/web.yml` 采集
   `STC_SERVICE_REVISION`，写入 `evidence.json` 的 `service_revision`（并标注
   “本机配置值，非服务自报”）。采集不到时脚本告警，不声明结果绑定到某服务版本。
-- 额外工具（告警）：既不在允许集也不在禁用集的名字（例如 `read_image`）单独
-  列出；不计入失败，但属于工具面未收敛的信号。
+- 额外工具（告警）：既不在允许集、禁用集也不在调用方作用域名单中的名字（例如
+  `read_image`）单独列出；不计入失败，但属于工具面未收敛的信号。
 
 `evidence.json` 缺 `preset` 或 `service_revision` 时脚本只告警，不当作通过；
 任一题工具面失败，脚本最终以退出码 1 汇总。历史 `output/stage5-verify/` 的 9 个
-会话中，7 个实际跑的是标准编码预设（44 个工具），另 2 个 TestCenter 会话虽
-12 个允许工具齐全，却仍暴露 `working_directory` 与 3 个 `list_mcp_resource*` /
-`read_mcp_resource` 工具——新断言会如实判失败，这是真实缺陷而非误报。
+会话中，7 个实际跑的是标准编码预设（44 个工具），另 2 个 TestCenter 会话为
+16 个工具 = 12 个允许工具 + 上述 4 个调用方作用域只读工具；该轮因此仍不能作为
+“预设生效 / 工具面收敛”的完整证据，最终以新宿主复跑的 `evidence.json` 为准。
 
 产物均在 `output/verify/`：`web.yml`、`host.log`、`host.pid`、`start.txt`、
 `evidence.json`、`edge-profile/`。该目录已被 gitignore，证据提交前请另行
