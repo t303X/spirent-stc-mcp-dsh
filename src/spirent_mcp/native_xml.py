@@ -38,7 +38,38 @@ def verified_scope() -> list[str]:
     return ["ports", "native_objects", "relations_and_attributes"]
 
 
-def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> None:
+def _verify_object_state(
+    alias: str,
+    obj: ET.Element,
+    step: dict,
+    aliases: dict[str, ET.Element],
+    objects: dict[str, ET.Element],
+    relations: dict[tuple[str, str], set[str]],
+    types: dict[str, dict],
+) -> None:
+    object_id = obj.attrib["id"]
+    writable = types[obj.tag]["writable"]
+    for field, expected in step.get("attributes", {}).items():
+        owner = obj
+        if (obj.tag == "StreamBlock" and field in _STREAM_LOAD_FIELDS
+                and field not in obj.attrib):
+            profiles = relations[object_id, "AffiliationStreamBlockLoadProfile"]
+            verify(len(profiles), 1, f"{alias} stream load profile count")
+            owner = objects[next(iter(profiles))]
+            verify(owner.tag, "StreamBlockLoadProfile", f"{alias} stream load profile type")
+        persisted = "LocalActive" if field == "Active" else field
+        if persisted not in owner.attrib:
+            raise ValueError(f"{alias}.{field} is missing from the XML export")
+        kind = writable[field]["type"]
+        verify(_semantic_value(field, kind, owner.attrib[persisted]),
+               _semantic_value(field, kind, expected), f"{alias}.{field}")
+
+    for relation, targets in step.get("targets", {}).items():
+        expected_ids = {aliases[target].attrib["id"] for target in targets}
+        verify(relations[object_id, relation], expected_ids, f"{alias}.{relation} target IDs")
+
+
+def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> dict:
     """Resolve created aliases by scoped vendor export IDs and check the published graph."""
     from .native_plan import config_types
 
@@ -69,51 +100,86 @@ def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> No
             if source := relation.get("source"):
                 relations[source, label].add(object_id)
 
+    types = config_types()
+    consumed_aliases: list[str] = []
+    created_by_perform: dict[str, list[str]] = {}
+    unverified_args: list[str] = []
+
     for index, step in enumerate(params["steps"], 1):
-        alias = step["name"]
-        scoped_path = readback_dir / f"{index}.xml"
-        if not scoped_path.is_file():
-            raise ValueError(
-                f"Missing scoped readback {scoped_path.name} for alias {alias} "
-                f"in {readback_dir}"
+        op = step.get("op", "create")
+        if op == "create":
+            alias = step["name"]
+            if (readback_dir / f"{index}.consumed").is_file():
+                consumed_aliases.append(alias)
+                continue
+            scoped_path = readback_dir / f"{index}.xml"
+            if not scoped_path.is_file():
+                raise ValueError(
+                    f"Missing scoped readback {scoped_path.name} for alias {alias} "
+                    f"in {readback_dir}"
+                )
+            try:
+                scoped = xml_root(scoped_path)
+            except (ET.ParseError, OSError, LookupError, ValueError) as exc:
+                raise ValueError(
+                    f"Cannot parse scoped readback {scoped_path.name} for alias {alias}: {exc}"
+                ) from exc
+            object_id = scoped.get("id")
+            if not object_id:
+                raise ValueError(
+                    f"Scoped readback {scoped_path.name} for alias {alias} has no root id "
+                    f"(root <{scoped.tag}>); SaveAsXml -Scope must export the object itself"
+                )
+            verify(scoped.tag, step["object_type"], f"{scoped_path.name} root object type")
+            obj = objects.get(object_id)
+            if obj is None or obj in aliases.values():
+                raise ValueError(f"Missing or duplicate XML object for alias {alias}")
+            verify(obj.tag, step["object_type"], f"{alias} object type")
+            parent_alias = step.get("parent", "project")
+            parent_id = aliases[parent_alias].attrib["id"]
+            verify(parents[obj].attrib["id"], parent_id, f"{alias} parent ID")
+            aliases[alias] = obj
+            _verify_object_state(alias, obj, step, aliases, objects, relations, types)
+        elif op == "config":
+            alias = step["ref"]
+            if alias in consumed_aliases or alias not in aliases:
+                raise ValueError(f"Cannot verify config step for unavailable alias {alias!r}")
+            _verify_object_state(
+                alias, aliases[alias], step, aliases, objects, relations, types
             )
-        try:
-            scoped = xml_root(scoped_path)
-        except (ET.ParseError, OSError, LookupError, ValueError) as exc:
-            raise ValueError(
-                f"Cannot parse scoped readback {scoped_path.name} for alias {alias}: {exc}"
-            ) from exc
-        object_id = scoped.get("id")
-        if not object_id:
-            raise ValueError(
-                f"Scoped readback {scoped_path.name} for alias {alias} has no root id "
-                f"(root <{scoped.tag}>); SaveAsXml -Scope must export the object itself"
+        elif op == "perform":
+            cmd = step["command"]
+            perform_files = sorted(
+                readback_dir.glob(f"perform-{index}-*.xml"),
+                key=lambda path: int(path.stem.rsplit("-", 1)[1]),
             )
-        verify(scoped.tag, step["object_type"], f"{scoped_path.name} root object type")
-        obj = objects.get(object_id)
-        if obj is None or obj in aliases.values():
-            raise ValueError(f"Missing or duplicate XML object for alias {alias}")
-        verify(obj.tag, step["object_type"], f"{alias} object type")
-        parent_id = aliases[step["parent"]].attrib["id"]
-        verify(parents[obj].attrib["id"], parent_id, f"{alias} parent ID")
-        aliases[alias] = obj
+            tags: list[str] = []
+            for scoped_path in perform_files:
+                try:
+                    scoped = xml_root(scoped_path)
+                except (ET.ParseError, OSError, LookupError, ValueError) as exc:
+                    raise ValueError(
+                        f"Cannot parse perform readback {scoped_path.name} for {cmd}: {exc}"
+                    ) from exc
+                object_id = scoped.get("id")
+                if not object_id or object_id not in objects:
+                    raise ValueError(
+                        f"Perform readback {scoped_path.name} for {cmd} references missing ID "
+                        f"{object_id!r}"
+                    )
+                verify(objects[object_id].tag, scoped.tag, f"{scoped_path.name} object type")
+                tags.append(scoped.tag)
+            if tags:
+                created_by_perform[str(index)] = sorted(tags)
+            for key in step.get("args", {}):
+                unverified_args.append(f"{cmd}.{key}")
+            for key in step.get("refs", {}):
+                unverified_args.append(f"{cmd}.{key}")
+        else:
+            raise ValueError(f"Unsupported native step op {op!r}")
 
-        writable = config_types()[obj.tag]["writable"]
-        for field, expected in step["attributes"].items():
-            owner = obj
-            if (obj.tag == "StreamBlock" and field in _STREAM_LOAD_FIELDS
-                    and field not in obj.attrib):
-                profiles = relations[object_id, "AffiliationStreamBlockLoadProfile"]
-                verify(len(profiles), 1, f"{alias} stream load profile count")
-                owner = objects[next(iter(profiles))]
-                verify(owner.tag, "StreamBlockLoadProfile", f"{alias} stream load profile type")
-            persisted = "LocalActive" if field == "Active" else field
-            if persisted not in owner.attrib:
-                raise ValueError(f"{alias}.{field} is missing from the XML export")
-            kind = writable[field]["type"]
-            verify(_semantic_value(field, kind, owner.attrib[persisted]),
-                   _semantic_value(field, kind, expected), f"{alias}.{field}")
-
-        for relation, targets in step["targets"].items():
-            expected_ids = {aliases[target].attrib["id"] for target in targets}
-            verify(relations[object_id, relation], expected_ids, f"{alias}.{relation} target IDs")
+    return {
+        "consumed_aliases": consumed_aliases,
+        "created_by_perform": created_by_perform,
+        "unverified_args": unverified_args,
+    }

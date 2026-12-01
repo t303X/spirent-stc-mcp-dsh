@@ -1,0 +1,43 @@
+{
+  "deny_tokens": [
+    "Start",
+    "Stop",
+    "Restart",
+    "Pause",
+    "Resume",
+    "Wait",
+    "Inject",
+    "Measure",
+    "Save",
+    "Load",
+    "Export",
+    "Import",
+    "Reserve",
+    "Release",
+    "Connect",
+    "Disconnect",
+    "Chassis",
+    "Reboot",
+    "License",
+    "Install",
+    "Firmware",
+    "Delete",
+    "Reset",
+    "Sequencer",
+    "Capture",
+    "Download",
+    "Upload",
+    "File",
+    "Apply",
+    "Subscribe",
+    "Unsubscribe"
+  ],
+  "deny_create_types": [
+    "Project",
+    "Port",
+    "Sequencer",
+    "PhysicalChassisManager",
+    "PhysicalChassis"
+  ],
+  "allow_exact": []
+}

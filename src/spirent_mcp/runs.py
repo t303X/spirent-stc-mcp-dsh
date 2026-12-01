@@ -238,9 +238,14 @@ def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
         if params["kind"] == "broadcast_forwarding":
             traffic_paths = benchmark_xml.check_broadcast_export(pending, params)
             sanity.update(benchmark_xml.broadcast_sanity(traffic_paths, params))
+            if "steps" in params:
+                sanity.update(check_objects_export(pending, params, cwd))
         else:
-            check_objects_export(pending, params, cwd)
+            meta = check_objects_export(pending, params, cwd)
             sanity["verified_scope"] = native_verified_scope()
+            if any(step.get("op") == "perform" for step in params.get("steps", [])):
+                sanity["verified_scope"].append("perform_state_completed")
+            sanity.update(meta)
     if "threshold" in params or "max_loss_pct" in params:
         sanity["thresholds_in_xml"] = False
     return sanity
@@ -336,7 +341,7 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
         script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
         script += [f"source {literal(p.as_posix())}" for p in modules]
         native_readback = ""
-        if method == "native" and params["kind"] == "objects":
+        if method == "native" and "steps" in params:
             native_readback = " " + literal(cwd.as_posix())
         script += [f"set ports [stage2_open {literal(chassis)} {literal(params['ports'])}]",
                    f"puts [stage2_{method} {literal(params)} $ports{native_readback}]",

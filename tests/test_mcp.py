@@ -63,7 +63,11 @@ def test_real_stdio_surface_and_offline_guards():
             assert plan["state"] == "awaiting_user_confirmation"
             params = plan["parameters"].copy()
             endpoints = params.pop("endpoints")
+            steps = params.pop("steps")
             assert params == BROADCAST
+            assert len(steps) == 4 * len(BROADCAST["ports"]) + 1
+            assert steps[-1]["op"] == "perform"
+            assert steps[-1]["command"] == "Rfc2889SetupBroadcastFrameForwardingTest"
             assert set(endpoints) == set(BROADCAST["ports"])
             for field in ("mac", "ipv4"):
                 assert len({e[field] for e in endpoints.values()}) == len(BROADCAST["ports"])

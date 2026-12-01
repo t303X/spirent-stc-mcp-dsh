@@ -1,7 +1,6 @@
 """Check native relationship validation and confirmation receipts."""
 
 import asyncio
-from typing import get_args
 from unittest.mock import Mock
 
 import pytest
@@ -13,24 +12,29 @@ def test_native_lookup_marks_catalog_only_entries_and_preserves_search_names():
     result = native_plan.lookup("broadcastframeforwarding", exact=False)
     supported = "Rfc2889BroadcastFrameForwardingConfig"
     command = "Rfc2889SetupBroadcastFrameForwardingTest"
+    denied_command = "SaveAsXml"
     assert supported in result["matches"]
     assert command in result["matches"]
-    assert result["creatable_types"] == list(get_args(native_plan.ObjectType))
-    assert result["creatable_in_plan"] == {
-        name: name in result["creatable_types"] for name in result["matches"]
-    }
+    assert "creatable_types" not in result
     assert result["creatable_in_plan"][supported] is True
-    assert result["creatable_in_plan"][command] is False
+    assert result["performable_in_plan"][command] is True
 
-    for name in (supported, command):
-        description = native_plan.lookup(name, exact=True)
-        entry = native_plan.config_types().get(name) or native_plan.commands()[name]
-        assert description == {
-            **entry,
-            "creatable_in_plan": result["creatable_in_plan"][name],
-            "creatable_types": result["creatable_types"],
+    type_desc = native_plan.lookup(supported, exact=True)
+    assert "creatable_types" not in type_desc
+    assert type_desc == {
+        **native_plan.config_types()[supported],
+        "creatable_in_plan": True,
+    }
+    assert "creatable_in_plan" not in native_plan.config_types()[supported]
+
+    for name, expected in ((command, True), (denied_command, False)):
+        cmd_desc = native_plan.lookup(name, exact=True)
+        assert "creatable_types" not in cmd_desc
+        assert cmd_desc == {
+            **native_plan.commands()[name],
+            "performable_in_plan": expected,
         }
-        assert "creatable_in_plan" not in entry
+        assert "performable_in_plan" not in native_plan.commands()[name]
 
 
 def test_native_lookup_unknown_exact_names_object_and_suggests_search():

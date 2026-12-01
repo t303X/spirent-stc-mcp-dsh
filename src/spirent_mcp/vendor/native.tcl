@@ -1,56 +1,120 @@
-proc stage2_native {params ports {readback_dir {}}} {
-    set project [stc::get system1 -children-Project]
-    if {[dict get $params kind] eq "broadcast_forwarding"} {
-        set devices {}
-        foreach location [dict get $params ports] port $ports {
-            set endpoint [dict get $params endpoints $location]
-            set gen [stc::create EmulatedDeviceGenParams -under $project -Count 1 -SelectedPort-targets $port]
-            stc::create DeviceGenEthIIIfParams -under $gen -UseDefaultPhyMac FALSE \
-                -SrcMac [dict get $endpoint mac]
-            stc::create DeviceGenIpv4IfParams -under $gen -Addr [dict get $endpoint ipv4] \
-                -PrefixLength [dict get $endpoint prefix_length]
-            set result [stc::perform DeviceGenConfigExpand -DeleteExisting NO -GenParams $gen]
-            set device [dict get $result -ReturnList]
-            if {[llength $device] != 1 || [stc::get $device -AffiliationPort-targets] ne $port} {
-                error "Vendor device is not bound to the requested port: $result"
-            }
-            lappend devices $device
-        }
-        set setup [stc::perform Rfc2889SetupBroadcastFrameForwardingTest \
-            -SrcDeviceList [lindex $devices 0] -DstDeviceList [lrange $devices 1 end] \
-            -FrameSizeList [dict get $params frame_sizes] -Duration [dict get $params duration_sec] \
-            -DurationMode SECONDS -SearchMode BINARY -RateLowerLimit [dict get $params min_pct] \
-            -RateInitial [dict get $params initial_pct] -RateUpperLimit [dict get $params max_pct]]
-        set sequencer [stc::get system1 -children-Sequencer]
-        if {[dict get $setup -State] ne "COMPLETED" ||
-            [llength [stc::get $project -children-Rfc2889BroadcastFrameForwardingConfig]] != 1 ||
-            [llength $sequencer] != 1 || ![llength [stc::get $sequencer -CommandList]]} {
-            error "Broadcast benchmark setup incomplete: $setup"
-        }
-        return $setup
+proc stage2_native_handles {aliases refs} {
+    set out {}
+    foreach ref $refs {
+        lappend out {*}[dict get $aliases $ref]
     }
+    return $out
+}
+
+proc stage2_native {params ports {readback_dir {}}} {
+    if {![dict exists $params steps]} {
+        error "Native plan has no steps"
+    }
+    set project [stc::get system1 -children-Project]
     set aliases [dict create project $project]
     set index 0
     foreach port $ports {dict set aliases port[incr index] $port}
+    set createdSteps {}
+    set performCreated {}
+    set stepIndex 0
     foreach step [dict get $params steps] {
-        set args {}
-        dict for {key value} [dict get $step attributes] {lappend args -$key $value}
-        dict for {relation refs} [dict get $step targets] {
-            set targets {}
-            foreach ref $refs {lappend targets [dict get $aliases $ref]}
-            lappend args -${relation}-targets $targets
+        incr stepIndex
+        set op [expr {[dict exists $step op] ? [dict get $step op] : "create"}]
+        switch -- $op {
+            create {
+                set args {}
+                if {[dict exists $step attributes]} {
+                    dict for {key value} [dict get $step attributes] {lappend args -$key $value}
+                }
+                if {[dict exists $step targets]} {
+                    dict for {relation refs} [dict get $step targets] {
+                        lappend args -${relation}-targets [stage2_native_handles $aliases $refs]
+                    }
+                }
+                set parentAlias [expr {[dict exists $step parent] ? [dict get $step parent] : "project"}]
+                set h [stc::create [dict get $step object_type] \
+                    -under [dict get $aliases $parentAlias] {*}$args]
+                set alias [dict get $step name]
+                dict set aliases $alias $h
+                lappend createdSteps [list $stepIndex $alias]
+            }
+            config {
+                set h [dict get $aliases [dict get $step ref]]
+                set args {}
+                if {[dict exists $step attributes]} {
+                    dict for {key value} [dict get $step attributes] {lappend args -$key $value}
+                }
+                if {[dict exists $step targets]} {
+                    dict for {relation refs} [dict get $step targets] {
+                        lappend args -${relation}-targets [stage2_native_handles $aliases $refs]
+                    }
+                }
+                stc::config $h {*}$args
+            }
+            perform {
+                set cmd [dict get $step command]
+                set args {}
+                if {[dict exists $step args]} {
+                    dict for {key value} [dict get $step args] {lappend args -$key $value}
+                }
+                if {[dict exists $step refs]} {
+                    dict for {key refs} [dict get $step refs] {
+                        lappend args -$key [stage2_native_handles $aliases $refs]
+                    }
+                }
+                set before [stc::get $project -children]
+                set r [stc::perform $cmd {*}$args]
+                if {![dict exists $r -State] || [dict get $r -State] ne "COMPLETED"} {
+                    error "$cmd did not complete: $r"
+                }
+                if {[regexp {Setup\w*Test$} $cmd]} {
+                    set sequencer [stc::get system1 -children-Sequencer]
+                    if {[llength $sequencer] != 1 || ![llength [stc::get $sequencer -CommandList]]} {
+                        error "$cmd sequencer setup incomplete: $r"
+                    }
+                }
+                if {[dict exists $step bind] && [dict get $step bind] ne ""} {
+                    if {![dict exists $r -ReturnList] || ![llength [dict get $r -ReturnList]]} {
+                        error "$cmd did not return ReturnList for bind"
+                    }
+                    dict set aliases [dict get $step bind] [dict get $r -ReturnList]
+                }
+                set after [stc::get $project -children]
+                set added {}
+                foreach child $after {
+                    if {$child ni $before} {lappend added $child}
+                }
+                lappend performCreated [list $stepIndex $added]
+            }
+            default {error "Unsupported native step op: $op"}
         }
-        dict set aliases [dict get $step name] [stc::create [dict get $step object_type] \
-            -under [dict get $aliases [dict get $step parent]] {*}$args]
     }
-    # A scoped export yields each created handle's persisted XML ID, even for duplicate names.
-    set index 0
-    foreach step [dict get $params steps] {
-        set alias [dict get $step name]
-        set xml [file join $readback_dir [incr index].xml]
-        set receipt [stc::perform SaveAsXml -Config [dict get $aliases $alias] -FileName $xml -SaveDefault true]
-        if {[dict get $receipt -State] ne "COMPLETED" || ![file isfile $xml] || [file size $xml] == 0} {
-            error "SaveAsXml did not complete for $alias: $receipt"
+    if {$readback_dir ne ""} {
+        # A scoped export yields each created handle's persisted XML ID, even for duplicate names.
+        foreach item $createdSteps {
+            lassign $item idx alias
+            set h [dict get $aliases $alias]
+            if {[catch {stc::get $h -Name}]} {
+                close [open [file join $readback_dir "${idx}.consumed"] w]
+            } else {
+                set xml [file join $readback_dir "${idx}.xml"]
+                set receipt [stc::perform SaveAsXml -Config $h -FileName $xml -SaveDefault true]
+                if {[dict get $receipt -State] ne "COMPLETED" || ![file isfile $xml] || [file size $xml] == 0} {
+                    error "SaveAsXml did not complete for $alias: $receipt"
+                }
+            }
+        }
+        foreach item $performCreated {
+            lassign $item idx added
+            set k 0
+            foreach h $added {
+                incr k
+                set xml [file join $readback_dir "perform-${idx}-${k}.xml"]
+                set receipt [stc::perform SaveAsXml -Config $h -FileName $xml -SaveDefault true]
+                if {[dict get $receipt -State] ne "COMPLETED" || ![file isfile $xml] || [file size $xml] == 0} {
+                    error "SaveAsXml did not complete for perform step $idx ($h): $receipt"
+                }
+            }
         }
     }
     return $aliases

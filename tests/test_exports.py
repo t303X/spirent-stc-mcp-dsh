@@ -487,6 +487,9 @@ def test_run_sanity_for_native_objects(vendor_bridge):
         "traffic_sent": False,
         "xml_fields_verified": True,
         "verified_scope": ["ports", "native_objects", "relations_and_attributes"],
+        "consumed_aliases": [],
+        "created_by_perform": {},
+        "unverified_args": [],
     }
 
 

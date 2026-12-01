@@ -178,6 +178,29 @@ def test_broadcast_requires_unique_endpoints_without_expected_map(
         benchmark_xml.check_broadcast_export(changed, params)
 
 
+def test_broadcast_rejects_mismatched_affiliation_port(docs, tmp_path):
+    requested = native_plan.Broadcast(
+        kind="broadcast_forwarding", ports=["1/4", "1/2", "1/1", "1/3"], frame_sizes=[128, 512],
+        duration_sec=17, min_pct=9, initial_pct=41, max_pct=83,
+    )
+    preview = native_plan.preview("offline-demo", requested)
+    _, params = native_plan.claim(preview["plan_id"], True)
+    original = docs / "pre-stage5" / "native-2889-broadcast.xml"
+    root = benchmark_xml.xml_root(original)
+    project = root.find("Project")
+    ports = {
+        "/".join(port.attrib["Location"].rsplit("/", 2)[-2:]): port
+        for port in project.findall("Port")
+    }
+    rel1 = ports["1/4"].find("Relation[@type='AffiliationPort']")
+    rel2 = ports["1/2"].find("Relation[@type='AffiliationPort']")
+    rel1.attrib["source"], rel2.attrib["source"] = rel2.attrib["source"], rel1.attrib["source"]
+    changed = tmp_path / "wrong-port-binding.xml"
+    ET.ElementTree(root).write(changed, encoding="utf-8")
+    with pytest.raises(ValueError, match="1/4 Ethernet source MAC"):
+        benchmark_xml.check_broadcast_export(changed, params)
+
+
 GOLDEN = Path(__file__).resolve().parents[1] / "docs" / "regression"
 
 
