@@ -36,9 +36,18 @@ def service_revision() -> str:
     return digest.hexdigest()[:16]
 
 
+def _python_executable() -> Path:
+    venv = ROOT / ".venv" / "Scripts" / "python.exe"
+    if venv.is_file():
+        return venv
+    if sys.version_info >= (3, 10) and Path(sys.executable).is_file():
+        return Path(sys.executable)
+    return venv
+
+
 def build_entries() -> list[dict]:
     """Build the connector, skill, and preset rows without reading a profile."""
-    python = ROOT / ".venv" / "Scripts" / "python.exe"
+    python = _python_executable()
     connector = {"id": "stc-mcp", "name": "@deepseek-ai/dsh-mcp-client", "config": {
         "serverName": "stc", "transport": "stdio", "failOnStartupError": True,
         "toolCallTimeoutMs": 480000, "command": str(python),
@@ -148,9 +157,9 @@ def merge_patch(original: str) -> str:
 
 def register(profile: Path) -> None:
     """Write the section into one profile, keeping its other patch content intact."""
-    python = ROOT / ".venv" / "Scripts" / "python.exe"
+    python = _python_executable()
     if not python.is_file() or not (profile / "cordis.yml").is_file():
-        raise ValueError("Expected a DSH profile and the project Python 3.10+ virtual environment")
+        raise ValueError("Expected a DSH profile and a Python 3.10+ interpreter")
     path = profile / "cordis.patch.yml"
     old = path.read_bytes() if path.exists() else b""
     original = old.decode("utf-8")
