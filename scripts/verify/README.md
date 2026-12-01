@@ -100,7 +100,7 @@ Stop-Process -Id (Get-Content output/verify/host.pid)
 
 ## 与阶段 5 评分的关系
 
-本工具只做定向复测（通常 7 题左右），不产生官方 30 题评分。历次评分文件、
+本工具支持定向复测（如 7 题左右）与全量复跑（29/30 题），配合 `collect.py` 采集证据。历次评分文件、
 口径差异与达标结论见 [`docs/stage5-acceptance.md`](../../docs/stage5-acceptance.md)；
 30 题正文在 [`tests/data/stage5-prompts.json`](../../tests/data/stage5-prompts.json)，
 真机边界见 [`docs/real-device-checklist.md`](../../docs/real-device-checklist.md)。

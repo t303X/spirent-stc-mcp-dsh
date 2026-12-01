@@ -34,9 +34,9 @@ py -3.10 -m venv .venv
 | 固定负载、普通广播与 VLAN 隔离 | `stc_traffic` |
 | BGP、OSPFv2、DHCPv4 仿真配置 | `stc_protocol` |
 | 查询、停止单次导出、停止本服务所有活动导出 | `stc_status`、`stc_stop`、`stc_panic` |
-| 查询原生 API、预览或确认一个原生配置计划 | `stc_api` |
+| 查询原生 API、预览或确认一个原生配置计划 | `stc_api`（`broadcast_forwarding` 配方与通用 `objects`：`create`/`config`/`perform`） |
 
-台架及允许使用的端口见 [labs.json](config/labs.json)。演示台架的端口角色由需求指定，每口的物理速率均未知。百分比折算为精确 bps 需要实际端口速率。原厂会话通过 `sth::connect -offline 1` 建立。每次导出在 `output/runs/<run_id>/` 保存请求参数、日志、原厂 XML 和结果回执。普通广播验证逐口核对预期；需要 RFC 2889 广播转发速率时，助手先展示原生计划，确认后才生成配置。
+台架及允许使用的端口见 [labs.json](config/labs.json)。演示台架的端口角色由需求指定，每口的物理速率均未知。百分比折算为精确 bps 需要实际端口速率。原厂会话通过 `sth::connect -offline 1` 建立。每次导出在 `output/runs/<run_id>/` 保存请求参数、日志、原厂 XML 和结果回执。普通广播验证逐口核对预期；需要 RFC 2889 广播转发速率或目录支持的原生对象/向导步骤时，助手先通过 `stc_api` 展示完整原生计划，确认后才生成配置。
 
 `state=exported` 表示配置已被 TestCenter 接受。离线的 `rows` 为空，`verdict=NOT_EVALUATED`。核对字段、端口绑定和报文头可以发现配置错误；设备的吞吐、收发、丢包及通过条件留待仪表实测。
 
@@ -59,23 +59,24 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 测试使用已保存的原厂 XML 核对关键字段，并覆盖真实 MCP stdio、参数边界和取消行为。工作约定见 [AGENTS.md](AGENTS.md)。阶段证据见[离线能力核实](docs/offline-5.18/原厂离线能力核实.pdf)、[单一服务核实报告](docs/stage2/阶段2核实报告.pdf)和[阶段 3–4 验收报告](docs/stage3-4/阶段3-4验收报告.pdf)。
 
-阶段 5 的 30 题验收按真实需求逐条记录。2026-11-30 22:11–22:41 已在隔离 DSH 宿主、单一 HEAD `ecd0947` 上全量复跑可执行的 29 题：**首轮 28/29（`#06` 因承诺了 RFC 2889 不支持的学习模式被独立复核判未过），补 skill 边界说明后单题复测通过；按最新会话 29/29、30 题口径 29/30（`#17` 负责人留测），≥27/30 达标线已满足**。`#27`/`#28`/`#29` 属能力缺口、`#30` 需台架提供物理线速，真机判定仍待开放。各轮评分、覆盖范围与边界见[阶段 5 验收现状](docs/stage5-acceptance.md)。需要在本机重跑时，用 [scripts/verify](scripts/verify/README.md) 的隔离宿主与 Playwright 脚本，运行产物写入 `output/verify/`。历史 9 个会话中只有 2 个真正加载 TestCenter 预设，不能作为预设生效或工具面收敛的证据；当前 TestCenter 预设会话暴露 12 个允许工具，另有 4 个 DSH 调用方作用域只读工具为已知告警（不含文件/Shell/glob）。
+阶段 5 的 30 题验收按真实需求逐条记录。2026-11-30 在隔离 DSH 宿主、`ecd0947` 上全量运行 29 题（`#06` 复测后 29/29）；**2026-12-01 完成 `stc_api` 通用化及后续加固后，重测 `#06`、`#17`、`#22`、`#23`、`#24`、`#27`、`#28`、`#29`（8 题全部通过，`#17` 已补充执行并通过），合并基线 22 题累计 30/30 通过（`#01–#26` 离线导出并经 XML/readback 校验通过，`#27–#30` 为诚实边界响应）**。当前所有离线开发、测试与打包已就绪，仅剩[真机测试清单](docs/real-device-checklist.md)（`port_speed_bps` 与真机实测/判决）待开放实验室后完成。各轮评分、覆盖范围与边界见[阶段 5 验收现状](docs/stage5-acceptance.md)。需要在本机重跑时，用 [scripts/verify](scripts/verify/README.md) 的隔离宿主与 Playwright 脚本，运行产物写入 `output/verify/`。当前 TestCenter 预设会话暴露 12 个允许工具，另有 4 个 DSH 调用方作用域只读工具为已知告警（不含文件/Shell/glob）。
 
 ### API catalog 的来源与重建
 
-`capabilities/api_catalog.json`（约 4.9 MB）由 `scripts/build_api_catalog.py` 从厂商 `stc::help` 文本导出生成，入库的是生成结果。原始 dump 约 6.6 MB，只在本机重建时需要，因体积且内容与机器环境相关而不入库（`output/` 已被忽略）。阶段 5 使用的快照在 `output/legacy-20261114/api_catalog_raw.txt`。
+`capabilities/api_catalog.json`（约 4.8 MB / 5,046,326 字节）由 `scripts/build_api_catalog.py` 从厂商 `stc::help` 文本导出生成，再经 `scripts/enrich_api_catalog.py` 幂等补充数值 `min`/`max`、命令 `handle_args` 与 `file_args`。原始 dump 约 6.6 MB，只在本机重建时需要，因体积且内容与机器环境相关而不入库（`output/` 已被忽略）。阶段 5 使用的快照在 `output/legacy-20261114/api_catalog_raw.txt`。
 
 ```powershell
 .\.venv\Scripts\python scripts\build_api_catalog.py <stc-help-dump.txt> capabilities\api_catalog.json
+.\.venv\Scripts\python scripts\enrich_api_catalog.py capabilities\api_catalog.json
 ```
 
-输入须是逐条 `===== COMMAND <name> =====` / `===== TYPE <name> =====` 块的 UTF-8 文本；脚本只解析该文本，不连接 TestCenter。干净检出无法仅凭仓库重建 catalog，需要在本机 TestCenter 5.18 Automation 环境中重新导出 `stc::help` 输出。用上述 2026-11 快照重建的结果与入库文件逐字节一致。
+输入须是逐条 `===== COMMAND <name> =====` / `===== TYPE <name> =====` 块的 UTF-8 文本；两个脚本只解析/丰富该文件，不连接 TestCenter。干净检出无法仅凭仓库重建原始 dump，需要在本机 TestCenter 5.18 Automation 环境中重新导出 `stc::help` 输出；`scripts/enrich_api_catalog.py` 对现有 JSON 可离线幂等重跑。
 
 阶段 5 前复核修正了两条历史结论。阶段 2 的监听口样本只把端口写进了未执行的结果循环。阶段 3 的原生广播样本使用了重复的仿真地址。回归测试保留两份原件并要求识别这些问题。当前正确样本见[执行循环中的学习速率监听口](docs/pre-stage5/rfc2889-learning-monitor.xml)和[各端口地址独立的原生广播](docs/pre-stage5/native-2889-broadcast.xml)。
 
 ## 工作区清理与交付边界
 
-以下分类基于当前 `main`（`774e94d`）的实际状态。删除或移动任何条目之前仍需负责人确认。
+以下分类基于当前 `main` 的实际状态。删除或移动任何条目之前仍需负责人确认。
 
 ### 可删（可重建或本机缓存）
 
@@ -90,7 +91,7 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 | 位置 | 说明 |
 | --- | --- |
-| `output/stage5-verify/` | 2026-11-30 定向复测的 9 个会话、host 日志与证据；`output/` 整体不入库，原件保留 |
+| `output/verify/`、`output/stage5-verify/` | 隔离宿主复跑（含阶段 5 全集 30 题证据）与历史 9 会话；`output/` 整体不入库，原件保留 |
 | `output/stage5-{acceptance,final,followup,retest}/` | 各轮评分 JSON、一页汇总与复测进度；`docs/stage5-acceptance.md` 只汇总并指向，不复制 |
 | `output/runs/`、`docs/` | 逐次真实运行证据与阶段样本/报告，保留并另议留存期 |
 | 上一级旧部署包与两个工作区 ZIP、`E:\DSH_WORK\MCP_Dev\spirent-dsh-deploy-20261127`（历史路径，若仍存在） | 原始交接来源，保留来源副本；TestCenter 5.18 安装程序另作安装介质保留 |
@@ -104,4 +105,9 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 | 仓库上一级 `install.ps1`、`register-dsh-desktop.ps1`、`dsh/`、`python-vendor/`、`DEPLOY.md`、`MANIFEST.sha256` | 旧部署包；当前入口为仓内 `scripts/register_dsh.py`，建议随旧包统一归档 |
 | `E:\GPT_WORK\src\spirent_mcp\vendor`、`E:\DSH_WORK\MCP_Dev\_diag`、外层部署目录的 `output/` | 源码树外的 Tcl 残件、旧桌面诊断脚本和审计记录；先核对来源再归档或清理 |
 
-交付包应由 `scripts/` 下的打包步骤生成，只含 project 源树与运行说明，不含 `.git/`、`.venv/`、`output/`；不要直接压缩当前工作树。
+交付包通过 [scripts/package_delivery.py](scripts/package_delivery.py) 生成（默认输出到 `output/dist/`，仅打包 Git 追踪的干净源码、配置、目录、Skill、文档与测试，排除 `.git/`、`.venv/`、`output/`、`node_modules/`、`Microsoft/`、`参考资料/`、`*.zip`）；不要直接压缩当前工作树。
+
+```powershell
+.\.venv\Scripts\python scripts\package_delivery.py --dry-run
+.\.venv\Scripts\python scripts\package_delivery.py
+```

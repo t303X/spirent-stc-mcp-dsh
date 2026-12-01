@@ -26,6 +26,16 @@ def test_enriched_catalog_bounds_and_command_indexes() -> None:
     expand = native_plan.commands()["DeviceGenConfigExpand"]
     assert "ReturnList" in expand["readonly"]
 
+    # Fallback type parsing catches commands whose Type appears only in description.
+    avb = native_plan.commands()["AvbConfigGenConfigExpand"]
+    assert "GenParams" in avb["handle_args"]
+    srp = native_plan.commands()["SrpViewStreamInfo"]
+    assert "FileName" in srp["file_args"]
+
+    # Polluted concatenated descriptions on Active/Name must not scrape unrelated bounds.
+    qbv_active = native_plan.config_types()["AnalyzerQbvFilter"]["writable"]["Active"]
+    assert "min" not in qbv_active and "max" not in qbv_active
+
 
 def test_config_types_and_commands_do_not_overwrite_duplicates() -> None:
     types = native_plan.config_types()
@@ -38,6 +48,16 @@ def test_config_types_and_commands_do_not_overwrite_duplicates() -> None:
         described = native_plan.lookup(name, exact=True)
         assert described["description"] == types[name]["description"]
         assert "parents" in described
+        assert described["command_spec"] == cmds[name]
+        assert "performable_in_plan" in described
+
+
+def test_search_balances_types_and_commands_without_starvation() -> None:
+    for term in ("Rfc2889", "Bgp", "Ospf"):
+        result = native_plan.lookup(term, exact=False)
+        assert result["performable_in_plan"], f"search({term!r}) starved commands"
+        assert result["creatable_in_plan"], f"search({term!r}) missing types"
+        assert "truncated" in result
 
 
 def test_enrich_api_catalog_is_idempotent(tmp_path: Path) -> None:

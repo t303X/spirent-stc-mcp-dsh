@@ -7,7 +7,7 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv6Address
 from threading import Lock
 from time import monotonic
 from typing import Annotated, Literal
@@ -18,6 +18,7 @@ from pydantic import (
     ConfigDict,
     Discriminator,
     Field,
+    StrictInt,
     Tag,
     field_validator,
     model_validator,
@@ -28,16 +29,26 @@ from .runs import ROOT, validate_lab
 Ref = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
 Port = Annotated[str, Field(pattern=r"^[0-9]+/[0-9]+$")]
 Scalar = str | int | float | bool
-INTERFACE_TYPES = frozenset({"EthIIIf", "Ipv4If", "Ipv6If", "VlanIf"})
-RELATION_TARGET_TYPES = {
-    "AffiliationPort": frozenset({"Port"}),
-    "SelectedPort": frozenset({"Port"}),
-    "StackedOnEndpoint": INTERFACE_TYPES,
-    "OptionallyStackedOnEndpoint": INTERFACE_TYPES,
-    "TopLevelIf": INTERFACE_TYPES,
+CORE_INTERFACE_TYPES = frozenset({"EthIIIf", "Ipv4If", "Ipv6If", "VlanIf"})
+INT_WIDTH_BOUNDS = {
+    "u8": (0, 255),
+    "u16": (0, 65535),
+    "u32": (0, 4294967295),
+    "u64": (0, (1 << 64) - 1),
+    "s8": (-128, 127),
+    "s16": (-32768, 32767),
+    "s32": (-(1 << 31), (1 << 31) - 1),
+    "s64": (-(1 << 63), (1 << 63) - 1),
 }
-INT_TYPES = frozenset({"u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64"})
+INT_TYPES = frozenset(INT_WIDTH_BOUNDS)
 NUMERIC_TYPES = INT_TYPES | frozenset({"double", "float"})
+FILE_ARG_TYPES = frozenset({"inputFilePath", "outputFilePath"})
+TYPE_FALLBACK_RE = re.compile(r"\bType\s+(handle|inputFilePath|outputFilePath)\b")
+STRICT_NUM_RE = re.compile(
+    r"^-?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$"
+)
+MAC_COLON_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
+MAC_DOT_RE = re.compile(r"^(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}$")
 TOKEN_RE = re.compile(r"[A-Z][a-z]*|[0-9]+|[a-z]+")
 CONFIRMATION_GUIDANCE = (
     "Show the complete plan and its plan_id to the user, then wait for the user's explicit "
@@ -58,27 +69,61 @@ class StrictModel(BaseModel):
 
 
 class Create(StrictModel):
+    """Create a TestCenter configuration object under project, portN, or a prior alias."""
+
     op: Literal["create"] = "create"
-    name: Ref
-    object_type: str
-    parent: Ref = "project"
-    attributes: dict[str, Scalar] = Field(default_factory=dict)
-    targets: dict[str, list[Ref]] = Field(default_factory=dict)
+    name: Ref = Field(description="New unique alias for the created object.")
+    object_type: str = Field(description="Catalog config_type with creatable_in_plan=true.")
+    parent: Ref = Field(
+        default="project",
+        description="Parent alias: 'project', 'port1'..'portN', or an earlier created/bound alias.",
+    )
+    attributes: dict[str, Scalar] = Field(
+        default_factory=dict,
+        description="Scalar attributes from the catalog writable table (no handle fields).",
+    )
+    targets: dict[str, list[Ref]] = Field(
+        default_factory=dict,
+        description="Relation name mapped to non-empty target alias lists.",
+    )
 
 
 class Config(StrictModel):
+    """Update attributes or relations on an earlier created object alias."""
+
     op: Literal["config"]
-    ref: Ref
+    ref: Ref = Field(
+        description="Earlier created object alias (not project, portN, or perform bind).",
+    )
     attributes: dict[str, Scalar] = Field(default_factory=dict)
     targets: dict[str, list[Ref]] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def require_updates(self) -> Config:
+        if not self.attributes and not self.targets:
+            raise ValueError("config step requires non-empty attributes or targets")
+        return self
+
 
 class Perform(StrictModel):
+    """Invoke an allowed TestCenter configuration or setup command."""
+
     op: Literal["perform"]
-    command: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9]{0,79}$")]
-    args: dict[str, Scalar | list[Scalar]] = Field(default_factory=dict)
-    refs: dict[str, list[Ref]] = Field(default_factory=dict)
-    bind: Ref | None = None
+    command: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9]{0,79}$")] = Field(
+        description="Catalog command with performable_in_plan=true.",
+    )
+    args: dict[str, Scalar | list[Scalar]] = Field(
+        default_factory=dict,
+        description="Non-handle command arguments (scalar or list).",
+    )
+    refs: dict[str, list[Ref]] = Field(
+        default_factory=dict,
+        description="Handle parameters from command handle_args mapped to alias lists.",
+    )
+    bind: Ref | None = Field(
+        default=None,
+        description="Optional new alias capturing -ReturnList when present in command readonly.",
+    )
 
     @field_validator("command", mode="before")
     @classmethod
@@ -108,6 +153,7 @@ Step = Annotated[
 
 class Objects(StrictModel):
     """Port aliases are port1, port2 etc. Each step can reference earlier aliases."""
+
     kind: Literal["objects"]
     ports: list[Port] = Field(min_length=1)
     steps: list[Step] = Field(min_length=1, max_length=64)
@@ -115,13 +161,21 @@ class Objects(StrictModel):
 
 class Broadcast(StrictModel):
     """Native RFC 2889 broadcast configuration. First port sends, remaining ports receive."""
+
     kind: Literal["broadcast_forwarding"]
     ports: list[Port] = Field(min_length=3, max_length=15)
-    frame_sizes: list[Annotated[int, Field(ge=64, le=16383)]] = Field(min_length=1)
-    duration_sec: int = Field(ge=1, le=86400)
+    frame_sizes: list[Annotated[StrictInt, Field(ge=64, le=16383)]] = Field(min_length=1)
+    duration_sec: StrictInt = Field(ge=1, le=86400)
     min_pct: float = Field(ge=0.001, le=100)
     initial_pct: float = Field(ge=0.001, le=100)
     max_pct: float = Field(ge=0.001, le=100)
+
+    @field_validator("min_pct", "initial_pct", "max_pct", mode="before")
+    @classmethod
+    def reject_bool_rate(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("rate percentages must be numbers, not booleans")
+        return value
 
     @model_validator(mode="after")
     def ordered_rates(self):
@@ -150,9 +204,57 @@ def command_policy() -> dict:
     return json.loads((ROOT / "capabilities/command_policy.json").read_text(encoding="utf-8"))
 
 
+@lru_cache(maxsize=1)
+def _allow_patterns() -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(pat) for pat in command_policy().get("allow_patterns", []))
+
+
+@lru_cache(maxsize=1)
+def interface_types() -> frozenset[str]:
+    types = config_types()
+    found = {
+        name for name, entry in types.items()
+        if name.endswith("If") and (
+            "StackedOnEndpoint" in entry.get("relations", [])
+            or "EmulatedDevice" in entry.get("parents", [])
+            or name in CORE_INTERFACE_TYPES
+        )
+    }
+    return frozenset(found | CORE_INTERFACE_TYPES)
+
+
+@lru_cache(maxsize=1)
+def _relation_target_types() -> dict[str, frozenset[str]]:
+    ifaces = interface_types()
+    return {
+        "AffiliationPort": frozenset({"Port"}),
+        "SelectedPort": frozenset({"Port"}),
+        "StackedOnEndpoint": ifaces,
+        "OptionallyStackedOnEndpoint": ifaces,
+        "TopLevelIf": ifaces,
+    }
+
+
+def _effective_type(spec: dict) -> str:
+    kind = spec.get("type", "")
+    if kind:
+        return kind
+    match = TYPE_FALLBACK_RE.search(spec.get("description", ""))
+    return match.group(1) if match else ""
+
+
 def _type_rejection(name: str) -> str | None:
-    if name not in config_types():
-        return f"Unknown TestCenter object type {name!r}; use action=\"search\" to inspect catalog."
+    types = config_types()
+    if name not in types:
+        return (
+            f"Unknown TestCenter object type {name!r}; "
+            'use action="search" to inspect supported types.'
+        )
+    if "." in name:
+        return (
+            f"Object type {name} is not allowed in offline plans "
+            "(internal methodology/results types are reserved for the service)."
+        )
     policy = command_policy()
     tokens = set(TOKEN_RE.findall(name))
     if name in policy["deny_create_types"] or "Chassis" in tokens or "License" in tokens:
@@ -161,6 +263,11 @@ def _type_rejection(name: str) -> str | None:
             "(project, port, sequencer, chassis, and license objects are managed by the service). "
             "Use port1/port2 or project as parent/targets instead."
         )
+    if any(_effective_type(attr) in FILE_ARG_TYPES for attr in types[name]["writable"].values()):
+        return (
+            f"Object type {name} is not allowed in offline plans "
+            "(file-importing/exporting configuration objects are reserved)."
+        )
     return None
 
 
@@ -168,17 +275,25 @@ def _command_rejection(name: str) -> str | None:
     cmds = commands()
     if name not in cmds:
         return (
-            f"Unknown TestCenter command {name!r}; use action=\"search\" to inspect catalog. "
+            f"Unknown TestCenter command {name!r}; "
+            'use action="search" to inspect catalog. '
             "Configuration commands such as DeviceGenConfigExpand or Rfc*Setup*Test are allowed."
         )
     policy = command_policy()
     tokens = set(TOKEN_RE.findall(name))
     bad_tokens = tokens & set(policy["deny_tokens"])
     file_args = cmds[name].get("file_args") or []
-    if "." in name or (bad_tokens and name not in policy["allow_exact"]) or file_args:
+    allow_exact = set(policy.get("allow_exact", []))
+    allowed_by_rule = name in allow_exact or any(p.fullmatch(name) for p in _allow_patterns())
+    if (
+        "." in name
+        or file_args
+        or (bad_tokens and name not in allow_exact)
+        or not allowed_by_rule
+    ):
         return (
             f"Command {name} is not allowed in offline plans "
-            "(execution/file/session/chassis commands are reserved for the service). "
+            "(execution/file/session/chassis/meta commands are reserved for the service). "
             "Configuration commands such as DeviceGenConfigExpand or Rfc*Setup*Test are allowed."
         )
     return None
@@ -198,28 +313,58 @@ def lookup(query: str, exact: bool) -> dict:
     types = config_types()
     cmds = commands()
     if exact:
-        if query in types:
+        in_types = query in types
+        in_cmds = query in cmds
+        if in_types and in_cmds:
+            return {
+                **types[query],
+                "creatable_in_plan": is_creatable_type(query),
+                "performable_in_plan": is_performable_command(query),
+                "command_spec": cmds[query],
+            }
+        if in_types:
             return {**types[query], "creatable_in_plan": is_creatable_type(query)}
-        if query in cmds:
+        if in_cmds:
             return {**cmds[query], "performable_in_plan": is_performable_command(query)}
         raise ValueError(
-            f"Unknown object '{query}'; use action=\"search\" to find vendor object names."
+            f"Unknown object or command '{query}'; "
+            'use action="search" to find vendor object and command names.'
         )
+
     term = query.casefold()
+    type_hits = [name for name in types if term in name.casefold()]
+    cmd_hits = [name for name in cmds if term in name.casefold()]
+    type_cap = min(20, len(type_hits))
+    cmd_cap = min(20, len(cmd_hits))
+    if type_cap + cmd_cap < 40:
+        extra = 40 - (type_cap + cmd_cap)
+        if len(type_hits) > type_cap:
+            add_t = min(extra, len(type_hits) - type_cap)
+            type_cap += add_t
+            extra -= add_t
+        if extra and len(cmd_hits) > cmd_cap:
+            cmd_cap += min(extra, len(cmd_hits) - cmd_cap)
+
     seen: list[str] = []
     seen_set: set[str] = set()
-    for pool in (types, cmds):
-        for name in pool:
-            if term in name.casefold() and name not in seen_set:
-                seen.append(name)
-                seen_set.add(name)
-                if len(seen) == 40:
-                    break
-        if len(seen) == 40:
-            break
+    for name in type_hits[:type_cap] + cmd_hits[:cmd_cap]:
+        if name not in seen_set:
+            seen.append(name)
+            seen_set.add(name)
+    total_unique = len(set(type_hits) | set(cmd_hits))
     return {
         "matches": seen,
-        "kinds": {name: ("config_type" if name in types else "command") for name in seen},
+        "truncated": total_unique > len(seen),
+        "kinds": {
+            name: (
+                "config_type+command"
+                if (name in types and name in cmds)
+                else "config_type"
+                if name in types
+                else "command"
+            )
+            for name in seen
+        },
         "creatable_in_plan": {name: is_creatable_type(name) for name in seen if name in types},
         "performable_in_plan": {
             name: is_performable_command(name) for name in seen if name in cmds
@@ -227,21 +372,22 @@ def lookup(query: str, exact: bool) -> dict:
     }
 
 
+def _supports_list_string(field: str, spec: dict) -> bool:
+    return field.endswith("List") or "list" in spec.get("description", "").casefold()
+
+
 def _parse_numeric(kind: str, owner: str, field: str, raw: object) -> int | float:
     if isinstance(raw, bool):
         raise ValueError(f"{owner}.{field} expects numeric type {kind}, got boolean {raw!r}.")
     if isinstance(raw, str):
         text = raw.strip()
-        try:
-            num: int | float = (
-                int(text, 16)
-                if text.lower().startswith(("0x", "-0x"))
-                else float(text) if ("." in text or "e" in text or "E" in text) else int(text)
-            )
-        except ValueError as exc:
-            raise ValueError(
-                f"{owner}.{field} expects numeric type {kind}, got {raw!r}."
-            ) from exc
+        if not STRICT_NUM_RE.fullmatch(text):
+            raise ValueError(f"{owner}.{field} expects numeric type {kind}, got {raw!r}.")
+        num: int | float = (
+            int(text, 16)
+            if text.lower().startswith(("0x", "-0x"))
+            else float(text) if ("." in text or "e" in text or "E" in text) else int(text)
+        )
     elif isinstance(raw, (int, float)):
         num = raw
     else:
@@ -253,48 +399,135 @@ def _parse_numeric(kind: str, owner: str, field: str, raw: object) -> int | floa
     return int(num) if (kind in INT_TYPES and isinstance(num, float)) else num
 
 
-def _validate_value(
-    owner: str, field: str, spec: dict, value: object, *, allow_list: bool
-) -> None:
-    kind = spec.get("type", "")
+def _check_numeric_bounds(kind: str, owner: str, field: str, spec: dict, num: int | float) -> None:
+    lo = spec.get("min")
+    hi = spec.get("max")
+    if lo is None and hi is None and kind in INT_WIDTH_BOUNDS:
+        lo, hi = INT_WIDTH_BOUNDS[kind]
+    if lo is not None and num < lo:
+        raise ValueError(
+            f"{owner}.{field}={num} is below minimum {lo} (allowed range {lo}..{hi})."
+        )
+    if hi is not None and num > hi:
+        raise ValueError(
+            f"{owner}.{field}={num} exceeds maximum {hi} (allowed range {lo}..{hi})."
+        )
+
+
+def _validate_scalar_or_list(
+    owner: str,
+    field: str,
+    spec: dict,
+    value: object,
+    *,
+    allow_list: bool,
+) -> Scalar | list[Scalar]:
+    if isinstance(value, list):
+        if not allow_list or not value:
+            raise ValueError(f"{owner}.{field} expects a non-empty list of valid values.")
+        return [
+            _validate_scalar_or_list(owner, field, spec, item, allow_list=False)
+            for item in value
+        ]  # type: ignore[return-value]
+
+    kind = _effective_type(spec)
+    # Guard against catalog parser misalignments on Active/Name attributes.
+    if field == "Active":
+        kind = "bool"
+    elif field == "Name":
+        kind = "string"
+
+    if kind == "handle":
+        raise ValueError(
+            f"Parameter {owner}.{field} is a handle parameter and cannot be passed as a scalar "
+            "attribute; use relations/targets or perform refs instead."
+        )
     if kind == "bool":
         if isinstance(value, bool):
-            return
+            return value
         if isinstance(value, str) and value.upper() in {"TRUE", "FALSE"}:
-            return
+            return value.upper()
         raise ValueError(
             f"{owner}.{field} expects a boolean (True/False or 'TRUE'/'FALSE'), got {value!r}."
         )
     if kind == "enum":
         values = spec.get("values") or []
-        if not isinstance(value, str) or (values and value.upper() not in values):
-            raise ValueError(
-                f"{owner}.{field} must be one of {values}, got {value!r}."
-            )
-        return
+        if not isinstance(value, str):
+            raise ValueError(f"{owner}.{field} must be a string enum, got {value!r}.")
+        enum_map = {item.upper(): item for item in values}
+        if enum_map:
+            canonical = enum_map.get(value.upper())
+            if canonical is None:
+                raise ValueError(f"{owner}.{field} must be one of {values}, got {value!r}.")
+            return canonical
+        return value
     if kind in NUMERIC_TYPES:
-        if isinstance(value, list):
-            if not allow_list or not value:
-                raise ValueError(f"{owner}.{field} expects a non-empty numeric list.")
-            items: list[object] = value
-        elif isinstance(value, str):
-            items = value.split()
-            if not items:
+        if isinstance(value, str):
+            parts = value.split()
+            if not parts:
                 raise ValueError(f"{owner}.{field} expects a numeric value, got empty string.")
-        else:
-            items = [value]
-        for item in items:
-            num = _parse_numeric(kind, owner, field, item)
-            if "min" in spec and num < spec["min"]:
+            if len(parts) > 1:
+                if not _supports_list_string(field, spec):
+                    raise ValueError(
+                        f"{owner}.{field} expects a single numeric value, got {value!r}."
+                    )
+                normalized_parts = []
+                for part in parts:
+                    num = _parse_numeric(kind, owner, field, part)
+                    _check_numeric_bounds(kind, owner, field, spec, num)
+                    normalized_parts.append(str(num))
+                return " ".join(normalized_parts)
+            num = _parse_numeric(kind, owner, field, parts[0])
+            _check_numeric_bounds(kind, owner, field, spec, num)
+            return num
+        num = _parse_numeric(kind, owner, field, value)
+        _check_numeric_bounds(kind, owner, field, spec, num)
+        return num
+    if kind == "ip":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{owner}.{field} expects an IPv4 address string, got {value!r}.")
+        parts = value.split()
+        if len(parts) > 1 and not _supports_list_string(field, spec):
+            raise ValueError(f"{owner}.{field} expects a single IPv4 address, got {value!r}.")
+        for part in parts:
+            try:
+                IPv4Address(part)
+            except ValueError as exc:
                 raise ValueError(
-                    f"{owner}.{field}={num} is below minimum {spec['min']} "
-                    f"(allowed range {spec['min']}..{spec.get('max')})."
-                )
-            if "max" in spec and num > spec["max"]:
+                    f"{owner}.{field} expects a valid IPv4 address, got {part!r}."
+                ) from exc
+        return value
+    if kind == "ipv6":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{owner}.{field} expects an IPv6 address string, got {value!r}.")
+        parts = value.split()
+        if len(parts) > 1 and not _supports_list_string(field, spec):
+            raise ValueError(f"{owner}.{field} expects a single IPv6 address, got {value!r}.")
+        for part in parts:
+            try:
+                IPv6Address(part)
+            except ValueError as exc:
                 raise ValueError(
-                    f"{owner}.{field}={num} exceeds maximum {spec['max']} "
-                    f"(allowed range {spec.get('min')}..{spec['max']})."
+                    f"{owner}.{field} expects a valid IPv6 address, got {part!r}."
+                ) from exc
+        return value
+    if kind == "mac":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{owner}.{field} expects a MAC address string, got {value!r}.")
+        parts = value.split()
+        if len(parts) > 1 and not _supports_list_string(field, spec):
+            raise ValueError(f"{owner}.{field} expects a single MAC address, got {value!r}.")
+        for part in parts:
+            if not (MAC_COLON_RE.fullmatch(part) or MAC_DOT_RE.fullmatch(part)):
+                raise ValueError(
+                    f"{owner}.{field} expects a valid MAC address, got {part!r}."
                 )
+        return value
+    if isinstance(value, bool):
+        raise ValueError(f"{owner}.{field} expects {kind or 'string'}, got boolean {value!r}.")
+    if not isinstance(value, (str, int, float)):
+        raise ValueError(f"{owner}.{field} expects a scalar value, got {value!r}.")
+    return value
 
 
 def _validate_attributes_and_targets(
@@ -303,12 +536,16 @@ def _validate_attributes_and_targets(
     attributes: dict[str, Scalar],
     targets: dict[str, list[Ref]],
     aliases: dict[str, str],
-) -> None:
+) -> dict[str, Scalar]:
     writable = entry["writable"]
+    normalized: dict[str, Scalar] = {}
     for field, value in attributes.items():
         if field not in writable:
             raise ValueError(f"Unknown writable attribute {field!r} for {owner}.")
-        _validate_value(owner, field, writable[field], value, allow_list=False)
+        normalized[field] = _validate_scalar_or_list(
+            owner, field, writable[field], value, allow_list=False
+        )  # type: ignore[assignment]
+    target_rules = _relation_target_types()
     for relation, refs in targets.items():
         if relation not in entry["relations"] or not refs:
             raise ValueError(f"Unknown relation or empty target list in {owner}: {relation}")
@@ -318,7 +555,7 @@ def _validate_attributes_and_targets(
                     f"Unknown relation or target in {owner}: {relation} "
                     f"(unknown alias {ref!r}; define it in an earlier create or perform bind step)."
                 )
-        allowed_types = RELATION_TARGET_TYPES.get(relation)
+        allowed_types = target_rules.get(relation)
         if allowed_types is not None:
             for ref in refs:
                 if aliases[ref] != "*" and aliases[ref] not in allowed_types:
@@ -327,6 +564,7 @@ def _validate_attributes_and_targets(
                         f"Invalid target {ref} ({aliases[ref]}) for "
                         f"{owner}.{relation}. Expected: {expected}."
                     )
+    return normalized
 
 
 def _validate_steps(ports: list[str], steps: list[Step]) -> None:
@@ -357,7 +595,7 @@ def _validate_steps(ports: list[str], steps: list[Step]) -> None:
                     f"Invalid alias or parent for {step.name}: {step.parent} ({parent_type}) "
                     f"is not valid for {step.object_type}. Allowed parents: {entry['parents']}."
                 )
-            _validate_attributes_and_targets(
+            step.attributes = _validate_attributes_and_targets(
                 step.name, entry, step.attributes, step.targets, aliases
             )
             aliases[step.name] = step.object_type
@@ -373,7 +611,7 @@ def _validate_steps(ports: list[str], steps: list[Step]) -> None:
                     f"Cannot config {step.ref} ({ref_type}): config applies only to created "
                     "objects with a known catalog type, not ports, project, or bound handles."
                 )
-            _validate_attributes_and_targets(
+            step.attributes = _validate_attributes_and_targets(
                 step.ref, types[ref_type], step.attributes, step.targets, aliases
             )
         else:
@@ -382,6 +620,7 @@ def _validate_steps(ports: list[str], steps: list[Step]) -> None:
             entry = cmds[step.command]
             writable = entry["writable"]
             handle_args = set(entry["handle_args"])
+            normalized_args: dict[str, Scalar | list[Scalar]] = {}
             for field, value in step.args.items():
                 if field in handle_args:
                     raise ValueError(
@@ -392,7 +631,10 @@ def _validate_steps(ports: list[str], steps: list[Step]) -> None:
                     raise ValueError(
                         f"Unknown writable argument {field!r} for command {step.command}."
                     )
-                _validate_value(step.command, field, writable[field], value, allow_list=True)
+                normalized_args[field] = _validate_scalar_or_list(
+                    step.command, field, writable[field], value, allow_list=True
+                )
+            step.args = normalized_args
             for field, refs in step.refs.items():
                 if field not in writable:
                     raise ValueError(

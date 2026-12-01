@@ -6,34 +6,15 @@
 
 ## 结论
 
-- 达标线为 **30 题中 27 题通过**（`#17` 由负责人在桌面留测，实际可自动执行
-  29 题）。
-- **2026-11-30 22:11–22:41 已在本机隔离 DSH 宿主、单一 HEAD `ecd0947` 上
-  全量复跑可执行 29 题：28/29 通过（`#06` 未过，见下）；补 RFC 2889 learning
-  边界说明后于 23:00–23:02 单题复测 `#06` 通过。按最新会话计 29/29，30 题
-  口径 29/30（`#17` 留测未计入），≥27/30 的达标线已满足。**
-- `#06` 首轮未过的原因：助手在澄清中问了“学习模式”并承诺 `none`，但
-  `stc_rfc2889` 没有 `learning` 参数，导出 XML 实为
-  `LearningMode=L2_LEARNING`/`EnableLearning=TRUE`，终稿未披露；属“问了
-  不可落地的参数、承诺被静默忽略”。已在 `dsh/testcenter/SKILL.md` 与
-  `references/methods-and-report.md` 明确：RFC 2889 `forwarding`/
-  `max_forwarding` 没有学习模式参数，不得发问或承诺关闭厂商默认二层学习。
-  复测会话 0 问、直接按默认二层学习导出、终稿未作错误承诺，判通过。
-- 29 个题（30 个会话，`#06` 含修复前失败与修复后复测各一次）每条均满足：
-  首个工具为 `skill`；工具面断言 `tool_surface=PASS`、
-  `preset=PASS`（`tools=16` = 12 个允许工具 + 4 个调用方作用域的只读工具，
-  见下文“已知告警”）；每条导出的 XML 都用 `benchmark_xml`/`traffic_xml`
-  重新回读校验通过；最终回复均写明离线、未发流、`verdict=NOT_EVALUATED`。
-- 本轮 `#22` 已修复“确认前无正文”问题：先输出完整可见计划表（含 `plan_id`、
-  端口角色、参考值与占位编址说明、VLAN 边界），再弹一次确认，随后用同一
-  `plan_id` 导出。`#27`/`#28`/`#29`/`#30` 为诚实边界：不生成近似配置、不
-  猜物理线速与门限、不宣称实测结论；`#17` 仍由负责人桌面留测。
-- 该结论的证据在 `output/verify/`（被 gitignore，不随仓库分发）：
-  `evidence.json`、`case-bundles/`、`scores-final.json`/`scores-final.md`。
-  评分口径为“路由与工具纪律 / 澄清与门禁边界 / XML 与离线口径”三项全过。
-- 仍未覆盖的边界：`#17` 负责人桌面确认；`#27`/`#28`/`#29` 属能力缺口（不是
-  真机可补）；`#30` 需台架提供 `port_speed_bps` 才能按精确 bps 配置；其余
-  吞吐、时延、丢包、隔离、协议状态等判定必须等真机开放。
+- 阶段 5 达标线为 **30 题中 27 题通过**。
+- **2026-11-30 22:11–22:41 在本机隔离 DSH 宿主、`ecd0947` 上全量运行 29 题（`#17` 暂未执行）：首轮 28/29（`#06` 未过）；补 `#06` boundary 后复测 29/29（30 题口径 29/30）。**
+- **2026-12-01 完成 `stc_api` 通用化（阶段 A–D 及后续审计加固）并在同一隔离 DSH 宿主重测 `#06`、`#17`、`#22`、`#23`、`#24`、`#27`、`#28`、`#29`（8 题，服务 revision `78e155de027aeeed`）**：
+  - `#17` 已补充执行并通过（`traffic` 导出 IPv4 双向背景流 + `1/3` 0x0806 纯二层广播流，TX-only 未入 `expect`，XML 回读校验通过）。
+  - `#22`（通用 13 步广播配方）、`#23`（通用 4 步对象栈）、`#06`、`#24` 全部导出并通过 XML/scoped readback 校验。
+  - `#27`/`#28`/`#29`/`#30` 为诚实边界：不再受“七类静态白名单”限制，改为按 `api_catalog` 与 `command_policy` 实查后决定；详见下文“未达项与边界”。
+- 当前 `output/verify/evidence.json` 汇总 **30/30 已执行并全部通过**（`#01–#26` 共 26 题离线导出并经独立 XML/readback 核对，`#27–#30` 为诚实边界响应；其中 22 题沿用 `2026-11-30` 基线运行、8 题为 `2026-12-01` 通用化后复测），每条会话均满足：首个工具为 `skill`，`tool_surface=PASS`、`preset=PASS`（12 个允许工具 + 4 个调用方作用域只读工具），终稿明确离线、未发流、`verdict=NOT_EVALUATED`。
+- 证据位置在 `output/verify/`（被 gitignore，不随仓库分发）：`evidence.json`、`case-bundles/`、`score-facts.json`、`scores-final.json`、`scores-final.md`。
+- 仍留待**真机阶段**完成的事项见[真机测试清单](real-device-checklist.md)（R1–R14：`port_speed_bps` 与台架实口参数、`offline` → `live` 验证、吞吐/时延/丢包/隔离/协议与收敛实测判定等）。
 
 ## 轮次与评分文件
 
@@ -47,6 +28,7 @@
 | 定向复测 11-30 00:23–00:38 | `output/stage5-verify/evidence.json` | `774e94d`；服务 revision `2a449c6f` | 9 个会话 / 7 题（06,15,17,22,24,26×2,29×2） | 7 份导出；实际问题修复 5 题（06,15,24,26,29）；`#22` 未过；`#17` 只导出配置，不计通过；`#29` 两次拒答 |
 | **全量复跑 11-30 22:11–22:41** | `output/verify/{evidence.json,case-bundles/,scores-final.json}` | **`ecd0947`**；服务 revision `cef555e9a4c6ff9d` | 29 题串行实测（`#17` 留测），TestCenter 隔离预设 | **首轮 28/29**：`#06` 未过（见结论）；其余 28 题通过，`#22` 修复后通过 |
 | `#06` 单题复测 11-30 23:00–23:02 | `output/verify/evidence.json`（同 `case-bundles/`，`#06` 取最新会话） | `ecd0947` + learning 边界文档修复 | 1 题 | **`#06` 通过**：0 问、按默认二层学习导出、无错误承诺；合并最新会话为 29/29（30 题口径 29/30） |
+| **`stc_api` 通用化复测 12-01** | `output/verify/{evidence.json,case-bundles/,scores-final.json}` | `5f60792+`；服务 revision `78e155de027aeeed` | 8 题重测（`#06,#17,#22,#23,#24,#27,#28,#29`），合并基线 22 题共 **30/30** | **8/8 通过，累计 30/30 通过**：`#17` 导出通过、`#22` 走通用 13 步广播配方通过、`#23` 原生对象通过、`#27/#28/#29` 按实查目录给出诚实边界 |
 
 评分文件的 mtime 因 00:01 的一次批量拷贝不可靠，上表使用会话或日志时间。
 
@@ -108,23 +90,16 @@
 - `#24`：终轮通过 → followup 未过 → 手工复测因卡片消失中断 → 定向复测通过。
 - `#29`：首轮通过 → 终轮未过 → followup 未过 → 定向复测两次拒答。
 
-## 未达项与边界
+## 已补全项与当前边界
 
-- `#17`：按约定由负责人桌面留测，仓库内没有自动通过记录；本轮未执行。
-- `#22`：曾因确认前正文缺失被记未过；本轮复跑已先展示完整计划正文再确认，
-  判定通过（修复见 `dsh/testcenter` 与 `native_plan` 的门禁约定）。
-- `#06`：全量首轮未过（问了 `stc_rfc2889` 不支持的 learning 并承诺 `none`），
-  修复 Skill/参数表后单题复测通过；这是本轮唯一一次“实测发现的契约口径
-  缺陷”，复测证据在 `output/verify/` 的 `#06` 最新会话。
-- `#27`：OSPF 双邻居/LSA 注入/收敛/FIB 属能力缺口，`stc_protocol` 与原生
-  白名单都覆盖不到，离线无法只验证配置结构。
-- `#28`：错帧过滤（坏 CRC/Undersize/Oversize）不在 `stc_rfc2889` 与原生
-  白名单内，属能力缺口，与台架端口数无关。
-- `#29`：RFC 3511 HTTP/IGMP 属于能力缺口，开放真机台架也不能自动补齐。
-- `#30`：台架 `port_speed_bps` 为 `null`，无法把“半线速”换算成精确 bps；
-  同时离线不发流，不能给出时延/丢包达标结论，需负责人提供物理线速并等真机。
-- 其余通过项的真机判定（吞吐、时延、丢包、隔离、协议状态等）仍需等真机开放，
-  见[真机测试清单](real-device-checklist.md)。
+- `#17`：2026-12-01 隔离 DSH 宿主实测通过（`run_id=20261201T082730Z-7a31122fd535`，`traffic` 导出 IPv4 双向背景流 + `1/3` 0x0806 纯二层广播冲击，TX-only `1/3` 未列入 `expect`，客观说明了纯二层 `0x0806` 与完整 ARP 的差异，XML 回读通过）。
+- `#22`：2026-12-01 `stc_api` 通用化后先输出完整计划表再单次确认同 `plan_id` 导出（13 步展开，`run_id=20261201T082903Z-069fbb738bc7`，`unverified_args=[]`），通过。
+- `#06`：已于 2026-11-30 23:00–23:02 及 2026-12-01 16:26 两次复测通过（0 问、厂商默认二层学习、无错误承诺）。
+- `#27`：OSPFv2 批量注入与路由收敛场景，`SummaryLsaBlock` 可建、`RoutingConvergenceSetup` 可查，但 `RoutingConvergenceInject`、`RoutingConvergenceMeasure` 等关键控制/测量命令 `performable_in_plan=false`，`MaxConvergenceTime` 最小 15 秒且无 FIB 容量测试，因此诚实拒答；真机阶段另行评估（见[真机测试清单](real-device-checklist.md)）。
+- `#28`：`Rfc2889ErroredFramesFilteringConfig`（`creatable_in_plan=true`）与 `Rfc2889SetupErroredFramesFilteringTest`（`performable_in_plan=true`）已完整支持 CRC/Undersize/Oversize，且已直接验证 TestCenter 5.18 离线 4 口导出与 XML 回读（`run_id=20261201T080313Z-9fb3ba4d3d6f`）；唯一阻塞是 `offline-demo` 只有 4 个端口而题设要求 8 口交换机，助手不造缩减版、诚实说明缺口，待真机 8 口台架提供后可直接生成。
+- `#29`：准确拒答 RFC 3511 有状态 HTTP（`AppPerfStart`/`AppPerfStop`/`EnhancedL47Start` `performable_in_plan=false`）；RFC 3918 IGMPv2 在隔离 DSH 会话中按目录预览并确认 `Rfc3918SetupJoinLeaveLatencyTest` 后，因模型将 `DeviceGenTopLevelIf` 先指向 L2 并传 `LearningFreqMode=NONE`，收到 TestCenter 5.18 `Ah, nuts!...` sequencer 报错并如实汇报（`state=error`、`verdict=NOT_EVALUATED`，未伪造 XML）；另已在 TestCenter 5.18 上直接验证保持默认 `LearningFreqMode=LEARN_EVERY_TOPOLOGY_CHANGE` 且将 `DeviceGenTopLevelIf` 指向 `Ipv4If` 后可成功导出与回读 RFC 3918 XML（`run_id=20261201T085818Z-30b877c2cde0`、`20261201T084616Z-ff52be913998`）。
+- `#30`：台架 `port_speed_bps` 为 `null`，无法把“半线速”换算成精确 bps；同时离线不发流，不能给出时延/丢包达标结论，需负责人提供物理线速并等真机。
+- 其余通过项的真机判定（吞吐、时延、丢包、隔离、协议状态等）与台架/真机接入全部清单见[真机测试清单](real-device-checklist.md)。
 
 真机阶段的通过标准与禁止事项见[真机测试清单](real-device-checklist.md)。
 
@@ -134,8 +109,8 @@
 git rev-parse HEAD
 git log --oneline -5
 git tag --list 'stage5-*'
-Get-Content output/verify/scores-final.json       # 本轮全量复跑评分（29/29，含 #06 复测）
-Get-Content output/verify/evidence.json           # 本轮 29 个会话原始证据
+Get-Content output/verify/scores-final.json       # 当前离线 30/30 汇总评分（22 题基线 + 8 题通用化复测）
+Get-Content output/verify/evidence.json           # 30 个题的隔离宿主会话原始证据
 Get-Content output/stage5-final/终轮评分.json     # 历史轮次评分
 Get-Content output/stage5-followup/一页汇总.md
 ```

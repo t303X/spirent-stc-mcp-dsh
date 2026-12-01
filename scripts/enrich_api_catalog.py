@@ -10,6 +10,12 @@ NUMERIC_TYPES = frozenset(
     {"u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "double", "float"}
 )
 FILE_ARG_TYPES = frozenset({"inputFilePath", "outputFilePath"})
+POLLUTED_PREFIXES = (
+    "Whether this object will be active",
+    "A user-defined name for this object.",
+)
+CONCAT_ATTR_RE = re.compile(r"\s+[A-Z][A-Za-z0-9_]+\s+-\s+")
+TYPE_FALLBACK_RE = re.compile(r"\bType\s+(handle|inputFilePath|outputFilePath)\b")
 RANGE_RE = re.compile(
     r"Range:\s*(-?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))"
     r"\s*-\s*(-?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))"
@@ -28,6 +34,14 @@ def _dump_compact(data: dict) -> bytes:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def _effective_type(attr: dict) -> str:
+    kind = attr.get("type", "")
+    if kind:
+        return kind
+    match = TYPE_FALLBACK_RE.search(attr.get("description", ""))
+    return match.group(1) if match else ""
+
+
 def enrich_catalog(path: Path) -> bool:
     """Verify byte-exact JSON roundtrip, then add min/max, handle_args, and file_args."""
     original = path.read_bytes()
@@ -38,19 +52,26 @@ def enrich_catalog(path: Path) -> bool:
     for group in ("commands", "config_types"):
         for entry in data[group]:
             for attr in entry["writable"].values():
-                if attr.get("type") in NUMERIC_TYPES:
-                    match = RANGE_RE.search(attr.get("description", ""))
-                    if match:
-                        attr["min"] = _parse_bound(match.group(1))
-                        attr["max"] = _parse_bound(match.group(2))
+                attr.pop("min", None)
+                attr.pop("max", None)
+                if attr.get("type") not in NUMERIC_TYPES:
+                    continue
+                desc = attr.get("description", "")
+                if desc.startswith(POLLUTED_PREFIXES):
+                    continue
+                primary = CONCAT_ATTR_RE.split(desc, maxsplit=1)[0]
+                match = RANGE_RE.search(primary)
+                if match:
+                    attr["min"] = _parse_bound(match.group(1))
+                    attr["max"] = _parse_bound(match.group(2))
 
     for cmd in data["commands"]:
         writable = cmd["writable"]
         cmd["handle_args"] = sorted(
-            name for name, attr in writable.items() if attr.get("type") == "handle"
+            name for name, attr in writable.items() if _effective_type(attr) == "handle"
         )
         cmd["file_args"] = sorted(
-            name for name, attr in writable.items() if attr.get("type") in FILE_ARG_TYPES
+            name for name, attr in writable.items() if _effective_type(attr) in FILE_ARG_TYPES
         )
 
     updated = _dump_compact(data)

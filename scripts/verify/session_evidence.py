@@ -139,7 +139,7 @@ def receipt(message, name, prompts):
     if isinstance(payload, dict):
         fields = (
             "run_id", "xml", "directory", "state", "mode", "method", "verdict",
-            "params", "error", "message", "code", "status", "retry_after",
+            "params", "sanity", "error", "message", "code", "status", "retry_after",
             "plan_id", "expires_at", "lab", "parameters", "steps",
         )
         result.update(redact({key: payload[key] for key in fields if key in payload}))

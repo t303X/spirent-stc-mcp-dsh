@@ -1,9 +1,10 @@
 # 变更记录
 
-## 2026-12-01 · `stc_api` 通用化（阶段 A–D）
+## 2026-12-01 · `stc_api` 通用化（阶段 A–D）及审核加固与 `#17` 补测
 
-- 补充 `capabilities/api_catalog.json` 数值范围与命令参数索引并拆分 `config_types`/`commands`，以 `capabilities/command_policy.json` 替换 7 类静态白名单。
-- `stc_api` 原生计划支持 `create`/`config`/`perform` 通用步骤与 `check_objects_export` 通用回读；RFC 2889 广播改为 Python 配方展开，移除 `native.tcl` 特例分支。
+- 清洗并补充 `capabilities/api_catalog.json`（修复 39 处拼接属性边界、补全 `handle`/`inputFilePath`/`outputFilePath` 类型，拆分 `config_types`/`commands`）；将 `capabilities/command_policy.json` 从纯黑名单收紧为显式 `allow_patterns`/`allow_exact` + 危险命令/文件路径拦截。
+- `stc_api` 原生计划支持 `create`/`config`/`perform` 通用步骤、`DeviceGen` bind `ReturnList` Scoped XML 回读、`config` 覆盖先验属性值与 `Rfc2889ErroredFramesFilteringConfig` 验证；RFC 2889 广播改为 Python 配方展开并移除 `native.tcl` 特例分支。
+- 修复 `scripts/verify/run_verify.cjs` 多确认卡顺序追踪与超时窗口，新增 `scripts/package_delivery.py` 纯净交付打包脚本；在隔离 DSH 上完成 `#06`、`#17`、`#22`、`#23`、`#24`、`#27`、`#28`、`#29` 复测并汇总为 30/30 通过（`docs/stage5-acceptance.md`、`docs/real-device-checklist.md`、`README.md` 同步更新）。
 
 ## 2026-11-30（深夜）· #06 RFC 2889 learning 边界修复与复测
 

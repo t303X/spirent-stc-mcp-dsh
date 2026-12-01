@@ -6,7 +6,7 @@ from decimal import Decimal
 from ipaddress import ip_address
 from pathlib import Path
 
-from .benchmark_xml import verify, xml_root
+from .benchmark_xml import number_fields, number_list, verify, xml_root
 
 _STREAM_LOAD_FIELDS = {"Load", "LoadUnit", "BurstSize", "InterFrameGap", "StartDelay", "Priority"}
 _NUMERIC_TYPES = {"double", "float", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64"}
@@ -26,8 +26,12 @@ def _semantic_value(field: str, kind: str, value):
         return [part.replace(":", "").replace(".", "").replace("-", "").lower()
                 for part in text.split()]
     if kind in _NUMERIC_TYPES:
-        return [Decimal(int(part, 16)) if part.lower().startswith("0x") else Decimal(part)
-                for part in text.split()]
+        return [
+            Decimal(int(part, 16))
+            if part.lower().startswith(("0x", "-0x"))
+            else Decimal(part)
+            for part in text.split()
+        ]
     if field == "FrameConfig" and text.strip():
         return ET.canonicalize(text, strip_text=True)
     return text
@@ -38,18 +42,37 @@ def verified_scope() -> list[str]:
     return ["ports", "native_objects", "relations_and_attributes"]
 
 
+def _resolve_target_ids(
+    target_alias: str,
+    aliases: dict[str, ET.Element],
+    bound_aliases: dict[str, list[ET.Element]],
+    consumed_aliases: set[str],
+    label: str,
+) -> list[str]:
+    if target_alias in consumed_aliases:
+        raise ValueError(f"Target alias {target_alias!r} in {label} was consumed")
+    if target_alias in aliases:
+        return [aliases[target_alias].attrib["id"]]
+    if target_alias in bound_aliases:
+        return [elem.attrib["id"] for elem in bound_aliases[target_alias]]
+    raise ValueError(f"Unknown target alias {target_alias!r} in {label}")
+
+
 def _verify_object_state(
     alias: str,
     obj: ET.Element,
-    step: dict,
+    attributes: dict,
+    targets: dict[str, list[str]],
     aliases: dict[str, ET.Element],
+    bound_aliases: dict[str, list[ET.Element]],
+    consumed_aliases: set[str],
     objects: dict[str, ET.Element],
     relations: dict[tuple[str, str], set[str]],
     types: dict[str, dict],
 ) -> None:
     object_id = obj.attrib["id"]
     writable = types[obj.tag]["writable"]
-    for field, expected in step.get("attributes", {}).items():
+    for field, expected in attributes.items():
         owner = obj
         if (obj.tag == "StreamBlock" and field in _STREAM_LOAD_FIELDS
                 and field not in obj.attrib):
@@ -60,17 +83,86 @@ def _verify_object_state(
         persisted = "LocalActive" if field == "Active" else field
         if persisted not in owner.attrib:
             raise ValueError(f"{alias}.{field} is missing from the XML export")
-        kind = writable[field]["type"]
+        kind = (
+            "bool"
+            if field == "Active"
+            else "string"
+            if field == "Name"
+            else writable[field]["type"]
+        )
         verify(_semantic_value(field, kind, owner.attrib[persisted]),
                _semantic_value(field, kind, expected), f"{alias}.{field}")
 
-    for relation, targets in step.get("targets", {}).items():
-        expected_ids = {aliases[target].attrib["id"] for target in targets}
+    for relation, target_refs in targets.items():
+        expected_ids: set[str] = set()
+        for target in target_refs:
+            expected_ids.update(
+                _resolve_target_ids(
+                    target, aliases, bound_aliases, consumed_aliases, f"{alias}.{relation}"
+                )
+            )
         verify(relations[object_id, relation], expected_ids, f"{alias}.{relation} target IDs")
 
 
+def _verify_errored_filtering_args(
+    root: ET.Element, args: dict, unverified: list[str]
+) -> None:
+    project = root.find("Project")
+    config = None if project is None else project.find("Rfc2889ErroredFramesFilteringConfig")
+    if config is None:
+        for key in args:
+            unverified.append(f"Rfc2889SetupErroredFramesFilteringTest.{key}")
+        return
+    verified_keys: set[str] = set()
+    for arg_name in ("EnableCrc", "EnableUndersize", "EnableOversize", "DurationMode"):
+        if arg_name in args:
+            arg_kind = "bool" if arg_name.startswith("Enable") else "enum"
+            verify(
+                _semantic_value(arg_name, arg_kind, config.attrib.get(arg_name, "")),
+                _semantic_value(arg_name, arg_kind, args[arg_name]),
+                f"Rfc2889ErroredFramesFilteringConfig.{arg_name}",
+            )
+            verified_keys.add(arg_name)
+    if "Duration" in args:
+        number_fields(config, {"DurationSeconds": args["Duration"]})
+        verified_keys.add("Duration")
+    if "LoadList" in args:
+        verify(
+            config.attrib.get("LoadType"),
+            "CUSTOM",
+            "Rfc2889ErroredFramesFilteringConfig.LoadType",
+        )
+        number_list(config, "CustomLoadList", list(args["LoadList"]))
+        verified_keys.add("LoadList")
+    for key in args:
+        if key not in verified_keys:
+            unverified.append(f"Rfc2889SetupErroredFramesFilteringTest.{key}")
+
+
+def _parse_scoped_element(
+    scoped_path: Path, objects: dict[str, ET.Element], label: str
+) -> ET.Element:
+    try:
+        scoped = xml_root(scoped_path)
+    except (ET.ParseError, OSError, LookupError, ValueError) as exc:
+        raise ValueError(f"Cannot parse {label} {scoped_path.name}: {exc}") from exc
+    object_id = scoped.get("id")
+    if not object_id:
+        raise ValueError(
+            f"{label} {scoped_path.name} has no root id (root <{scoped.tag}>); "
+            "SaveAsXml -Scope must export the object itself"
+        )
+    obj = objects.get(object_id)
+    if obj is None:
+        raise ValueError(
+            f"{label} {scoped_path.name} references missing ID {object_id!r}"
+        )
+    verify(obj.tag, scoped.tag, f"{scoped_path.name} object type")
+    return obj
+
+
 def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> dict:
-    """Resolve created aliases by scoped vendor export IDs and check the published graph."""
+    """Resolve created/bound aliases by scoped vendor export IDs and check the published graph."""
     from .native_plan import config_types
 
     root = xml_root(xml_path)
@@ -81,10 +173,13 @@ def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> di
              for port in project.findall("Port")}
     verify(set(ports), set(params["ports"]), "native objects port locations")
     verify(len(project.findall("Port")), len(ports), "native objects port count")
-    aliases = {"project": project, **{f"port{i}": ports[location]
-                                    for i, location in enumerate(params["ports"], 1)}}
-    objects = {}
-    relations = defaultdict(set)
+    aliases: dict[str, ET.Element] = {
+        "project": project,
+        **{f"port{i}": ports[location] for i, location in enumerate(params["ports"], 1)},
+    }
+    bound_aliases: dict[str, list[ET.Element]] = {}
+    objects: dict[str, ET.Element] = {}
+    relations: dict[tuple[str, str], set[str]] = defaultdict(set)
     parents = {child: parent for parent in root.iter() for child in parent}
     for node in root.iter():
         object_id = node.get("id")
@@ -102,8 +197,10 @@ def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> di
 
     types = config_types()
     consumed_aliases: list[str] = []
+    consumed_set: set[str] = set()
     created_by_perform: dict[str, list[str]] = {}
     unverified_args: list[str] = []
+    effective_state: dict[str, dict] = {}
 
     for index, step in enumerate(params["steps"], 1):
         op = step.get("op", "create")
@@ -111,6 +208,7 @@ def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> di
             alias = step["name"]
             if (readback_dir / f"{index}.consumed").is_file():
                 consumed_aliases.append(alias)
+                consumed_set.add(alias)
                 continue
             scoped_path = readback_dir / f"{index}.xml"
             if not scoped_path.is_file():
@@ -136,17 +234,30 @@ def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> di
                 raise ValueError(f"Missing or duplicate XML object for alias {alias}")
             verify(obj.tag, step["object_type"], f"{alias} object type")
             parent_alias = step.get("parent", "project")
-            parent_id = aliases[parent_alias].attrib["id"]
-            verify(parents[obj].attrib["id"], parent_id, f"{alias} parent ID")
+            parent_ids = _resolve_target_ids(
+                parent_alias, aliases, bound_aliases, consumed_set, f"{alias} parent"
+            )
+            if len(parent_ids) != 1:
+                raise ValueError(
+                    f"Parent alias {parent_alias!r} for {alias} resolved to "
+                    f"{len(parent_ids)} objects"
+                )
+            verify(parents[obj].attrib["id"], parent_ids[0], f"{alias} parent ID")
             aliases[alias] = obj
-            _verify_object_state(alias, obj, step, aliases, objects, relations, types)
+            effective_state[alias] = {
+                "obj": obj,
+                "attributes": dict(step.get("attributes", {})),
+                "targets": {k: list(v) for k, v in step.get("targets", {}).items()},
+            }
         elif op == "config":
             alias = step["ref"]
-            if alias in consumed_aliases or alias not in aliases:
+            if alias in consumed_set:
+                continue
+            if alias not in effective_state:
                 raise ValueError(f"Cannot verify config step for unavailable alias {alias!r}")
-            _verify_object_state(
-                alias, aliases[alias], step, aliases, objects, relations, types
-            )
+            effective_state[alias]["attributes"].update(step.get("attributes", {}))
+            for relation, refs in step.get("targets", {}).items():
+                effective_state[alias]["targets"][relation] = list(refs)
         elif op == "perform":
             cmd = step["command"]
             perform_files = sorted(
@@ -155,31 +266,50 @@ def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> di
             )
             tags: list[str] = []
             for scoped_path in perform_files:
-                try:
-                    scoped = xml_root(scoped_path)
-                except (ET.ParseError, OSError, LookupError, ValueError) as exc:
-                    raise ValueError(
-                        f"Cannot parse perform readback {scoped_path.name} for {cmd}: {exc}"
-                    ) from exc
-                object_id = scoped.get("id")
-                if not object_id or object_id not in objects:
-                    raise ValueError(
-                        f"Perform readback {scoped_path.name} for {cmd} references missing ID "
-                        f"{object_id!r}"
-                    )
-                verify(objects[object_id].tag, scoped.tag, f"{scoped_path.name} object type")
-                tags.append(scoped.tag)
+                obj = _parse_scoped_element(
+                    scoped_path, objects, f"Perform readback for {cmd}"
+                )
+                tags.append(obj.tag)
             if tags:
                 created_by_perform[str(index)] = sorted(tags)
-            for key in step.get("args", {}):
-                unverified_args.append(f"{cmd}.{key}")
+            if bind := step.get("bind"):
+                bind_files = sorted(
+                    readback_dir.glob(f"bind-{index}-*.xml"),
+                    key=lambda path: int(path.stem.rsplit("-", 1)[1]),
+                )
+                bound_objs = [
+                    _parse_scoped_element(p, objects, f"Bind readback for {cmd} ({bind})")
+                    for p in bind_files
+                ]
+                if not bound_objs:
+                    raise ValueError(f"Missing bind readback for {cmd} alias {bind!r}")
+                bound_aliases[bind] = bound_objs
+            if cmd == "Rfc2889SetupErroredFramesFilteringTest":
+                _verify_errored_filtering_args(root, step.get("args", {}), unverified_args)
+            else:
+                for key in step.get("args", {}):
+                    unverified_args.append(f"{cmd}.{key}")
             for key in step.get("refs", {}):
                 unverified_args.append(f"{cmd}.{key}")
         else:
             raise ValueError(f"Unsupported native step op {op!r}")
 
+    for alias, state in effective_state.items():
+        _verify_object_state(
+            alias,
+            state["obj"],
+            state["attributes"],
+            state["targets"],
+            aliases,
+            bound_aliases,
+            consumed_set,
+            objects,
+            relations,
+            types,
+        )
+
     return {
         "consumed_aliases": consumed_aliases,
         "created_by_perform": created_by_perform,
-        "unverified_args": unverified_args,
+        "unverified_args": list(dict.fromkeys(unverified_args)),
     }

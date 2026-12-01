@@ -18,7 +18,8 @@ proc stage2_open {chassis locations} {
 }
 proc stage2_save {xml} {
     set receipt [stc::perform SaveAsXml -Config system1 -FileName $xml -SaveDefault true]
-    if {[dict get $receipt -State] ne "COMPLETED" || ![file isfile $xml] || [file size $xml] == 0} {
+    if {![dict exists $receipt -State] || [dict get $receipt -State] ne "COMPLETED"
+        || ![file isfile $xml] || [file size $xml] == 0} {
         error "SaveAsXml did not complete: $receipt"
     }
     return $receipt

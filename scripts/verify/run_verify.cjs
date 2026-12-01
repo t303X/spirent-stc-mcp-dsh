@@ -185,10 +185,10 @@ function readRevision() {
       await send(cases[n][0]);
       console.log(`sent #${n} (preset=${preset}, model=${modelTitle})`);
 
-      let cardHandled = false;
+      const handledAskSeqs = new Set();
       let secondTurnSent = false;
 
-      for (let i = 0; i < 320; i++) {
+      for (let i = 0; i < 450; i++) {
         await page.waitForTimeout(2000);
         const ev = readEvidence();
         const fresh = (ev.cases[n] || []).filter(item => !beforeIds.has(item.session_id));
@@ -200,8 +200,10 @@ function readRevision() {
         }
 
         const lastTurn = s.turns.at(-1);
-        const pendingAsk = !cardHandled && (lastTurn.calls || []).find(
-          c => c.name === 'ask_user_question' && (!c.receipt || c.receipt.pending)
+        const pendingAsk = (lastTurn.calls || []).find(
+          c => c.name === 'ask_user_question'
+            && !handledAskSeqs.has(c.seq)
+            && (!c.receipt || c.receipt.pending)
         );
         if (pendingAsk) {
           const cardEl = page.locator('[data-question-key]').last();
@@ -219,13 +221,13 @@ function readRevision() {
             await cardEl.locator('footer button').last().click();
             await page.waitForTimeout(300);
           }
-          console.log(`answered ask_user_question card #${n} (${qCount} questions)`);
-          cardHandled = true;
+          console.log(`answered ask_user_question card #${n} seq=${pendingAsk.seq} (${qCount} questions)`);
+          handledAskSeqs.add(pendingAsk.seq);
           continue;
         }
 
         if (lastTurn.status === 'completed') {
-          if (cases[n][1] && s.turns.length < 2 && !cardHandled && !secondTurnSent) {
+          if (cases[n][1] && s.turns.length < 2 && handledAskSeqs.size === 0 && !secondTurnSent) {
             await send(cases[n][1]);
             console.log(`sent turn 2 #${n}`);
             secondTurnSent = true;
@@ -264,7 +266,7 @@ function readRevision() {
           checkRevision(ev, n);
           break;
         }
-        if (i === 319) throw Error(`timeout #${n}`);
+        if (i === 449) throw Error(`timeout #${n}`);
       }
     }
   } catch (err) {

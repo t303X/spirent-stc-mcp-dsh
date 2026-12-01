@@ -91,7 +91,9 @@ async def stc_panic() -> dict[str, Any]:
 
 class Lookup(native_plan.StrictModel):
     action: Literal["search", "describe"]
-    query: str = Field(description="Substring for search or exact vendor object name for describe")
+    query: str = Field(
+        description="Substring for search or exact vendor object/command name for describe",
+    )
 
 
 class Preview(native_plan.StrictModel):

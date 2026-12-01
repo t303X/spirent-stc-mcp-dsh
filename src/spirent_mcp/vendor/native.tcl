@@ -6,6 +6,14 @@ proc stage2_native_handles {aliases refs} {
     return $out
 }
 
+proc stage2_native_save_scoped {handle path label} {
+    set receipt [stc::perform SaveAsXml -Config $handle -FileName $path -SaveDefault true]
+    if {![dict exists $receipt -State] || [dict get $receipt -State] ne "COMPLETED"
+        || ![file isfile $path] || [file size $path] == 0} {
+        error "SaveAsXml did not complete for ${label}: $receipt"
+    }
+}
+
 proc stage2_native {params ports {readback_dir {}}} {
     if {![dict exists $params steps]} {
         error "Native plan has no steps"
@@ -16,6 +24,7 @@ proc stage2_native {params ports {readback_dir {}}} {
     foreach port $ports {dict set aliases port[incr index] $port}
     set createdSteps {}
     set performCreated {}
+    set boundSteps {}
     set stepIndex 0
     foreach step [dict get $params steps] {
         incr stepIndex
@@ -32,9 +41,13 @@ proc stage2_native {params ports {readback_dir {}}} {
                     }
                 }
                 set parentAlias [expr {[dict exists $step parent] ? [dict get $step parent] : "project"}]
-                set h [stc::create [dict get $step object_type] \
-                    -under [dict get $aliases $parentAlias] {*}$args]
+                set parentHandles [dict get $aliases $parentAlias]
                 set alias [dict get $step name]
+                if {[llength $parentHandles] != 1} {
+                    error "Cannot create $alias under multi-handle parent $parentAlias ($parentHandles)"
+                }
+                set h [stc::create [dict get $step object_type] \
+                    -under [lindex $parentHandles 0] {*}$args]
                 dict set aliases $alias $h
                 lappend createdSteps [list $stepIndex $alias]
             }
@@ -62,6 +75,11 @@ proc stage2_native {params ports {readback_dir {}}} {
                         lappend args -$key [stage2_native_handles $aliases $refs]
                     }
                 }
+                set seqBefore 0
+                set seq0 [stc::get system1 -children-Sequencer]
+                if {[llength $seq0] == 1} {
+                    set seqBefore [llength [stc::get $seq0 -CommandList]]
+                }
                 set before [stc::get $project -children]
                 set r [stc::perform $cmd {*}$args]
                 if {![dict exists $r -State] || [dict get $r -State] ne "COMPLETED"} {
@@ -69,7 +87,7 @@ proc stage2_native {params ports {readback_dir {}}} {
                 }
                 if {[regexp {Setup\w*Test$} $cmd]} {
                     set sequencer [stc::get system1 -children-Sequencer]
-                    if {[llength $sequencer] != 1 || ![llength [stc::get $sequencer -CommandList]]} {
+                    if {[llength $sequencer] != 1 || [llength [stc::get $sequencer -CommandList]] <= $seqBefore} {
                         error "$cmd sequencer setup incomplete: $r"
                     }
                 }
@@ -77,7 +95,10 @@ proc stage2_native {params ports {readback_dir {}}} {
                     if {![dict exists $r -ReturnList] || ![llength [dict get $r -ReturnList]]} {
                         error "$cmd did not return ReturnList for bind"
                     }
-                    dict set aliases [dict get $step bind] [dict get $r -ReturnList]
+                    set bindAlias [dict get $step bind]
+                    set boundHandles [dict get $r -ReturnList]
+                    dict set aliases $bindAlias $boundHandles
+                    lappend boundSteps [list $stepIndex $bindAlias $boundHandles]
                 }
                 set after [stc::get $project -children]
                 set added {}
@@ -94,26 +115,28 @@ proc stage2_native {params ports {readback_dir {}}} {
         foreach item $createdSteps {
             lassign $item idx alias
             set h [dict get $aliases $alias]
-            if {[catch {stc::get $h -Name}]} {
+            if {[catch {stc::get $h -Parent}]} {
                 close [open [file join $readback_dir "${idx}.consumed"] w]
             } else {
-                set xml [file join $readback_dir "${idx}.xml"]
-                set receipt [stc::perform SaveAsXml -Config $h -FileName $xml -SaveDefault true]
-                if {[dict get $receipt -State] ne "COMPLETED" || ![file isfile $xml] || [file size $xml] == 0} {
-                    error "SaveAsXml did not complete for $alias: $receipt"
-                }
+                stage2_native_save_scoped $h [file join $readback_dir "${idx}.xml"] $alias
             }
         }
         foreach item $performCreated {
             lassign $item idx added
             set k 0
             foreach h $added {
+                if {[catch {stc::get $h -Parent}]} {continue}
                 incr k
-                set xml [file join $readback_dir "perform-${idx}-${k}.xml"]
-                set receipt [stc::perform SaveAsXml -Config $h -FileName $xml -SaveDefault true]
-                if {[dict get $receipt -State] ne "COMPLETED" || ![file isfile $xml] || [file size $xml] == 0} {
-                    error "SaveAsXml did not complete for perform step $idx ($h): $receipt"
-                }
+                stage2_native_save_scoped $h [file join $readback_dir "perform-${idx}-${k}.xml"] "perform step $idx ($h)"
+            }
+        }
+        foreach item $boundSteps {
+            lassign $item idx bindAlias boundHandles
+            set k 0
+            foreach h $boundHandles {
+                if {[catch {stc::get $h -Parent}]} {continue}
+                incr k
+                stage2_native_save_scoped $h [file join $readback_dir "bind-${idx}-${k}.xml"] "bind $bindAlias ($h)"
             }
         }
     }

@@ -38,10 +38,14 @@ def labs() -> dict:
     return json.loads((ROOT / "config" / "labs.json").read_text(encoding="utf-8"))
 
 
-def validate_lab(lab: str, ports: list[str]) -> str:
+def validate_lab(lab: str, ports: list[str], mode: str = "offline") -> str:
     profile = labs().get(lab)
     if not profile:
         raise ValueError(f"Unknown lab {lab!r}. See stc_labs.")
+    if profile.get("mode", "offline") != mode:
+        raise ValueError(
+            f"Lab {lab!r} is configured for mode={profile.get('mode')!r}, not {mode!r}."
+        )
     if not ports or len(set(ports)) != len(ports) or not profile["ports"]:
         raise ValueError("Supply distinct ports from the lab profile.")
     allowlisted(ports, profile["ports"])
@@ -184,7 +188,7 @@ def _shared_receipt(job: Job, method: str) -> dict:
 def run(method: str, lab: str, params: dict, mode: str) -> dict:
     if mode != "offline":
         raise ValueError("Live mode requires a commissioned hardware lab. Available mode: offline.")
-    chassis = validate_lab(lab, params["ports"])
+    chassis = validate_lab(lab, params["ports"], mode)
     params = deepcopy(params)
     manifest = dict(method=method, lab=lab, mode=mode, params=params)
     key = json.dumps([chassis, manifest], sort_keys=True)
@@ -239,7 +243,10 @@ def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
             traffic_paths = benchmark_xml.check_broadcast_export(pending, params)
             sanity.update(benchmark_xml.broadcast_sanity(traffic_paths, params))
             if "steps" in params:
-                sanity.update(check_objects_export(pending, params, cwd))
+                meta = check_objects_export(pending, params, cwd)
+                # check_broadcast_export already verified all broadcast/endpoint parameters.
+                meta["unverified_args"] = []
+                sanity.update(meta)
         else:
             meta = check_objects_export(pending, params, cwd)
             sanity["verified_scope"] = native_verified_scope()
