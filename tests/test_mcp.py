@@ -49,7 +49,7 @@ def test_real_stdio_surface_and_offline_guards():
             assert methods["broadcast"]["requires_user_confirmed_plan"] is True
             traffic_schema = tools["stc_traffic"]
             expect_desc = traffic_schema["$defs"]["Traffic"]["properties"]["expect"]["description"]
-            assert "TX-only" in expect_desc
+            assert "transmit-only" in expect_desc
             assert "receive" in expect_desc and "silent" in expect_desc
             rfc2544_schema = tools["stc_rfc2544"]
             stream_desc = rfc2544_schema["$defs"]["RFC2544"]["properties"]["stream"]["description"]
