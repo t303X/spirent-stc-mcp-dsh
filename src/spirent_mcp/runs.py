@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -131,11 +132,10 @@ def status(run_id: str | None = None) -> dict:
     raise ValueError("Unknown run ID")
 
 
-def _interrupt(job: Job) -> None:
+def _mark_cancelled(job: Job) -> TclBridge | None:
     job.cancelled = True
     _changed.notify_all()
-    if job.bridge:
-        job.bridge.interrupt()
+    return job.bridge
 
 
 def stop(run_id: str) -> dict:
@@ -143,7 +143,9 @@ def stop(run_id: str) -> dict:
         job = _jobs.get(run_id)
         if job is None:
             return status(run_id)
-        _interrupt(job)
+        bridge = _mark_cancelled(job)
+    if bridge:
+        bridge.interrupt()
     if not wait([job.receipt], timeout=8)[0]:
         _append_log(RUNS / run_id / "run.log",
                     "receipt still pending 8s after stop; interrupting the tcl session again")
@@ -155,10 +157,14 @@ def stop(run_id: str) -> dict:
 
 
 def panic() -> dict:
+    bridges: list[TclBridge] = []
     with _lock:
         ids = list(_jobs)
         for job in _jobs.values():
-            _interrupt(job)
+            if bridge := _mark_cancelled(job):
+                bridges.append(bridge)
+    for bridge in bridges:
+        bridge.interrupt()
     return {"mode": "offline", "runs": [stop(key) for key in ids]}
 
 
@@ -253,6 +259,7 @@ def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
             if any(step.get("op") == "perform" for step in params.get("steps", [])):
                 sanity["verified_scope"].append("perform_state_completed")
             sanity.update(meta)
+            sanity["xml_fields_verified"] = not meta["unverified_args"]
     if "threshold" in params or "max_loss_pct" in params:
         sanity["thresholds_in_xml"] = False
     return sanity
@@ -267,11 +274,19 @@ def _failure_text(failure: Exception) -> str:
 def _clean_scratch(scratch: tempfile.TemporaryDirectory, log: Path) -> None:
     """Remove the Tcl working directory, recording leftovers instead of masking them."""
     name = Path(scratch.name)
-    try:
-        scratch.cleanup()
-    except OSError as exc:
-        _append_log(log, f"could not remove scratch directory {name}: {exc}")
-        return
+    for delay in (0.05, 0.1):
+        try:
+            scratch.cleanup()
+            break
+        except OSError:
+            time.sleep(delay)
+    else:
+        try:
+            if name.exists():
+                shutil.rmtree(name)
+        except OSError as exc:
+            _append_log(log, f"could not remove scratch directory {name}: {exc}")
+            return
     if name.exists():
         _append_log(log, f"scratch directory left behind: {name}")
 
@@ -354,8 +369,7 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
                    f"puts [stage2_{method} {literal(params)} $ports{native_readback}]",
                    f"stage2_save {literal(pending.as_posix())}"]
         receipt = bridge.eval("\n".join(script), timeout_s=240, start_if_needed=False)
-        with log.open("a", encoding="utf-8") as file:
-            file.write(receipt + "\n")
+        _append_log(log, receipt)
         result["sanity"] = _verify_export(method, pending, params, cwd)
         verified = True
     except Exception as exc:

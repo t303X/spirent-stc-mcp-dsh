@@ -15,7 +15,11 @@ POLLUTED_PREFIXES = (
     "A user-defined name for this object.",
 )
 CONCAT_ATTR_RE = re.compile(r"\s+[A-Z][A-Za-z0-9_]+\s+-\s+")
-TYPE_FALLBACK_RE = re.compile(r"\bType\s+(handle|inputFilePath|outputFilePath)\b")
+TYPE_FALLBACK_RE = re.compile(
+    r"\bType\s+(handle|inputFilePath|outputFilePath|bool|enum|string|ip|ipv6|mac|"
+    r"u8|u16|u32|u64|s8|s16|s32|s64|double|float)\b"
+)
+INT_LITERAL_RE = re.compile(r"^-?(?:0[xX][0-9a-fA-F]+|\d+)$")
 RANGE_RE = re.compile(
     r"Range:\s*(-?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))"
     r"\s*-\s*(-?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))"
@@ -36,10 +40,18 @@ def _dump_compact(data: dict) -> bytes:
 
 def _effective_type(attr: dict) -> str:
     kind = attr.get("type", "")
-    if kind:
-        return kind
-    match = TYPE_FALLBACK_RE.search(attr.get("description", ""))
-    return match.group(1) if match else ""
+    values = attr.get("values") or []
+    if not kind:
+        match = TYPE_FALLBACK_RE.search(attr.get("description", ""))
+        if match:
+            kind = match.group(1)
+    if values:
+        upper = [v.upper() for v in values]
+        if upper in (["TRUE", "FALSE"], ["FALSE", "TRUE"]) and kind in ("", *NUMERIC_TYPES):
+            return "bool"
+        if kind in ("", *NUMERIC_TYPES) and any(not INT_LITERAL_RE.fullmatch(v) for v in values):
+            return "enum"
+    return kind
 
 
 def enrich_catalog(path: Path) -> bool:
@@ -54,7 +66,13 @@ def enrich_catalog(path: Path) -> bool:
             for attr in entry["writable"].values():
                 attr.pop("min", None)
                 attr.pop("max", None)
-                if attr.get("type") not in NUMERIC_TYPES:
+                values = attr.get("values") or []
+                if len(values) == 1 and " " in values[0]:
+                    attr["values"] = [part for part in values[0].split() if part]
+                kind = _effective_type(attr)
+                if kind and kind != attr.get("type"):
+                    attr["type"] = kind
+                if kind not in NUMERIC_TYPES:
                     continue
                 desc = attr.get("description", "")
                 if desc.startswith(POLLUTED_PREFIXES):

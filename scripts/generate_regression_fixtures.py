@@ -1,4 +1,4 @@
-"""Build and check the golden RFx XML fixtures under docs/regression.
+"""Build and check the golden RFC XML fixtures under docs/regression.
 
 The sources are real Spirent TestCenter offline exports produced after baseline
 774e94d through the public ``stc_*`` tools (``stc_rfc2544`` / ``stc_rfc2889``) and a
@@ -271,10 +271,12 @@ def readme_text(manifest: dict) -> str:
     return f"""# Golden 厂商 XML 回归样本
 
 本目录保存 774e94d 基线之后由真实 Spirent TestCenter 离线会话导出的 XML，
-用于在不启动 tclsh、不依赖 `output/` 的前提下回归 `benchmark_xml`、
-`traffic_xml` 与 `native_xml` 的厂商字段校验。所有 XML 均来自
-`stc_rfc2544` / `stc_rfc2889` / 原生 objects 真实提交后 `state=exported` 的
-`SaveAsXml` 产物，字段已与 params 逐项核对（`xml_fields_verified=true`）。
+用于在不启动 tclsh、不依赖 `output/` 的前提下回归 `benchmark_xml` 与
+`native_xml` 的厂商字段校验。所有 XML 均来自 `stc_rfc2544` / `stc_rfc2889` /
+原生 objects 真实提交后 `state=exported` 的 `SaveAsXml` 产物。RFC 用例的
+命令参数、端口与序列绑定、原生对象属性已与 params 逐项核对；生成流的帧头与
+帧长是向导默认值（由 RFC 命令覆盖），不在核对范围内，见
+`benchmark_xml.check_generated_stream_bindings` 的说明。
 
 ## 来源
 
@@ -324,6 +326,8 @@ python scripts/generate_regression_fixtures.py --check   # 只校验入库文件
 - `tests/test_regression_fixtures.py`：解压每个样本，调用
   `benchmark_xml.check_export`（RFC）或 `native_xml.check_objects_export`（native），
   断言无错误、`verified_scope` 与预期一致、XML 根/测试类型与 params 一致。
+  `traffic_xml` 的厂商字段校验沿用 `tests/test_exports.py` 中的既有真实样例，
+  不重复放入本目录。
 - `tests/test_native_readback.py`：用 `native/scoped/*.xml.gz` 复现 scoped 回读，
   并覆盖缺失文件、无根 `id`、包裹根等错误路径。
 

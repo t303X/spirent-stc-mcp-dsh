@@ -1,6 +1,7 @@
 """Verify catalog enrichment, idempotency, and split lookup tables."""
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ from spirent_mcp import native_plan
 from spirent_mcp.runs import ROOT
 
 sys.path.insert(0, str(ROOT / "scripts"))
+import build_api_catalog  # noqa: E402
 import enrich_api_catalog  # noqa: E402
 
 
@@ -68,3 +70,91 @@ def test_enrich_api_catalog_is_idempotent(tmp_path: Path) -> None:
     first = copy.read_bytes()
     assert enrich_api_catalog.enrich_catalog(copy) is False
     assert copy.read_bytes() == first
+
+
+def test_rebuilt_catalog_repairs_concatenations_and_types() -> None:
+    types = native_plan.config_types()
+    assert not any(
+        not spec.get("type")
+        for entry in types.values()
+        for spec in entry["writable"].values()
+    )
+    qbv_bucket = types["AnalyzerQbvBucket"]["writable"]
+    assert {"Active", "BucketIndex", "Duration", "FilterIndex", "Name", "Offset"} <= set(qbv_bucket)
+    assert types["EcpriProtocolConfig"]["writable"]["DstMacAddr"]["type"] == "mac"
+    avb_clear = native_plan.commands()["AvbConfigGenConfigExpand"]["writable"]["ClearExisting"]
+    assert avb_clear["type"] == "enum"
+    assert avb_clear["values"] == ["NO", "PROMPT", "YES"]
+
+
+def test_build_and_enrich_raw_sample(tmp_path: Path) -> None:
+    raw_lines = [
+        "Object: TestDemoConfig",
+        " Parents: Project",
+        " Writable Attributes:",
+        "  Active - Whether this object will be active when you call the apply function.",
+        "   Values: TRUE, FALSE",
+        "   Type: bool",
+        "  BucketIndex - ",
+        "   Range: 0 - 15",
+        "   Default: 0",
+        "   Type: u8",
+        "  Mode   - Mode select",
+        "      Type      u8",
+        "       Values: FAST SLOW ",
+        "      Default   FAST",
+        "      Category  config",
+    ]
+    entry = build_api_catalog.parse_block("TYPE", "TestDemo", raw_lines)
+    assert set(entry["writable"]) == {"Active", "BucketIndex", "Mode"}
+    assert entry["writable"]["BucketIndex"]["type"] == "u8"
+    assert entry["writable"]["Mode"]["type"] == "enum"
+    assert entry["writable"]["Mode"]["values"] == ["FAST", "SLOW"]
+
+    sample_path = tmp_path / "sample_catalog.json"
+    stripped = {
+        "schema_version": "1.1",
+        "commands": [{
+            "name": "DemoExpand",
+            "object": "DemoExpandCommand",
+            "description": "",
+            "sequenceable": False,
+            "writable": {
+                "GenParams": {
+                    "type": "", "values": [], "default": "0", "description": "Type handle"
+                },
+                "ClearExisting": {
+                    "type": "u8", "values": ["NO PROMPT YES"], "default": "PROMPT",
+                    "description": "",
+                },
+            },
+            "readonly": ["ReturnList"],
+            "error": "",
+        }],
+        "config_types": [{
+            "name": "TestDemo",
+            "object": "TestDemoConfig",
+            "parents": ["Project"],
+            "children": [],
+            "relations": [],
+            "description": "",
+            "writable": {
+                "BucketIndex": {
+                    "type": "", "values": [], "default": "0", "description": "Range: 0 - 15 Type u8"
+                },
+            },
+            "readonly": [],
+            "error": "",
+        }],
+    }
+    sample_path.write_bytes(json.dumps(stripped, separators=(",", ":")).encode("utf-8"))
+    assert enrich_api_catalog.enrich_catalog(sample_path) is True
+    assert enrich_api_catalog.enrich_catalog(sample_path) is False
+    reloaded = json.loads(sample_path.read_text(encoding="utf-8"))
+    cmd = reloaded["commands"][0]
+    assert cmd["handle_args"] == ["GenParams"]
+    assert cmd["writable"]["ClearExisting"]["values"] == ["NO", "PROMPT", "YES"]
+    assert cmd["writable"]["ClearExisting"]["type"] == "enum"
+    cfg_attr = reloaded["config_types"][0]["writable"]["BucketIndex"]
+    assert cfg_attr["type"] == "u8"
+    assert cfg_attr["min"] == 0 and cfg_attr["max"] == 15

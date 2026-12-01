@@ -318,9 +318,6 @@ class TclBridge:
             + f"...[truncated {omitted} bytes]"
         )
 
-    def kill(self) -> None:
-        self._end_session(MCPError("E_TCL_DIED", "tclsh killed"))
-
     def interrupt(self) -> None:
         """Cancel startup or evaluation and terminate the Windows process tree."""
         self._interrupted.set()

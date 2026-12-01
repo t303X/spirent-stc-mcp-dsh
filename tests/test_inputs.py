@@ -152,3 +152,48 @@ def test_protocol_rejects_silent_for_the_protocol_port():
     }
     with pytest.raises(ValidationError, match="protocol emulation port"):
         Protocol.model_validate(params)
+
+
+def test_benchmark_stream_and_rfc2889_strict_validation() -> None:
+    base_stream = {"src_mac": "02:00:00:00:00:01", "dst_mac": "02:00:00:00:00:02"}
+    with pytest.raises(ValidationError, match="vlan_pcp requires vlan_id"):
+        RFC2544.model_validate({
+            "ports": ["1/1", "1/2"], "test_type": "throughput",
+            "stream": {**base_stream, "vlan_pcp": 0},
+        })
+    valid_pcp0 = RFC2544.model_validate({
+        "ports": ["1/1", "1/2"], "test_type": "throughput",
+        "stream": {**base_stream, "vlan_id": 0, "vlan_pcp": 0},
+    })
+    assert valid_pcp0.stream is not None and valid_pcp0.stream.vlan_id == 0
+
+    for bad_stream in (
+        {"src_mac": "01:00:5e:00:00:01", "dst_mac": "02:00:00:00:00:02"},
+        {"src_mac": "02:00:00:00:00:01", "dst_mac": "00:00:00:00:00:00"},
+        {**base_stream, "src_ip": "127.0.0.1", "dst_ip": "192.0.2.2"},
+        {**base_stream, "src_ip": "192.0.2.1", "dst_ip": "0.0.0.0"},
+    ):
+        with pytest.raises(ValidationError):
+            RFC2544.model_validate({
+                "ports": ["1/1", "1/2"], "test_type": "throughput", "stream": bad_stream,
+            })
+
+    for bad_num in (True, "64"):
+        with pytest.raises(ValidationError):
+            RFC2544.model_validate({
+                "ports": ["1/1", "1/2"], "test_type": "throughput", "frame_sizes": [bad_num],
+            })
+        with pytest.raises(ValidationError):
+            RFC2544.model_validate({
+                "ports": ["1/1", "1/2"], "test_type": "throughput",
+                "search": {"min_pct": bad_num, "start_pct": 10, "max_pct": 100},
+            })
+
+    with pytest.raises(ValidationError, match="unidirectional"):
+        RFC2889.model_validate({
+            "ports": ["1/1", "1/2"], "test_type": "addr_learning", "direction": "bidirectional",
+        })
+    with pytest.raises(ValidationError, match="unidirectional"):
+        RFC2889.model_validate({
+            "ports": ["1/1", "1/2"], "test_type": "addr_caching", "direction": "bidirectional",
+        })

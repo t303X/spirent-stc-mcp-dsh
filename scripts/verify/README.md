@@ -104,4 +104,4 @@ Stop-Process -Id (Get-Content output/verify/host.pid)
 口径差异与达标结论见 [`docs/stage5-acceptance.md`](../../docs/stage5-acceptance.md)；
 30 题正文在 [`tests/data/stage5-prompts.json`](../../tests/data/stage5-prompts.json)，
 真机边界见 [`docs/real-device-checklist.md`](../../docs/real-device-checklist.md)。
-`#17` 仍按负责人桌面留测处理，离线导出不计为通过。
+`#17` 已于 2026-12-01 在隔离宿主完成离线配置导出与 XML 回读验收，真机实测与判定见 [`docs/real-device-checklist.md`](../../docs/real-device-checklist.md)。

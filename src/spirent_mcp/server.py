@@ -107,8 +107,7 @@ class Confirm(native_plan.StrictModel):
     plan_id: str = Field(description="ID returned by the plan preview")
     confirmed_by_user: StrictBool = Field(
         description="True only after the user explicitly approves this exact plan_id; "
-        "approval does not carry over to revised plans. "
-        + native_plan.CONFIRMATION_FAILURE_GUIDANCE,
+        "approval does not carry over to revised plans.",
     )
 
 

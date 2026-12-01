@@ -21,10 +21,18 @@ ALLOWED_IDS = {
 
 
 def service_revision() -> str:
-    source = ROOT / "src" / "spirent_mcp"
     digest = hashlib.sha256()
-    for path in sorted(p for p in source.rglob("*") if p.suffix in {".py", ".tcl"}):
-        digest.update(path.relative_to(source).as_posix().encode() + b"\0" + path.read_bytes())
+    watched = [
+        ("src/spirent_mcp", ROOT / "src" / "spirent_mcp", {".py", ".tcl"}),
+        ("capabilities", ROOT / "capabilities", {".json"}),
+        ("config", ROOT / "config", {".json"}),
+    ]
+    for label, folder, suffixes in watched:
+        if not folder.is_dir():
+            continue
+        for path in sorted(p for p in folder.rglob("*") if p.suffix in suffixes):
+            rel = f"{label}/{path.relative_to(folder).as_posix()}"
+            digest.update(rel.encode() + b"\0" + path.read_bytes())
     return digest.hexdigest()[:16]
 
 
@@ -125,9 +133,9 @@ def merge_patch(original: str) -> str:
             try:
                 ids = [item["id"] for raw in payloads for item in json.loads(raw)["insert"]]
             except (json.JSONDecodeError, KeyError, TypeError):
-                ids = re.findall(r'"id"\s*:\s*"([^"]+)"', original[start:end])
+                ids = re.findall(r'["\']?id["\']?\s*:\s*["\']?([^\s"\',}]+)', original[start:end])
         else:
-            ids = re.findall(r'"id"\s*:\s*"([^"]+)"', original[start:end])
+            ids = re.findall(r'["\']?id["\']?\s*:\s*["\']?([^\s"\',}]+)', original[start:end])
         if not ids or any(i not in ALLOWED_IDS and
                           not re.fullmatch(r"stc-skill-[0-9a-f]{16}", i) and
                           not i.startswith("stc-adapter-") for i in ids):

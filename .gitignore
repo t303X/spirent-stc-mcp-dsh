@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .venv/
+dist/
 output/
 *.egg-info/
 # third-party course reference materials (large binaries, not ours to publish)

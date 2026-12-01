@@ -425,3 +425,227 @@ def test_extended_interface_types_and_labs_profile_validation() -> None:
     assert runs.validate_lab("offline-demo", ["1/1"], "offline") == "192.0.2.10"
     with pytest.raises(ValueError, match="configured for mode='offline'"):
         runs.validate_lab("offline-demo", ["1/1"], "live")
+
+
+@pytest.mark.parametrize(
+    ("object_type", "attributes"),
+    [
+        ("Rfc2889ErroredFramesFilteringConfig", {"ExternalProcessCommand": "calc.exe"}),
+        ("Rfc2889ErroredFramesFilteringConfig", {"RunExternalProcessBeforeTraffic": True}),
+        ("ConvergenceGenParams", {"CommandLine": "cmd /c whoami"}),
+        ("ConvergenceGenParams", {"CommandArguments": "-c id"}),
+        ("ConvergenceGenParams", {"CommandWorkingDir": "C:\\temp"}),
+        ("VqAnalyzerGenParams", {"DatabaseFileName": "..\\..\\pwn.db"}),
+        ("RsvpFrrGenParams", {"WorkingDir": "C:\\temp"}),
+        ("Ieee80211AccessPointProfile", {"TlsPrivateKeyFilePath": "C:\\key.pem"}),
+    ],
+)
+def test_policy_blocks_external_process_and_host_path_attributes(
+    object_type: str, attributes: dict
+) -> None:
+    plan = native_plan.Objects.model_validate({
+        "kind": "objects",
+        "ports": ["1/1"],
+        "steps": [{"name": "obj", "object_type": object_type, "attributes": attributes}],
+    })
+    with pytest.raises(ValueError, match="not allowed"):
+        native_plan.preview("offline-demo", plan)
+
+
+def test_perform_args_rejects_lists_on_scalar_args_and_accepts_list_args() -> None:
+    bad_scalar_list = native_plan.Objects.model_validate({
+        "kind": "objects",
+        "ports": ["1/1"],
+        "steps": [{
+            "op": "perform",
+            "command": "Rfc2889SetupErroredFramesFilteringTest",
+            "args": {"Duration": [10, 20]},
+        }],
+    })
+    with pytest.raises(ValueError, match="non-empty list"):
+        native_plan.preview("offline-demo", bad_scalar_list)
+
+    ok_lists = native_plan.Objects.model_validate({
+        "kind": "objects",
+        "ports": ["1/1"],
+        "steps": [
+            {"op": "perform", "command": "DeviceCreate",
+             "args": {"IfStack": ["EthIIIf", "Ipv4If"], "IfCount": [1, 1]}},
+            {"op": "perform", "command": "Rfc2889SetupErroredFramesFilteringTest",
+             "args": {"LoadList": [10, 20]}},
+        ],
+    })
+    assert native_plan.preview("offline-demo", ok_lists)["state"] == "awaiting_user_confirmation"
+
+
+def test_list_string_heuristic_does_not_match_substring_listen_and_plan_guards() -> None:
+    bad_ip_list = native_plan.Objects.model_validate({
+        "kind": "objects",
+        "ports": ["1/1"],
+        "steps": [
+            {"name": "dev", "object_type": "EmulatedDevice",
+             "targets": {"AffiliationPort": ["port1"]}},
+            {"name": "eth", "object_type": "EthIIIf", "parent": "dev"},
+            {"name": "v6", "object_type": "Ipv6If", "parent": "dev",
+             "attributes": {"LastEntry": "1 2"},
+             "targets": {"StackedOnEndpoint": ["eth"]}},
+        ],
+    })
+    with pytest.raises(ValueError, match="single numeric value"):
+        native_plan.preview("offline-demo", bad_ip_list)
+
+    bad_dup = native_plan.Objects.model_validate({
+        "kind": "objects",
+        "ports": ["1/1"],
+        "steps": [{
+            "name": "dev",
+            "object_type": "EmulatedDevice",
+            "targets": {"AffiliationPort": ["port1", "port1"]},
+        }],
+    })
+    with pytest.raises(ValueError, match="Duplicate target aliases"):
+        native_plan.preview("offline-demo", bad_dup)
+
+    with pytest.raises(ValueError, match="String should match pattern"):
+        native_plan.Objects.model_validate({
+            "kind": "objects",
+            "ports": ["0/0"],
+            "steps": [{"name": "dev", "object_type": "EmulatedDevice"}],
+        })
+
+    bad_mac = native_plan.Objects.model_validate({
+        "kind": "objects",
+        "ports": ["1/1"],
+        "steps": [{
+            "name": "eth",
+            "object_type": "EthIIIf",
+            "parent": "port1",
+            "attributes": {"SourceMac": "02:00-00:00-00:01"},
+        }],
+    })
+    with pytest.raises(ValueError, match="valid MAC"):
+        native_plan.preview("offline-demo", bad_mac)
+
+    parentless_under_bind = native_plan.Objects.model_validate({
+        "kind": "objects",
+        "ports": ["1/1"],
+        "steps": [
+            {"name": "gen", "object_type": "EmulatedDeviceGenParams",
+             "targets": {"SelectedPort": ["port1"]}},
+            {"op": "perform", "command": "DeviceGenConfigExpand",
+             "args": {"DeleteExisting": "NO"}, "refs": {"GenParams": ["gen"]}, "bind": "devs"},
+            {"name": "cap", "object_type": "StcSystem", "parent": "devs"},
+        ],
+    })
+    with pytest.raises(ValueError, match="Allowed parents: \\[\\]"):
+        native_plan.preview("offline-demo", parentless_under_bind)
+
+    cap_under_bind = native_plan.Objects.model_validate({
+        "kind": "objects",
+        "ports": ["1/1"],
+        "steps": [
+            {"name": "gen", "object_type": "EmulatedDeviceGenParams",
+             "targets": {"SelectedPort": ["port1"]}},
+            {"op": "perform", "command": "DeviceGenConfigExpand",
+             "args": {"DeleteExisting": "NO"}, "refs": {"GenParams": ["gen"]}, "bind": "devs"},
+            {"name": "cap", "object_type": "AutomationOptions", "parent": "devs"},
+        ],
+    })
+    with pytest.raises(ValueError, match="Allowed parents: \\[\\]"):
+        native_plan.preview("offline-demo", cap_under_bind)
+
+
+def test_errored_filtering_readback_handles_scalar_string_list_bursts_and_missing_attr(
+    tmp_path: Path,
+) -> None:
+    def run_errored_readback(args: dict, xml_attrs: dict[str, str]) -> dict:
+        plan = native_plan.Objects.model_validate({
+            "kind": "objects",
+            "ports": ["1/1"],
+            "steps": [{
+                "op": "perform",
+                "command": "Rfc2889SetupErroredFramesFilteringTest",
+                "args": args,
+            }],
+        })
+        preview = native_plan.preview("offline-demo", plan)
+        _, params = native_plan.claim(preview["plan_id"], True)
+        attr_text = " ".join(f'{k}="{v}"' for k, v in xml_attrs.items())
+        full = tmp_path / "config.xml"
+        full.write_text(
+            f'''<StcSystem id="1">
+              <Project id="2">
+                <Port id="3" Location="//offline-demo/1/1"/>
+                <Rfc2889ErroredFramesFilteringConfig id="4" {attr_text}/>
+              </Project>
+            </StcSystem>''',
+            encoding="utf-8",
+        )
+        return native_xml.check_objects_export(full, params, tmp_path)
+
+    for load_list in (50, "10 20", [10, 20]):
+        meta = run_errored_readback(
+            {
+                "EnableCrc": True,
+                "DurationMode": "BURSTS",
+                "Duration": 500,
+                "BurstSize": 2,
+                "Crc": 64,
+                "Undersize": 63,
+                "Oversize": 1523,
+                "LoadList": load_list,
+                "LoadUnits": "PERCENT_LINE_RATE",
+                "NumOfTrials": 1,
+                "TrafficPattern": "MESH",
+            },
+            {
+                "EnableCrc": "TRUE",
+                "DurationMode": "BURSTS",
+                "DurationBursts": "500",
+                "BurstSize": "2",
+                "Crc": "64",
+                "Undersize": "63",
+                "Oversize": "1523",
+                "LoadType": "CUSTOM",
+                "CustomLoadList": (
+                    " ".join(map(str, load_list)) if isinstance(load_list, list) else str(load_list)
+                ),
+                "LoadUnits": "PERCENT_LINE_RATE",
+                "NumOfTrials": "1",
+            },
+        )
+        assert meta["unverified_args"] == ["Rfc2889SetupErroredFramesFilteringTest.TrafficPattern"]
+
+    with pytest.raises(ValueError, match="missing from XML"):
+        run_errored_readback({"EnableCrc": True}, {"DurationMode": "SECONDS"})
+
+
+def test_runs_marks_xml_fields_verified_false_when_unverified_args_remain(
+    monkeypatch, tmp_path: Path
+) -> None:
+    pending = tmp_path / "pending.xml"
+    pending.write_text(
+        '''<StcSystem id="1">
+          <Project id="2">
+            <Port id="3" Location="//offline-demo/1/1">
+              <Relation type="AffiliationPort" source="4"/>
+            </Port>
+            <EmulatedDevice id="4"/>
+          </Project>
+        </StcSystem>''',
+        encoding="utf-8",
+    )
+    (tmp_path / "1.xml").write_text('<EmulatedDevice id="4"/>', encoding="utf-8")
+    plan = native_plan.Objects.model_validate({
+        "kind": "objects",
+        "ports": ["1/1"],
+        "steps": [
+            {"name": "dev", "object_type": "EmulatedDevice",
+             "targets": {"AffiliationPort": ["port1"]}},
+            {"op": "perform", "command": "DeviceGenConfigExpand", "args": {"DeleteExisting": "NO"}},
+        ],
+    })
+    _, params = native_plan.claim(native_plan.preview("offline-demo", plan)["plan_id"], True)
+    sanity = runs._verify_export("native", pending, params, tmp_path)
+    assert sanity["unverified_args"] == ["DeviceGenConfigExpand.DeleteExisting"]
+    assert sanity["xml_fields_verified"] is False

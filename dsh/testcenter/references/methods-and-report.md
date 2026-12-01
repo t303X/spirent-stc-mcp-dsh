@@ -25,7 +25,7 @@ RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbon
 
 地址容量 `addr_caching` 仅用 `address_count`（含固定的 `learning_rate_fps`），学习速率 `addr_learning` 仅用 `learning_rate`。两者均不支持 `duration_sec`。学习速率请求未明确时，一次问清测试、学习和监听口，目标 MAC 数与学习速率最小/初始/最大值，以及是否需要最低合格速率。已明确采用服务默认值的项目可直接使用。
 
-普通流的 IPv4/IPv6 组播目的 MAC 分别按 IP 映射成 01:00:5e / 33:33 地址。IPv4 广播 MAC 为 FF:FF:FF:FF:FF:FF，定向广播另填 `ip_dst_prefix_length`。IPv4 DSCP 用六位 `ip_dscp`（0–63），802.1p 用 VLAN 标签中的 `vlan_user_priority`（0–7），优先级层次不明时问清后再配置。指定 l3_protocol 为 ipv4 或 ipv6 时禁止填写 ether_type。纯 IPv4 流省略 L4 类型及端口；明确要求 TCP 或 UDP 时才明示类型并填写两个传输端口。
+普通流的 IPv4/IPv6 组播目的 MAC 分别按 IP 映射成 01:00:5e / 33:33 地址。IPv4 广播 MAC 为 FF:FF:FF:FF:FF:FF，定向广播另填 `ip_dst_prefix_length`（`1–30`）。固定流 `frame_size` 范围为 `64–16383` 字节。IPv4 DSCP 用六位 `ip_dscp`（0–63），802.1p 用 VLAN 标签中的 `vlan_user_priority`（0–7），优先级层次不明时问清后再配置。指定 l3_protocol 为 ipv4 或 ipv6 时禁止填写 ether_type。纯 IPv4 流省略 L4 类型及端口；明确要求 TCP 或 UDP 时才明示类型并填写两个传输端口。
 
 预期全丢时流内 `rx_ports=[]`，观测口在 `expect` 标 `silent`。`expect` 仅填写 `receive` 或明确需观察无收包/隔离/丢弃的 `silent` 端口，TX-only 发送口必须从 `expect` 中省略。正常收流用 `receive`，只有用户指定最大丢包率时才填写 `max_loss_pct`。百分比是发送口线速的比例。只有各发送口与出端口物理速率均相等，才可直接相加发送百分比衡量出口负载。线速未知时说明这个前提，不得断言一定拥塞。队列保底和丢弃取决于硬件队列与调度配置，须实测。含糊的拥塞/QoS 多流需求一次归并最多三问：① 收发端口及角色；② 各流的优先级类型和取值、源/目的 IP 与 MAC；③ 各流帧长和速率。提问中严禁编造占位 MAC/IP 序列或推荐未经实测的默认优先级方案，不单独问时长，不把跨口汇聚当作必然拥塞。
 
@@ -37,7 +37,7 @@ RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbon
 | ospf | intf_ip_addr、gateway_ip_addr、intf_prefix_length、router_id、area_id、network_type（broadcast/ptop/native） |
 | dhcp | mac_addr、num_sessions、request_rate、release_rate |
 
-协议与配合流用一次 `stc_protocol` 调用，按普通流字段填写同一个 `params.streams`，`ports` 包含协议口、收发口及观察口；有流时才填写相应的 `expect` 和用户指定的观测时长。stc_traffic 和 stc_protocol 均无默认时长，用户未指定就省略 duration_sec。纯协议方案省略观测预期、时长及丢包门槛。
+协议与配合流用一次 `stc_protocol` 调用，按普通流字段填写同一个 `params.streams`，`ports` 包含协议口、收发口及观察口（`protocol` 协议口不得在 `expect` 标为 `silent`）；有流时才填写相应的 `expect` 和用户指定的观测时长。stc_traffic 和 stc_protocol 均无默认时长，用户未指定就省略 duration_sec。纯协议方案省略观测预期、时长及丢包门槛。
 
 **原生计划。** `stc_api` 的外层仅有 `request`。查目录用 `{action:"search"或"describe",query}`：`search` 会同时返回匹配的 `config_types` 与 `commands`（含 `kinds`、`creatable_in_plan`、`performable_in_plan` 与 `truncated`）；`describe` 返回完整参数规格及可执行标志。查特定 RFC 基准时可按 RFC 编号（如 `"3918"`、`"2889"`）与协议名同时检索；先确认关键对象/命令的 `creatable_in_plan`/`performable_in_plan` 均为 `true` 才可预览，为 `false` 或端口不足时直接说明缺口并停止。预览用 `{action:"plan",lab,plan}`：
 
@@ -49,7 +49,7 @@ RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbon
 
 展示完整计划与 `plan_id` 并等待用户明确确认后，才可发 `{action:"confirm",plan_id,confirmed_by_user:true}`。
 
-**回执核对字段。** `sanity.verified_scope` 只列出导出 XML 中已逐字段回读比对的方面（广播为 `ports`、`endpoints_mac_ipv4`、`ethernet_broadcast_mac`、`frame_sizes`、`rate_search`、`sequencer`；原生对象为 `ports`、`native_objects`、`relations_and_attributes`，含 `perform` 时追加 `perform_state_completed`），不在列表中的层未核对。`sanity.absent_layers` 列出确认不存在的层（如 `vlan`、`l4_5tuple`）。`sanity.consumed_aliases`、`sanity.created_by_perform` 与 `sanity.unverified_args` 记录被后继命令消耗的别名、`perform` 新增对象以及仅验证命令完成（尚未逐字段映射进 XML）的参数；回复时不得将 `unverified_args` 表述为已在 XML 中逐字段核对。`sanity.xml_fields_verified=true` 仅表示已按上述 scope 回读匹配；`traffic_sent=false` 表示未发流。
+**回执核对字段。** `sanity.verified_scope` 只列出导出 XML 中已逐字段回读比对的方面（广播为 `ports`、`endpoints_mac_ipv4`、`ethernet_broadcast_mac`、`frame_sizes`、`rate_search`、`sequencer`；原生对象为 `ports`、`native_objects`、`relations_and_attributes`，含 `perform` 时追加 `perform_state_completed`），不在列表中的层未核对。`sanity.absent_layers` 列出确认不存在的层（如 `vlan`、`l4_5tuple`）。`sanity.consumed_aliases`、`sanity.created_by_perform` 与 `sanity.unverified_args` 记录被后继命令消耗的别名、`perform` 新增对象以及仅验证命令完成（尚未逐字段映射进 XML）的参数；回复时不得将 `unverified_args` 表述为已在 XML 中逐字段核对。当 `unverified_args` 为空且上述 scope 全部匹配时 `sanity.xml_fields_verified=true`，存在 `unverified_args` 时为 `false`；`traffic_sent=false` 表示未发流。
 
 **离线回复格式（约 5–10 行）。** 按需省略未用项，一次答完。核对范围严格按 `sanity.verified_scope`、`sanity.absent_layers`（如有）与 `params` 表述，未配置并核对 L3 IP + L4 TCP/UDP 时严禁声称“五元组已核对”。
 

@@ -27,7 +27,7 @@ from pydantic import (
 from .runs import ROOT, validate_lab
 
 Ref = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
-Port = Annotated[str, Field(pattern=r"^[0-9]+/[0-9]+$")]
+Port = Annotated[str, Field(pattern=r"^[1-9][0-9]*/[1-9][0-9]*$")]
 Scalar = str | int | float | bool
 CORE_INTERFACE_TYPES = frozenset({"EthIIIf", "Ipv4If", "Ipv6If", "VlanIf"})
 INT_WIDTH_BOUNDS = {
@@ -43,11 +43,20 @@ INT_WIDTH_BOUNDS = {
 INT_TYPES = frozenset(INT_WIDTH_BOUNDS)
 NUMERIC_TYPES = INT_TYPES | frozenset({"double", "float"})
 FILE_ARG_TYPES = frozenset({"inputFilePath", "outputFilePath"})
-TYPE_FALLBACK_RE = re.compile(r"\bType\s+(handle|inputFilePath|outputFilePath)\b")
+TYPE_FALLBACK_RE = re.compile(
+    r"\bType\s+(handle|inputFilePath|outputFilePath|bool|enum|string|ip|ipv6|mac|"
+    r"u8|u16|u32|u64|s8|s16|s32|s64|double|float)\b"
+)
+INT_LITERAL_RE = re.compile(r"^-?(?:0[xX][0-9a-fA-F]+|\d+)$")
+LIST_DESC_RE = re.compile(
+    r"(?:\blist\s+of\b|\(list\b|\ba\s+list\b|\beach\s+of\s+the\s+elements\b)"
+)
 STRICT_NUM_RE = re.compile(
     r"^-?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$"
 )
-MAC_COLON_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
+MAC_COLON_RE = re.compile(
+    r"^(?:(?:[0-9A-Fa-f]{2}:){5}|(?:[0-9A-Fa-f]{2}-){5})[0-9A-Fa-f]{2}$"
+)
 MAC_DOT_RE = re.compile(r"^(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}$")
 TOKEN_RE = re.compile(r"[A-Z][a-z]*|[0-9]+|[a-z]+")
 CONFIRMATION_GUIDANCE = (
@@ -237,10 +246,34 @@ def _relation_target_types() -> dict[str, frozenset[str]]:
 
 def _effective_type(spec: dict) -> str:
     kind = spec.get("type", "")
-    if kind:
-        return kind
-    match = TYPE_FALLBACK_RE.search(spec.get("description", ""))
-    return match.group(1) if match else ""
+    values = spec.get("values") or []
+    if not kind:
+        match = TYPE_FALLBACK_RE.search(spec.get("description", ""))
+        if match:
+            kind = match.group(1)
+    if values:
+        upper = [v.upper() for v in values]
+        if upper in (["TRUE", "FALSE"], ["FALSE", "TRUE"]) and kind in ("", *INT_TYPES):
+            return "bool"
+        if kind in ("", *INT_TYPES) and any(not INT_LITERAL_RE.fullmatch(v) for v in values):
+            return "enum"
+    return kind
+
+
+def _attribute_rejection(owner: str, field: str, spec: dict) -> str | None:
+    policy = command_policy()
+    deny_names = set(policy.get("deny_attr_names", ()))
+    deny_suffixes = tuple(policy.get("deny_attr_suffixes", ()))
+    if (
+        field in deny_names
+        or field.endswith(deny_suffixes)
+        or _effective_type(spec) in FILE_ARG_TYPES
+    ):
+        return (
+            f"Parameter {owner}.{field} is not allowed in offline plans "
+            "(external process and host file-path attributes are reserved)."
+        )
+    return None
 
 
 def _type_rejection(name: str) -> str | None:
@@ -373,7 +406,9 @@ def lookup(query: str, exact: bool) -> dict:
 
 
 def _supports_list_string(field: str, spec: dict) -> bool:
-    return field.endswith("List") or "list" in spec.get("description", "").casefold()
+    if field.endswith(("List", "Array", "Stack")) or field == "IfCount":
+        return True
+    return bool(LIST_DESC_RE.search(spec.get("description", "").casefold()))
 
 
 def _parse_numeric(kind: str, owner: str, field: str, raw: object) -> int | float:
@@ -542,6 +577,8 @@ def _validate_attributes_and_targets(
     for field, value in attributes.items():
         if field not in writable:
             raise ValueError(f"Unknown writable attribute {field!r} for {owner}.")
+        if reason := _attribute_rejection(owner, field, writable[field]):
+            raise ValueError(reason)
         normalized[field] = _validate_scalar_or_list(
             owner, field, writable[field], value, allow_list=False
         )  # type: ignore[assignment]
@@ -549,6 +586,8 @@ def _validate_attributes_and_targets(
     for relation, refs in targets.items():
         if relation not in entry["relations"] or not refs:
             raise ValueError(f"Unknown relation or empty target list in {owner}: {relation}")
+        if len(refs) != len(set(refs)):
+            raise ValueError(f"Duplicate target aliases in {owner}.{relation}: {refs}")
         for ref in refs:
             if ref not in aliases:
                 raise ValueError(
@@ -590,7 +629,9 @@ def _validate_steps(ports: list[str], steps: list[Step]) -> None:
                 )
             entry = types[step.object_type]
             parent_type = aliases[step.parent]
-            if parent_type != "*" and parent_type not in entry["parents"]:
+            if (parent_type == "*" and not entry["parents"]) or (
+                parent_type != "*" and parent_type not in entry["parents"]
+            ):
                 raise ValueError(
                     f"Invalid alias or parent for {step.name}: {step.parent} ({parent_type}) "
                     f"is not valid for {step.object_type}. Allowed parents: {entry['parents']}."
@@ -631,8 +672,14 @@ def _validate_steps(ports: list[str], steps: list[Step]) -> None:
                     raise ValueError(
                         f"Unknown writable argument {field!r} for command {step.command}."
                     )
+                if reason := _attribute_rejection(step.command, field, writable[field]):
+                    raise ValueError(reason)
                 normalized_args[field] = _validate_scalar_or_list(
-                    step.command, field, writable[field], value, allow_list=True
+                    step.command,
+                    field,
+                    writable[field],
+                    value,
+                    allow_list=_supports_list_string(field, writable[field]),
                 )
             step.args = normalized_args
             for field, refs in step.refs.items():

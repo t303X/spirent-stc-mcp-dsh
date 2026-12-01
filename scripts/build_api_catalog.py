@@ -17,11 +17,34 @@ from pathlib import Path
 
 BLOCK_RE = re.compile(r"^===== (COMMAND|TYPE) (\S+) =====$")
 OBJECT_RE = re.compile(r"^Object:\s*(\S+)")
-ATTR_RE = re.compile(r"^\s{1,6}([A-Za-z_][A-Za-z0-9_]*)\s+-\s+(.+)$")
+ATTR_RE = re.compile(r"^\s{1,6}([A-Za-z_][A-Za-z0-9_]*)\s+-\s*(.*)$")
 META_RE = re.compile(
     r"^\s{1,8}(Sequenceable|Parents|Children|Relations):\s*(.*)$")
 SECTION_RE = re.compile(r"^\s{1,6}(Writable Attributes|Read-Only Attributes):\s*$")
 FIELD_RE = re.compile(r"^\s+(Values|Default|Type):\s*(.*)$")
+SPACE_META_RE = re.compile(
+    r"^\s{4,}(?:Type\s+(?P<type>\S+)(?:\s+Default\s+(?P<default>.*))?"
+    r"|Default\s+(?P<only_default>.*)|Category\s+(?P<category>.*))$"
+)
+INT_LITERAL_RE = re.compile(r"^-?(?:0[xX][0-9a-fA-F]+|\d+)$")
+INT_TYPE_NAMES = frozenset({"u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64"})
+
+
+def _normalize_attr_types(entry: dict) -> None:
+    """Repair docgen enum/bool metadata where string Values carry empty or u8-style Type."""
+    for attr in entry["writable"].values():
+        values = attr.get("values") or []
+        if not values:
+            continue
+        upper = [v.upper() for v in values]
+        if upper in (["TRUE", "FALSE"], ["FALSE", "TRUE"]) and attr["type"] in (
+            "", *INT_TYPE_NAMES
+        ):
+            attr["type"] = "bool"
+        elif attr["type"] in ("", *INT_TYPE_NAMES) and any(
+            not INT_LITERAL_RE.fullmatch(v) for v in values
+        ):
+            attr["type"] = "enum"
 
 
 def parse_block(kind: str, name: str, lines: list[str]) -> dict:
@@ -74,12 +97,24 @@ def parse_block(kind: str, name: str, lines: list[str]) -> dict:
         if field and current is not None:
             key, value = field.group(1).lower(), field.group(2).strip()
             if key == "values":
-                current["values"] = [part.strip() for part in value.split(",")
-                                     if part.strip()]
+                if "," in value:
+                    current["values"] = [part.strip() for part in value.split(",")
+                                         if part.strip()]
+                else:
+                    current["values"] = [part for part in value.split() if part]
             elif key == "default":
                 current["default"] = value
             else:
                 current["type"] = value
+            continue
+        space_meta = SPACE_META_RE.match(line) if current is not None else None
+        if space_meta and current is not None:
+            if space_meta.group("type") is not None:
+                current["type"] = space_meta.group("type").strip()
+                if space_meta.group("default") is not None:
+                    current["default"] = space_meta.group("default").strip()
+            elif space_meta.group("only_default") is not None:
+                current["default"] = space_meta.group("only_default").strip()
             continue
         attr = ATTR_RE.match(line)
         if attr:
@@ -93,8 +128,13 @@ def parse_block(kind: str, name: str, lines: list[str]) -> dict:
                 entry["readonly"].append(attr_name)
             continue
         if current is not None:
-            current["description"] += " " + stripped
+            current["description"] = (
+                (current["description"] + " " + stripped).strip()
+                if current["description"]
+                else stripped
+            )
     entry["description"] = " ".join(description).strip()
+    _normalize_attr_types(entry)
     return entry
 
 

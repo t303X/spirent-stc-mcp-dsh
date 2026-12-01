@@ -633,3 +633,126 @@ def test_broadcast_sanity_claims_endpoints_only_when_supplied(docs):
         "ports", "endpoints_mac_ipv4", "ethernet_broadcast_mac",
         "frame_sizes", "rate_search", "sequencer",
     ]
+
+
+def test_broadcast_runs_path_with_preview_steps_clears_unverified_args(vendor_bridge, docs):
+    requested = native_plan.Broadcast(
+        kind="broadcast_forwarding",
+        ports=["1/4", "1/2", "1/1", "1/3"],
+        frame_sizes=[128, 512],
+        duration_sec=17,
+        min_pct=9,
+        initial_pct=41,
+        max_pct=83,
+    )
+    preview = native_plan.preview("offline-demo", requested)
+    _, claimed = native_plan.claim(preview["plan_id"], True)
+    original = docs / "pre-stage5" / "native-2889-broadcast.xml"
+    root = benchmark_xml.xml_root(original)
+    devs = root.find("Project").findall("EmulatedDevice")
+
+    def setup_readbacks():
+        scratch = next(runs.RUNS.parent.glob("tc-*"))
+        for idx, st in enumerate(claimed["steps"], 1):
+            if st.get("op", "create") == "create":
+                (scratch / f"{idx}.consumed").write_text("", encoding="utf-8")
+        for pidx, dev in enumerate(devs, 1):
+            step_idx = 4 * pidx
+            elem = ET.Element("EmulatedDevice", {"id": dev.attrib["id"]})
+            (scratch / f"bind-{step_idx}-1.xml").write_bytes(ET.tostring(elem, encoding="utf-8"))
+    _mock_xml_export(vendor_bridge, original.read_bytes(), readback_setup=setup_readbacks)
+    result = runs.run("native", "offline-demo", claimed, "offline")
+    assert result["state"] == "exported"
+    assert result["sanity"]["unverified_args"] == []
+    assert result["sanity"]["xml_fields_verified"] is True
+    assert result["sanity"]["consumed_aliases"] == [
+        "gen1", "eth1", "ip1", "gen2", "eth2", "ip2",
+        "gen3", "eth3", "ip3", "gen4", "eth4", "ip4",
+    ]
+
+
+def test_traffic_xml_verifies_dscp_ospf_and_rates(vendor_bridge):
+    dscp_params = Traffic.model_validate({
+        "ports": ["1/1", "1/2"],
+        "streams": [{
+            "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_percent": 35,
+            "mac_src": "02:00:00:00:00:01", "mac_dst": "02:00:00:00:00:02",
+            "vlan_id": 10,
+            "l3_protocol": "ipv4", "ip_src_addr": "10.0.0.1", "ip_dst_addr": "10.0.0.2",
+            "ip_dscp": 56,
+        }],
+    }).model_dump(mode="json", exclude_none=True)
+    frame_dscp = (
+        '<frame><config><pdus>'
+        '<pdu pdu="ethernet:EthernetII"><srcMac>02:00:00:00:00:01</srcMac>'
+        '<dstMac>02:00:00:00:00:02</dstMac><etherType>0800</etherType>'
+        '<vlans><Vlan><id>10</id></Vlan></vlans></pdu>'
+        '<pdu pdu="ipv4:IPv4"><sourceAddr>10.0.0.1</sourceAddr><destAddr>10.0.0.2</destAddr>'
+        '<tosDiffserv><diffServ><dscpHigh>7</dscpHigh><dscpLow>0</dscpLow></diffServ></tosDiffserv>'
+        '</pdu></pdus></config></frame>'
+    )
+    xml_ok = f'''<StcSystem>
+      <Port id="10" Location="//offline-demo/1/1">
+        <StreamBlock id="20" FrameLengthMode="FIXED" FixedFrameLength="128"
+                     FrameConfig={quoteattr(frame_dscp)}>
+          <Relation type="ExpectedRx" target="11"/>
+          <Relation type="AffiliationStreamBlockLoadProfile" target="30"/>
+        </StreamBlock>
+        <StreamBlockLoadProfile id="30" LoadUnit="PERCENT_LINE_RATE" Load="35"/>
+      </Port>
+      <Port id="11" Location="//offline-demo/1/2"/>
+    </StcSystem>'''.encode()
+    _mock_xml_export(vendor_bridge, xml_ok)
+    res = runs.run("traffic", "offline-demo", dscp_params, "offline")
+    assert res["state"] == "exported"
+
+    missing_ds_params = Traffic.model_validate({
+        "ports": ["1/1", "1/2"],
+        "streams": [{
+            "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_bps": 1000000,
+            "mac_src": "02:00:00:00:00:01", "mac_dst": "02:00:00:00:00:02",
+            "l3_protocol": "ipv4", "ip_src_addr": "10.0.0.1", "ip_dst_addr": "10.0.0.2",
+            "ip_dscp": 0,
+        }],
+    }).model_dump(mode="json", exclude_none=True)
+    frame_no_ds = (
+        '<frame><config><pdus>'
+        '<pdu pdu="ethernet:EthernetII"><srcMac>02:00:00:00:00:01</srcMac>'
+        '<dstMac>02:00:00:00:00:02</dstMac><etherType>0800</etherType></pdu>'
+        '<pdu pdu="ipv4:IPv4"><sourceAddr>10.0.0.1</sourceAddr><destAddr>10.0.0.2</destAddr></pdu>'
+        '</pdus></config></frame>'
+    )
+    xml_no_ds = f'''<StcSystem>
+      <Port id="10" Location="//offline-demo/1/1">
+        <StreamBlock id="20" FrameLengthMode="FIXED" FixedFrameLength="128"
+                     FrameConfig={quoteattr(frame_no_ds)}>
+          <Relation type="ExpectedRx" target="11"/>
+          <Relation type="AffiliationStreamBlockLoadProfile" target="30"/>
+        </StreamBlock>
+        <StreamBlockLoadProfile id="30" LoadUnit="BITS_PER_SECOND" Load="1000000"/>
+      </Port>
+      <Port id="11" Location="//offline-demo/1/2"/>
+    </StcSystem>'''.encode()
+    _mock_xml_export(vendor_bridge, xml_no_ds)
+    bad = runs.run("traffic", "offline-demo", missing_ds_params, "offline")
+    assert bad["state"] == "error" and "diffServ" in bad["error"]
+
+    ospf_params = Protocol.model_validate({
+        "protocol": "ospf", "ports": ["1/1"], "port": "1/1",
+        "intf_ip_addr": "192.0.2.2", "gateway_ip_addr": "192.0.2.1",
+        "intf_prefix_length": 24, "router_id": "192.0.2.2", "area_id": "0.0.0.0",
+        "network_type": "broadcast",
+    }).model_dump(mode="json", exclude_none=True)
+    ospf_xml = b'''<StcSystem>
+      <Port id="10" Location="//offline-demo/1/1">
+        <Relation type="AffiliationPort" source="40"/>
+      </Port>
+      <EmulatedDevice id="40" DeviceCount="1" RouterId="192.0.2.2">
+        <Ipv4If Address="192.0.2.2" PrefixLength="24" Gateway="192.0.2.1"/>
+        <Ospfv2RouterConfig NetworkType="BROADCAST" AreaId="0.0.0.0"/>
+      </EmulatedDevice>
+    </StcSystem>'''
+    _mock_xml_export(vendor_bridge, ospf_xml)
+    res_ospf = runs.run("protocol", "offline-demo", ospf_params, "offline")
+    assert res_ospf["state"] == "exported"
+    assert res_ospf["sanity"]["verified_scope"] == ["ports", "ospf"]

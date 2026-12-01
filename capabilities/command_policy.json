@@ -90,5 +90,19 @@
     "Sequencer",
     "PhysicalChassisManager",
     "PhysicalChassis"
+  ],
+  "deny_attr_names": [
+    "ExternalProcessCommand",
+    "RunExternalProcessBeforeTraffic",
+    "CommandLine",
+    "CommandArguments",
+    "CommandWorkingDir",
+    "WorkingDir",
+    "DatabaseFileName"
+  ],
+  "deny_attr_suffixes": [
+    "FilePath",
+    "FileName",
+    "FileNameList"
   ]
 }

@@ -5,13 +5,36 @@ from __future__ import annotations
 from ipaddress import IPv4Address
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictInt, model_validator
+
+
+def _reject_bool_or_str(value: object) -> object:
+    if isinstance(value, (bool, str)):
+        raise ValueError("numeric field must be a number, not boolean or string")
+    return value
+
+
+def _unicast_mac(mac: str) -> bool:
+    octets = bytes.fromhex(mac.replace(":", ""))
+    return any(octets) and not octets[0] & 1
+
+
+def _unicast_ip(address: IPv4Address) -> bool:
+    return not (
+        address.is_unspecified
+        or address.is_multicast
+        or address.is_loopback
+        or address == IPv4Address("255.255.255.255")
+    )
+
 
 Port = Annotated[str, Field(pattern=r"^[1-9]\d*/[1-9]\d*$")]
 MAC = Annotated[str, Field(pattern=r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")]
-Percent = Annotated[float, Field(gt=0, le=100)]
-PositiveInt = Annotated[int, Field(gt=0)]
-FrameSize = Annotated[int, Field(ge=64, le=16383)]
+Percent = Annotated[
+    float, BeforeValidator(_reject_bool_or_str), Field(gt=0, le=100, allow_inf_nan=False)
+]
+PositiveInt = Annotated[StrictInt, Field(gt=0)]
+FrameSize = Annotated[StrictInt, Field(ge=64, le=16383)]
 Direction = Literal["unidirectional", "bidirectional"]
 
 
@@ -24,7 +47,7 @@ class Threshold(BenchmarkModel):
     metric: Literal["throughput_pct", "latency_us", "frame_loss_pct", "burst_frames",
                     "forwarding_fps", "address_count", "learning_fps"]
     comparison: Literal["at_least", "at_most"]
-    value: float = Field(ge=0, allow_inf_nan=False)
+    value: Annotated[float, BeforeValidator(_reject_bool_or_str), Field(ge=0, allow_inf_nan=False)]
 
 
 class Search(BenchmarkModel):
@@ -50,15 +73,23 @@ class BenchmarkStream(BenchmarkModel):
     src_ip: IPv4Address | None = None
     dst_ip: IPv4Address | None = None
     ether_type: str | None = Field(default=None, pattern=r"^[0-9A-Fa-f]{4}$")
-    vlan_id: int | None = Field(default=None, ge=1, le=4094)
-    vlan_pcp: int = Field(default=0, ge=0, le=7)
+    vlan_id: StrictInt | None = Field(default=None, ge=0, le=4094)
+    vlan_pcp: StrictInt = Field(default=0, ge=0, le=7)
 
     @model_validator(mode="after")
     def validate_headers(self) -> BenchmarkStream:
-        if self.vlan_pcp and self.vlan_id is None:
+        if (self.vlan_pcp or "vlan_pcp" in self.model_fields_set) and self.vlan_id is None:
             raise ValueError("vlan_pcp requires vlan_id")
+        if not _unicast_mac(self.src_mac) or self.dst_mac == "00:00:00:00:00:00":
+            raise ValueError("require a nonzero unicast src_mac and nonzero dst_mac")
         if (self.src_ip is None) != (self.dst_ip is None):
             raise ValueError("src_ip and dst_ip must be supplied together")
+        if self.src_ip is not None and (
+            not _unicast_ip(self.src_ip)
+            or self.dst_ip.is_unspecified
+            or self.dst_ip.is_loopback
+        ):
+            raise ValueError("stream IPv4 addresses require unicast src_ip and valid dst_ip")
         if self.ether_type is not None:
             if self.src_ip is not None or int(self.ether_type, 16) < 0x600:
                 raise ValueError("ether_type from 0600 applies to Ethernet-only streams")
@@ -145,8 +176,8 @@ class AddressCount(BenchmarkModel):
 
 
 class LearningRate(BenchmarkModel):
-    mac_count: int = Field(default=1, ge=1, le=16777216,
-                           description="Number of MAC addresses per transmitting test port")
+    mac_count: StrictInt = Field(default=1, ge=1, le=16777216,
+                                 description="Number of MAC addresses per transmitting test port")
     min_fps: PositiveInt = Field(default=1488, description="Minimum learning frames per second")
     initial_fps: PositiveInt = Field(default=1488, description="Initial learning frames per second")
     max_fps: PositiveInt = Field(default=14880, description="Maximum learning frames per second")
@@ -188,6 +219,11 @@ class RFC2889(BenchmarkPorts):
             raise ValueError(f"{self.topology} requires at least two active ports")
         if self.topology != "pair" and self.test_type in {"addr_caching", "addr_learning"}:
             raise ValueError("address caching and learning require pair topology")
+        if (
+            self.direction != "unidirectional"
+            and self.test_type in {"addr_caching", "addr_learning"}
+        ):
+            raise ValueError("address caching and learning require unidirectional traffic")
         if self.duration_sec is not None and self.test_type not in {"forwarding", "max_forwarding"}:
             raise ValueError("duration_sec applies to forwarding and max_forwarding")
         for field, method in (

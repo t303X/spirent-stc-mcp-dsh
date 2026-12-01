@@ -281,6 +281,9 @@ def check_benchmark_steps(sequence: ET.Element, params: dict, *, rfc2544: bool) 
         verify(load.attrib["LoadType"], "FIXED", "address caching load mode")
         verify(load.attrib["LoadUnits"], "FRAMES_PER_SECOND", "address caching load unit")
         number_fields(load, {"FixedLoad": params["address_count"]["learning_rate_fps"]})
+    elif kind == "addr_learning":
+        verify(load.attrib["LoadType"], "FIXED", "address learning load mode")
+        verify(load.attrib["LoadUnits"], "FRAMES_PER_SECOND", "address learning load unit")
     ordered = [one_step(steps, "BenchmarkTestStartCommand")]
     learning_tag = "BenchmarkTestLearningStartCommand"
     if not rfc2544 or params.get("learning", "none") != "none":
@@ -322,7 +325,7 @@ def check_benchmark_steps(sequence: ET.Element, params: dict, *, rfc2544: bool) 
 def check_benchmark_configs(config: ET.Element, clone: ET.Element, params: dict) -> None:
     kind = params["test_type"]
     for test_config in (config, clone):
-        if kind == "throughput":
+        if kind in {"throughput", "forwarding"}:
             number_fields(test_config, {"AcceptableFrameLoss": 0})
         if kind == "back_to_back":
             number_fields(test_config, {"DurationAcceptableFrameLoss": 0})

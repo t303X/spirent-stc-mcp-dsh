@@ -20,7 +20,7 @@ EXCLUDED_TOP_DIRS = frozenset({
     "output",
     "参考资料",
 })
-EXCLUDED_PARTS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache"})
+EXCLUDED_PARTS = frozenset(EXCLUDED_TOP_DIRS | {"__pycache__"})
 EXCLUDED_SUFFIXES = frozenset({".pyc", ".pyo", ".zip"})
 REQUIRED_FILES = (
     "README.md",
@@ -40,8 +40,6 @@ REQUIRED_FILES = (
 def _is_clean_relative(rel: Path) -> bool:
     if not rel.parts:
         return False
-    if rel.parts[0] in EXCLUDED_TOP_DIRS:
-        return False
     if any(part in EXCLUDED_PARTS for part in rel.parts):
         return False
     if rel.suffix.lower() in EXCLUDED_SUFFIXES:
@@ -51,6 +49,8 @@ def _is_clean_relative(rel: Path) -> bool:
 
 def collect_delivery_files(root: Path = ROOT) -> list[Path]:
     """Return sorted relative paths of git-tracked clean project files."""
+    if not (root / ".git").exists():
+        raise RuntimeError(f"{root} is not a git checkout; packaging requires a git repository")
     proc = subprocess.run(
         ["git", "ls-files", "-z"],
         cwd=root,
@@ -74,7 +74,9 @@ def verify_archive(archive: Path, prefix: str = "project") -> list[str]:
     stripped = []
     for name in names:
         rel = Path(name)
-        if rel.parts and rel.parts[0] == prefix:
+        if prefix:
+            if not rel.parts or rel.parts[0] != prefix:
+                raise ValueError(f"Archive entry missing expected {prefix}/ root: {name}")
             rel = Path(*rel.parts[1:])
         if not _is_clean_relative(rel):
             raise ValueError(f"Excluded artifact found in delivery archive: {name}")

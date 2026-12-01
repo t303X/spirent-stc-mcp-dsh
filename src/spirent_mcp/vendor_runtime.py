@@ -108,6 +108,10 @@ class VendorRuntime:
                         except subprocess.TimeoutExpired as exc:
                             job.close()  # KILL_ON_JOB_CLOSE stops the whole vendor tree
                             process.kill()
+                            try:
+                                process.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                pass
                             out.seek(0)
                             detail = out.read().decode("utf-8", errors="replace").strip()[-1200:]
                             raise VendorRuntimeError(

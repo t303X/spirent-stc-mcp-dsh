@@ -115,10 +115,19 @@ def write_workspace() -> None:
 
 def current_revision() -> str:
     """Mirror scripts/register_dsh.py so a stale profile cannot silently pass."""
-    source = Path(__file__).resolve().parents[2] / "src" / "spirent_mcp"
+    root = Path(__file__).resolve().parents[2]
     digest = hashlib.sha256()
-    for path in sorted(p for p in source.rglob("*") if p.suffix in {".py", ".tcl"}):
-        digest.update(path.relative_to(source).as_posix().encode() + b"\0" + path.read_bytes())
+    watched = [
+        ("src/spirent_mcp", root / "src" / "spirent_mcp", {".py", ".tcl"}),
+        ("capabilities", root / "capabilities", {".json"}),
+        ("config", root / "config", {".json"}),
+    ]
+    for label, folder, suffixes in watched:
+        if not folder.is_dir():
+            continue
+        for path in sorted(p for p in folder.rglob("*") if p.suffix in suffixes):
+            rel = f"{label}/{path.relative_to(folder).as_posix()}"
+            digest.update(rel.encode() + b"\0" + path.read_bytes())
     return digest.hexdigest()[:16]
 
 

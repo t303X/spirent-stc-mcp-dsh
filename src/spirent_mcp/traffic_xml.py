@@ -65,12 +65,13 @@ def check_headers(element: ET.Element, row: dict) -> None:
     elif l3:
         expected = {"ipv4": "0800", "ipv6": "86DD"}[l3]
         _match(l2.findtext("etherType", expected).upper(), expected, "IP EtherType")
+    else:
+        _match(l2.findtext("etherType", "88B5").upper(), "88B5", "Ethernet II default EtherType")
     tags = l2.findall("./vlans/Vlan")
     if "vlan_id" in row:
         vlan = _one(tags, "VLAN tag")
         _match(vlan.findtext("id", "100"), str(row["vlan_id"]), "VLAN ID")
-        if "vlan_user_priority" in row:
-            _match(int(vlan.findtext("pri", "0"), 2), row["vlan_user_priority"], "VLAN priority")
+        _match(int(vlan.findtext("pri", "0"), 2), row.get("vlan_user_priority", 0), "VLAN priority")
     else:
         _match(len(tags), 0, "VLAN tag count")
 
@@ -84,8 +85,11 @@ def check_headers(element: ET.Element, row: dict) -> None:
             address = ip_address(row[f"{ip_key}_{key}_addr"])
             _match(ip_address(ip.findtext(field, default)), address, field)
         if "ip_dscp" in row:
-            high = int(ip.findtext("./tosDiffserv/diffServ/dscpHigh", "0"))
-            low = int(ip.findtext("./tosDiffserv/diffServ/dscpLow", "0"))
+            diffserv = ip.find("./tosDiffserv/diffServ")
+            if diffserv is None:
+                raise ValueError("Missing IPv4 diffServ node for ip_dscp")
+            high = int(diffserv.findtext("dscpHigh", "0"))
+            low = int(diffserv.findtext("dscpLow", "0"))
             _match(high * 8 + low, row["ip_dscp"], "IPv4 DSCP")
     if l4:
         l4_pdu = pdus[2]

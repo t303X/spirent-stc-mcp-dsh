@@ -1,10 +1,10 @@
 # 变更记录
 
-## 2026-12-01 · `stc_api` 通用化（阶段 A–D）及审核加固与 `#17` 补测
+## 2026-12-01 · `stc_api` 通用化（阶段 A–D）及全项目审验修复与 `#17` 补测
 
-- 清洗并补充 `capabilities/api_catalog.json`（修复 39 处拼接属性边界、补全 `handle`/`inputFilePath`/`outputFilePath` 类型，拆分 `config_types`/`commands`）；将 `capabilities/command_policy.json` 从纯黑名单收紧为显式 `allow_patterns`/`allow_exact` + 危险命令/文件路径拦截。
-- `stc_api` 原生计划支持 `create`/`config`/`perform` 通用步骤、`DeviceGen` bind `ReturnList` Scoped XML 回读、`config` 覆盖先验属性值与 `Rfc2889ErroredFramesFilteringConfig` 验证；RFC 2889 广播改为 Python 配方展开并移除 `native.tcl` 特例分支。
-- 修复 `scripts/verify/run_verify.cjs` 多确认卡顺序追踪与超时窗口，新增 `scripts/package_delivery.py` 纯净交付打包脚本；在隔离 DSH 上完成 `#06`、`#17`、`#22`、`#23`、`#24`、`#27`、`#28`、`#29` 复测并汇总为 30/30 通过（`docs/stage5-acceptance.md`、`docs/real-device-checklist.md`、`README.md` 同步更新）。
+- 修复 `scripts/build_api_catalog.py`（支持无描述属性行与无冒号 `Type`/`Default`/空格分隔 `Values`）并配合 `scripts/enrich_api_catalog.py` 重建清洗 `capabilities/api_catalog.json`（可建 `config_types` 空类型清零、拆分 `config_types`/`commands`）；`capabilities/command_policy.json` 收紧为 `allow_patterns`/`allow_exact` + 危险命令/外部进程与主机文件路径属性拦截（`ExternalProcessCommand`/`CommandLine`/`*FilePath`/`*FileName` 等）。
+- 加固 `native_plan` 与 `native_xml`/`runs`/`bench_models`/`traffic_xml`：`Perform.args` 按真实列表属性限制列表入参、收紧列表启发式、`Perform.bind` 防护无父类型对象、修复 `Rfc2889ErroredFramesFilteringConfig` 标量/字符串 `LoadList` 与 `BURSTS` 时长校验并实测覆盖、拦截显式 `vlan_pcp=0` 静默丢失、修正 `kind="objects"` 未核参数时的 `xml_fields_verified`、释放 `_lock` 外部中断及 `bench_models` 严格类型与地址边界。
+- 更新 `scripts/package_delivery.py`（全路径排除、强制 `project/` 根及无 `.git` 解包测试兼容）、`scripts/register_dsh.py`（revision 纳管 `capabilities/` 与 `config/`）、`scripts/generate_regression_fixtures.py` 与阶段 5 评分核查/文档（`docs/stage5-acceptance.md`、`docs/real-device-checklist.md`、`README.md`）。
 
 ## 2026-11-30（深夜）· #06 RFC 2889 learning 边界修复与复测
 

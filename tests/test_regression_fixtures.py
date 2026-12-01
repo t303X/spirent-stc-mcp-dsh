@@ -70,14 +70,20 @@ def test_readme_manifest_matches_checked_in_files():
     assert match is not None
     manifest = json.loads(match[1])
     assert manifest["source_commit"] == "774e94d"
-    total = 0
+    listed = {entry["path"]: entry for entry in manifest["files"]}
+    actual = {
+        path.relative_to(GOLDEN).as_posix()
+        for path in GOLDEN.rglob("*")
+        if path.is_file() and path.name != "README.md"
+    }
+    assert actual == set(listed)
+    total = (GOLDEN / "README.md").stat().st_size
     for entry in manifest["files"]:
         data = (GOLDEN / entry["path"]).read_bytes()
         assert len(data) == entry["bytes"], entry["path"]
         assert hashlib.sha256(data).hexdigest() == entry["sha256"], entry["path"]
         total += len(data)
-    assert total == sum(entry["bytes"] for entry in manifest["files"])
-    assert total <= 200 * 1024
+    assert total <= manifest.get("budget_bytes", 200 * 1024)
 
 
 @pytest.mark.parametrize(("group", "case", "method", "kind", "paths", "scope"), RFC_CASES)

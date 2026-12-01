@@ -69,6 +69,7 @@ def _verify_object_state(
     objects: dict[str, ET.Element],
     relations: dict[tuple[str, str], set[str]],
     types: dict[str, dict],
+    effective_type_fn,
 ) -> None:
     object_id = obj.attrib["id"]
     writable = types[obj.tag]["writable"]
@@ -88,7 +89,7 @@ def _verify_object_state(
             if field == "Active"
             else "string"
             if field == "Name"
-            else writable[field]["type"]
+            else effective_type_fn(writable[field])
         )
         verify(_semantic_value(field, kind, owner.attrib[persisted]),
                _semantic_value(field, kind, expected), f"{alias}.{field}")
@@ -104,6 +105,41 @@ def _verify_object_state(
         verify(relations[object_id, relation], expected_ids, f"{alias}.{relation} target IDs")
 
 
+_ERRORED_BOOL_ENUM_ARGS = (
+    ("EnableCrc", "bool"),
+    ("EnableUndersize", "bool"),
+    ("EnableOversize", "bool"),
+    ("TrafficVerificationAbortOnFail", "bool"),
+    ("DurationMode", "enum"),
+    ("LoadUnits", "enum"),
+    ("LatencyType", "enum"),
+    ("LearningFreqMode", "enum"),
+    ("TrafficVerificationFreqMode", "enum"),
+)
+_ERRORED_NUMERIC_ARGS = (
+    "BurstSize",
+    "Crc",
+    "Undersize",
+    "Oversize",
+    "MaxLegalFrameSize",
+    "NumOfTrials",
+    "TrafficVerificationTxFrameCount",
+    "TrafficVerificationTxFrameRate",
+)
+
+
+def _normalize_load_list(raw: object) -> list:
+    if isinstance(raw, (list, tuple)):
+        loads = list(raw)
+    elif isinstance(raw, str):
+        loads = raw.split()
+    else:
+        loads = [raw]
+    if not loads:
+        raise ValueError("Rfc2889ErroredFramesFilteringConfig.CustomLoadList must not be empty")
+    return loads
+
+
 def _verify_errored_filtering_args(
     root: ET.Element, args: dict, unverified: list[str]
 ) -> None:
@@ -114,25 +150,35 @@ def _verify_errored_filtering_args(
             unverified.append(f"Rfc2889SetupErroredFramesFilteringTest.{key}")
         return
     verified_keys: set[str] = set()
-    for arg_name in ("EnableCrc", "EnableUndersize", "EnableOversize", "DurationMode"):
-        if arg_name in args:
-            arg_kind = "bool" if arg_name.startswith("Enable") else "enum"
-            verify(
-                _semantic_value(arg_name, arg_kind, config.attrib.get(arg_name, "")),
-                _semantic_value(arg_name, arg_kind, args[arg_name]),
-                f"Rfc2889ErroredFramesFilteringConfig.{arg_name}",
-            )
-            verified_keys.add(arg_name)
+    for arg_name, arg_kind in _ERRORED_BOOL_ENUM_ARGS:
+        if arg_name not in args:
+            continue
+        if arg_name not in config.attrib:
+            raise ValueError(f"Rfc2889ErroredFramesFilteringConfig.{arg_name} is missing from XML")
+        verify(
+            _semantic_value(arg_name, arg_kind, config.attrib[arg_name]),
+            _semantic_value(arg_name, arg_kind, args[arg_name]),
+            f"Rfc2889ErroredFramesFilteringConfig.{arg_name}",
+        )
+        verified_keys.add(arg_name)
+    numeric_fields = {
+        field: args[field] for field in _ERRORED_NUMERIC_ARGS if field in args
+    }
     if "Duration" in args:
-        number_fields(config, {"DurationSeconds": args["Duration"]})
+        mode = str(args.get("DurationMode") or config.attrib.get("DurationMode", "SECONDS")).upper()
+        target_attr = "DurationBursts" if mode == "BURSTS" else "DurationSeconds"
+        numeric_fields[target_attr] = args["Duration"]
         verified_keys.add("Duration")
+    if numeric_fields:
+        number_fields(config, numeric_fields)
+        verified_keys.update(key for key in _ERRORED_NUMERIC_ARGS if key in args)
     if "LoadList" in args:
         verify(
             config.attrib.get("LoadType"),
             "CUSTOM",
             "Rfc2889ErroredFramesFilteringConfig.LoadType",
         )
-        number_list(config, "CustomLoadList", list(args["LoadList"]))
+        number_list(config, "CustomLoadList", _normalize_load_list(args["LoadList"]))
         verified_keys.add("LoadList")
     for key in args:
         if key not in verified_keys:
@@ -163,7 +209,7 @@ def _parse_scoped_element(
 
 def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> dict:
     """Resolve created/bound aliases by scoped vendor export IDs and check the published graph."""
-    from .native_plan import config_types
+    from .native_plan import _effective_type, config_types
 
     root = xml_root(xml_path)
     project = root.find("Project")
@@ -306,6 +352,7 @@ def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> di
             objects,
             relations,
             types,
+            _effective_type,
         )
 
     return {
