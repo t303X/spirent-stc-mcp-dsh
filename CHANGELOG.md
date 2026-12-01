@@ -1,5 +1,10 @@
 # 变更记录
 
+## 2026-12-01 · `stc_api` 通用化（阶段 A–D）
+
+- 补充 `capabilities/api_catalog.json` 数值范围与命令参数索引并拆分 `config_types`/`commands`，以 `capabilities/command_policy.json` 替换 7 类静态白名单。
+- `stc_api` 原生计划支持 `create`/`config`/`perform` 通用步骤与 `check_objects_export` 通用回读；RFC 2889 广播改为 Python 配方展开，移除 `native.tcl` 特例分支。
+
 ## 2026-11-30（深夜）· #06 RFC 2889 learning 边界修复与复测
 
 - 独立复核发现 `#06` 全量首轮未过：助手问了 RFC 2889 的“学习模式”并承诺
