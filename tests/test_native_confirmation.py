@@ -24,12 +24,13 @@ def test_native_lookup_marks_catalog_only_entries_and_preserves_search_names():
 
     for name in (supported, command):
         description = native_plan.lookup(name, exact=True)
+        entry = native_plan.config_types().get(name) or native_plan.commands()[name]
         assert description == {
-            **native_plan.catalog()[name],
+            **entry,
             "creatable_in_plan": result["creatable_in_plan"][name],
             "creatable_types": result["creatable_types"],
         }
-        assert "creatable_in_plan" not in native_plan.catalog()[name]
+        assert "creatable_in_plan" not in entry
 
 
 def test_native_lookup_unknown_exact_names_object_and_suggests_search():

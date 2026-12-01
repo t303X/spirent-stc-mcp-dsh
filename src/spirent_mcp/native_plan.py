@@ -77,17 +77,30 @@ class Broadcast(StrictModel):
 
 
 @lru_cache(maxsize=1)
-def catalog():
-    data = json.loads((ROOT / "capabilities/api_catalog.json").read_text(encoding="utf-8"))
-    return {row["name"]: row for group in ("commands", "config_types") for row in data[group]}
+def _catalog_data() -> dict:
+    return json.loads((ROOT / "capabilities/api_catalog.json").read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=1)
+def config_types() -> dict[str, dict]:
+    return {row["name"]: row for row in _catalog_data()["config_types"]}
+
+
+@lru_cache(maxsize=1)
+def commands() -> dict[str, dict]:
+    return {row["name"]: row for row in _catalog_data()["commands"]}
 
 
 def lookup(query: str, exact: bool) -> dict:
     if not query.strip():
         raise ValueError("Supply a TestCenter object or command name.")
     creatable_types = list(get_args(ObjectType))
+    types = config_types()
+    cmds = commands()
     if exact:
-        row = catalog().get(query)
+        row = types.get(query)
+        if row is None:
+            row = cmds.get(query)
         if row is None:
             raise ValueError(
                 f"Unknown object '{query}'; use action=\"search\" to find vendor object names."
@@ -98,10 +111,21 @@ def lookup(query: str, exact: bool) -> dict:
             "creatable_types": creatable_types,
         }
     term = query.casefold()
-    matches = [name for name in catalog() if term in name.casefold()][:40]
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for pool in (types, cmds):
+        for name in pool:
+            if term in name.casefold() and name not in seen_set:
+                seen.append(name)
+                seen_set.add(name)
+                if len(seen) == 40:
+                    break
+        if len(seen) == 40:
+            break
     return {
-        "matches": matches,
-        "creatable_in_plan": {name: name in creatable_types for name in matches},
+        "matches": seen,
+        "kinds": {name: ("config_type" if name in types else "command") for name in seen},
+        "creatable_in_plan": {name: name in creatable_types for name in seen},
         "creatable_types": creatable_types,
     }
 
@@ -136,7 +160,7 @@ def preview(lab: str, plan: Objects | Broadcast) -> dict:
     if isinstance(plan, Objects):
         aliases = {"project": "Project", **{f"port{i+1}": "Port" for i in range(len(plan.ports))}}
         for step in plan.steps:
-            entry = catalog()[step.object_type]
+            entry = config_types()[step.object_type]
             if step.name in aliases or aliases.get(step.parent) not in entry["parents"]:
                 raise ValueError(f"Invalid alias or parent for {step.name}")
             if set(step.attributes) - set(entry["writable"]):

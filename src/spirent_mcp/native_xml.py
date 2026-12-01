@@ -40,7 +40,7 @@ def verified_scope() -> list[str]:
 
 def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> None:
     """Resolve created aliases by scoped vendor export IDs and check the published graph."""
-    from .native_plan import catalog
+    from .native_plan import config_types
 
     root = xml_root(xml_path)
     project = root.find("Project")
@@ -98,7 +98,7 @@ def check_objects_export(xml_path: Path, params: dict, readback_dir: Path) -> No
         verify(parents[obj].attrib["id"], parent_id, f"{alias} parent ID")
         aliases[alias] = obj
 
-        writable = catalog()[obj.tag]["writable"]
+        writable = config_types()[obj.tag]["writable"]
         for field, expected in step["attributes"].items():
             owner = obj
             if (obj.tag == "StreamBlock" and field in _STREAM_LOAD_FIELDS
