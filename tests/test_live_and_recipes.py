@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from spirent_mcp import benchmark_xml, native_plan, runs, server, traffic_xml, verdict
 from spirent_mcp.bench_models import RFC2544
 from spirent_mcp.bridge.tcl_bridge import TclBridge
-from spirent_mcp.traffic_models import Protocol
+from spirent_mcp.traffic_models import Protocol, Traffic
 
 LIVE_LAB = {
     "live-demo": {
@@ -378,6 +378,22 @@ def test_errored_filtering_and_igmpv2_validation_and_xml(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="errored filtering stream binding"):
         benchmark_xml.check_errored_filtering_export(bad_sb, claimed)
 
+    for pat, pat_ports, expected_paths in (
+        ("PAIR", ["1/1", "1/2"], ["1/1 -> 1/2"]),
+        ("BACKBONE", ["1/1", "1/2", "1/3"], ["1/1 -> 1/2", "1/1 -> 1/3"]),
+    ):
+        eff_pat = native_plan.ErroredFramesFiltering.model_validate({
+            "kind": "errored_frames_filtering",
+            "ports": pat_ports,
+            "traffic_pattern": pat,
+            "duration_sec": 10,
+            "loads_pct": [10],
+        })
+        pv_pat = native_plan.preview("offline-demo", eff_pat)
+        _, cl_pat, _ = native_plan.claim_entry(pv_pat["plan_id"], True)
+        pat_xml = _build_errored_filtering_xml(tmp_path / f"eff-{pat}.xml", cl_pat)
+        assert benchmark_xml.check_errored_filtering_export(pat_xml, cl_pat) == expected_paths
+
     igmp = native_plan.Igmpv2JoinLeave.model_validate({
         "kind": "igmpv2_join_leave",
         "ports": ["1/1", "1/2", "1/3"],
@@ -497,6 +513,88 @@ def test_verdict_evaluation_and_wiring_summary():
             "currently_bound": 2, "num_sessions": 5,
         },
     ])[0] == "FAIL"
+    assert verdict.evaluate_verdict("protocol", {}, [
+        {"row_type": "port", "port": "1/1", "rx_sig_frames": 1},
+    ])[0] == "FAIL"
+
+    # Empty rx_by_port must not reject valid expect=receive streams
+    assert verdict.evaluate_verdict(
+        "traffic",
+        {"expect": {"1/2": "receive"}, "max_loss_pct": 0.0},
+        [
+            {"row_type": "port", "port": "1/2", "rx_sig_frames": 100},
+            {
+                "row_type": "stream", "tx_port": "1/1", "rx_ports": ["1/2"],
+                "tx_frames": 100, "rx_by_port": {}, "frame_loss_pct": 0.0,
+            },
+        ],
+    )[0] == "PASS"
+
+    # Exclusive per-port partial loss check (0 < rx < tx, no expect) & missing rx_port
+    partial_v, partial_d = verdict.evaluate_verdict(
+        "traffic",
+        {"max_loss_pct": 1.0},
+        [{
+            "row_type": "stream", "tx_port": "1/1", "rx_ports": ["1/2", "1/3"],
+            "tx_frames": 100, "frame_loss_pct": 0.0, "rx_by_port": {"1/2": 100, "1/3": 90},
+        }],
+    )
+    assert partial_v == "FAIL"
+    assert partial_d["failures"][0]["reason"] == "per-port stream frame loss exceeded max_loss_pct"
+    assert partial_d["failures"][0]["rx_port"] == "1/3"
+
+    missing_rx_v, _ = verdict.evaluate_verdict(
+        "traffic",
+        {"max_loss_pct": 0.0},
+        [{
+            "row_type": "stream", "tx_port": "1/1", "rx_ports": ["1/2", "1/3"],
+            "tx_frames": 100, "frame_loss_pct": 0.0, "rx_by_port": {"1/2": 100},
+        }],
+    )
+    assert missing_rx_v == "FAIL"
+
+    # Zero tx_frames on one stream for expect=receive fails even if another stream delivered
+    assert verdict.evaluate_verdict(
+        "traffic",
+        {"expect": {"1/2": "receive"}},
+        [
+            {"row_type": "port", "port": "1/2", "rx_sig_frames": 50},
+            {"row_type": "stream", "tx_port": "1/1", "rx_ports": ["1/2"], "tx_frames": 0},
+        ],
+    )[0] == "FAIL"
+
+    # failed_joins > 0 with missing latency still FAILS; negative & NaN/inf metrics fail/ignored
+    assert verdict.evaluate_verdict(
+        "native",
+        {"threshold": {"metric": "leave_latency_us", "comparison": "at_most", "value": 500}},
+        [{"max_leave_latency_us": None, "failed_joins": "2"}],
+    )[0] == "FAIL"
+    assert verdict.evaluate_verdict(
+        "native",
+        {"threshold": {"metric": "rx_error_frames", "comparison": "at_most", "value": 0}},
+        [{"rx_error_frames": -1}],
+    )[0] == "FAIL"
+    assert verdict.evaluate_verdict(
+        "rfc2889",
+        {"threshold": {"metric": "forwarding_fps", "comparison": "at_least", "value": 100}},
+        [{"forwarding_fps": "NaN"}],
+    )[0] == "NOT_EVALUATED"
+
+    # Bidirectional RFC 2544 rejects non-unicast dst, and Traffic rejects inf duration
+    with pytest.raises(ValidationError, match="unicast dst_mac"):
+        RFC2544.model_validate({
+            "ports": ["1/1", "1/2"], "test_type": "throughput", "direction": "bidirectional",
+            "stream": {"src_mac": "00:10:94:00:01:01", "dst_mac": "ff:ff:ff:ff:ff:ff"},
+        })
+    with pytest.raises(ValidationError):
+        Traffic.model_validate({
+            "ports": ["1/1", "1/2"],
+            "streams": [{
+                "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_pps": 10,
+                "mac_src": "00:10:94:00:01:01", "mac_dst": "00:10:94:00:01:02",
+            }],
+            "duration_sec": float("inf"),
+        })
 
     wiring = verdict.build_wiring_summary(LIVE_LAB["live-demo"], "rfc2889", {
         "ports": ["1/1", "1/2", "1/3"], "topology": "pair",
@@ -734,8 +832,11 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     worker.join(timeout=5)
     assert panic_res["mode"] == "live"
     assert out["state"] == "stopped"
+    assert out["sanity"]["stopped_observed"] is True
     assert out["sanity"]["ports_released"] is True
     assert out["sanity"]["emergency_release"]["ports_released"] is True
+    assert Path(out["docx"]).is_file()
+    bridge_stop.close.assert_called()
     bridge_stop.interrupt.assert_not_called()
 
     # 4. Post-measurement release error preserves collected rows while reporting state=error
@@ -836,9 +937,172 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     bridge_verr = Mock(spec=TclBridge)
     bridge_verr.eval.side_effect = eval_proto
     _live_mock_runtime(monkeypatch, tmp_path / "ve", bridge_verr)
-    monkeypatch.setattr(runs, "evaluate_verdict", Mock(side_effect=RuntimeError("verdict bug")))
-    res_ve = runs.run("protocol", "live-demo", streamless_proto, "live")
-    assert res_ve["state"] == "error"
-    assert "verdict bug" in res_ve["error"]
-    assert len(res_ve["rows"]) == 2
-    assert runs.status(res_ve["run_id"])["state"] == "error"
+    with monkeypatch.context() as mp:
+        mp.setattr(runs, "evaluate_verdict", Mock(side_effect=RuntimeError("verdict bug")))
+        res_ve = runs.run("protocol", "live-demo", streamless_proto, "live")
+        assert res_ve["state"] == "error"
+        assert "verdict bug" in res_ve["error"]
+        assert len(res_ve["rows"]) == 2
+        assert runs.status(res_ve["run_id"])["state"] == "error"
+
+    # 8. Live traffic, protocol+streams, and native sequencer (unmocked XML check)
+    bridge_traf = Mock(spec=TclBridge)
+
+    def eval_traf(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            return json.dumps([{"port": "1/1", "link_status": "UP"}])
+        if "stage2_traffic_live_poll" in cmd:
+            return json.dumps({"running": True, "generator_states": {"1/1": "RUNNING"}})
+        if "stage2_traffic_live_collect" in cmd:
+            return json.dumps([
+                {"row_type": "port", "port": "1/2", "rx_sig_frames": 100},
+                {
+                    "row_type": "stream", "tx_port": "1/1", "rx_ports": ["1/2"],
+                    "tx_frames": 100, "rx_frames": 100, "frame_loss_pct": 0.0,
+                    "rx_by_port": {"1/2": 100},
+                },
+            ])
+        if "stage2_live_release" in cmd:
+            return json.dumps({
+                "stop": {"stopped_observed": True, "errors": []},
+                "release": {"ports_released": True, "errors": []},
+            })
+        return "OK"
+
+    bridge_traf.eval.side_effect = eval_traf
+    _live_mock_runtime(monkeypatch, tmp_path / "tr", bridge_traf)
+    res_tr = runs.run("traffic", "live-demo", {
+        "ports": ["1/1", "1/2"],
+        "streams": [{
+            "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_pps": 10,
+            "mac_src": "00:10:94:00:01:01", "mac_dst": "00:10:94:00:01:02",
+        }],
+        "expect": {"1/2": "receive"},
+        "max_loss_pct": 0.0,
+        "duration_sec": 0.05,
+    }, "live")
+    assert res_tr["state"] == "completed"
+    assert res_tr["verdict"] == "PASS"
+    assert res_tr["sanity"]["traffic_sent"] is True
+    assert Path(res_tr["docx"]).is_file()
+
+    # Protocol WITH companion stream in live mode
+    bridge_ps = Mock(spec=TclBridge)
+
+    def eval_ps(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            return "[]"
+        if "stage2_protocol_live_poll" in cmd:
+            return json.dumps({"all_up": True, "sessions": []})
+        if "stage2_traffic_live_poll" in cmd:
+            return json.dumps({"running": True, "generator_states": {"1/1": "RUNNING"}})
+        if "stage2_protocol_live_collect" in cmd:
+            return json.dumps([
+                {"row_type": "protocol", "protocol": "ospf", "port": "1/1", "adjacency_status": "FULL"},  # noqa: E501
+                {"row_type": "protocol", "protocol": "ospf", "port": "1/2", "adjacency_status": "FULL"},  # noqa: E501
+                {"row_type": "port", "port": "1/2", "rx_sig_frames": 50},
+            ])
+        if "stage2_live_release" in cmd:
+            return json.dumps({
+                "stop": {"stopped_observed": True, "errors": []},
+                "release": {"ports_released": True, "errors": []},
+            })
+        return "OK"
+
+    bridge_ps.eval.side_effect = eval_ps
+    _live_mock_runtime(monkeypatch, tmp_path / "ps", bridge_ps)
+    res_ps = runs.run("protocol", "live-demo", {**_multi_ospf_payload(), "duration_sec": 0.05}, "live")  # noqa: E501
+    assert res_ps["state"] == "completed"
+    assert res_ps["verdict"] == "PASS"
+    assert res_ps["sanity"]["traffic_sent"] is True
+
+    # Native sequencer live run using real unmocked XML verification (eff XML + check_objects mock)
+    nat_model = native_plan.ErroredFramesFiltering.model_validate({
+        "kind": "errored_frames_filtering", "ports": ["1/1", "1/2"], "traffic_pattern": "PAIR",
+        "duration_sec": 10, "loads_pct": [10], "trials": 1,
+        "enable_crc": True, "enable_undersize": False, "enable_oversize": False,
+        "threshold": {"metric": "rx_error_frames", "comparison": "at_most", "value": 0},
+    })
+    nat_pv = native_plan.preview("live-demo", nat_model, mode="live")
+    _, nat_claimed, _ = native_plan.claim_entry(nat_pv["plan_id"], True)
+
+    bridge_nat = Mock(spec=TclBridge)
+
+    def eval_nat(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            _build_errored_filtering_xml(manifest.with_name("pending.xml"), nat_claimed)
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            return "[]"
+        if "stage2_native_live_kind" in cmd:
+            return "sequencer"
+        if "stage2_sequencer_live_poll" in cmd:
+            return json.dumps({"running": False, "state": "IDLE"})
+        if "stage2_native_live_collect" in cmd:
+            return json.dumps([{"error_type": "CRC", "rx_sig_frames": 0}])
+        if "stage2_live_release" in cmd:
+            return json.dumps({
+                "stop": {"stopped_observed": True, "errors": []},
+                "release": {"ports_released": True, "errors": []},
+            })
+        return "OK"
+
+    bridge_nat.eval.side_effect = eval_nat
+    _live_mock_runtime(monkeypatch, tmp_path / "na", bridge_nat)
+    with monkeypatch.context() as mp_nat:
+        mp_nat.setattr(
+            runs,
+            "check_objects_export",
+            Mock(return_value={
+                "consumed_aliases": [], "created_by_perform": {}, "unverified_args": [],
+            }),
+        )
+        res_nat = runs.run("native", "live-demo", nat_claimed, "live")
+    assert res_nat["state"] == "completed"
+    assert res_nat["verdict"] == "PASS"
+    assert res_nat["sanity"]["xml_fields_verified"] is True
+    assert Path(res_nat["docx"]).is_file()
+
+    # Cancelled run with failed release still marks state=stopped AND surfaces release error
+    bridge_cf = Mock(spec=TclBridge)
+    emerg_cf = Mock(spec=TclBridge)
+    cf_poll = threading.Event()
+
+    def eval_cf(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            return "[]"
+        if "stage2_sequencer_live_poll" in cmd:
+            cf_poll.set()
+            return json.dumps({"running": True, "state": "RUNNING"})
+        if "stage2_live_release" in cmd:
+            return json.dumps({
+                "stop": {"stopped_observed": False, "errors": []},
+                "release": {"ports_released": False, "errors": ["locked"]},
+            })
+        return "OK"
+
+    bridge_cf.eval.side_effect = eval_cf
+    emerg_cf.eval.return_value = json.dumps({"ports_released": False, "errors": ["locked"]})
+    _live_mock_runtime(monkeypatch, tmp_path / "cf", bridge_cf, [emerg_cf])
+    out_cf: dict = {}
+    w_cf = threading.Thread(target=lambda: out_cf.update(runs.run("rfc2544", "live-demo", params, "live")))  # noqa: E501
+    w_cf.start()
+    assert cf_poll.wait(timeout=3)
+    runs.panic()
+    w_cf.join(timeout=5)
+    assert out_cf["state"] == "stopped"
+    assert "Failed to release" in out_cf["error"]
+    assert out_cf["sanity"]["ports_released"] is False

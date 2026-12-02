@@ -1,6 +1,6 @@
 # 参数、配方与测试报告口径
 
-四个配置工具的外层参数为 `lab, params, mode="offline", confirmed_by_user=false`（`mode="live"` 时必须经用户确认接线/方案后传 `confirmed_by_user=true`）。台架、端口、速率等明确需求优先。下表默认值**仅适用于 stc_rfc2544、stc_rfc2889、stc_traffic、stc_protocol 四个配置工具**；stc_api 的原生计划没有服务默认值（见“原生计划”）。
+四个配置工具的外层参数为 `lab, params, mode="offline", confirmed_by_user=false`（`mode="live"` 时必须经用户确认接线/方案后传 `confirmed_by_user=true`）。台架、端口、速率等明确需求优先。下表默认值**仅适用于 stc_rfc2544、stc_rfc2889、stc_traffic、stc_protocol 四个配置工具**；stc_api 的通用 `objects` 计划与各配方**必填项**没有服务默认值（配方可省参数见“原生计划”）。
 
 | 方法 test_type | 特有默认参数 | threshold.metric |
 |---|---|---|
@@ -44,9 +44,9 @@ RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbon
 **原生计划。** `stc_api` 的外层仅有 `request`。查目录用 `{action:"search"或"describe",query}`：`search` 会同时返回匹配的 `config_types` 与 `commands`（含 `kinds`、`creatable_in_plan`、`performable_in_plan` 与 `truncated`）；`describe` 返回完整参数规格及可执行标志。查特定 RFC 基准时可按 RFC 编号（如 `"3918"`、`"2889"`）与协议名同时检索；先确认关键对象/命令的 `creatable_in_plan`/`performable_in_plan` 均为 `true` 才可预览，为 `false` 或端口不足时直接说明缺口并停止。预览用 `{action:"plan",lab,plan,mode:"offline"|"live"}`：
 
 - **`kind:"broadcast_forwarding"`（RFC 2889 广播转发配方）**：必填 `ports`（至少 3 口、最多 15 口，首口发、其余口收）、`frame_sizes`、`duration_sec`、`min_pct`、`initial_pct`、`max_pct`（均无服务默认值，未提供时标“暂用参考值（待确认）”，不得称默认值），可选真机 `threshold`（`forwarding_fps`/`throughput_pct`）。若用户未给 `frame_sizes`/`duration_sec`，应在确认 `plan_id` 时**一并**确认这两项暂用参考值，收到确认答复即可提交同一 `plan_id`（勿先仅问参数再重复询问同一 `plan_id`）。`preview` 自动生成占位 `endpoints`（`02:00:00:00:00:0N`、`198.18.0.N/16`，仅 MAC+IPv4，非五元组）并展开为 `EmulatedDeviceGenParams` + `DeviceGenConfigExpand` + `Rfc2889SetupBroadcastFrameForwardingTest` 步骤；仅生成纯 L2 EthernetII 广播帧（`ff:ff:ff:ff:ff:ff`），`sanity.absent_layers` 为 `vlan`、`l4_5tuple`。
-- **`kind:"errored_frames_filtering"`（RFC 2889 错帧过滤配方）**：必填 `ports`（2–15 口）、`duration_sec`、`loads_pct`，可选 `traffic_pattern`（`PAIR`/`MESH`/`BACKBONE`，默认 `MESH`）、`trials`（默认 1）、`enable_crc`/`enable_undersize`/`enable_oversize`（默认全开，至少开一类）、`crc_frame_size`（默认 64）/ `undersize_frame_size`（默认 63）/ `oversize_frame_size`（默认 1523）/ `max_legal_frame_size`（默认 1518）及可选真机 `threshold`（`metric:"rx_error_frames", comparison:"at_most", value:0`）。展开为设备与 `Rfc2889SetupErroredFramesFilteringTest`。
-- **`kind:"igmpv2_join_leave"`（RFC 3918 IGMPv2 入组/离组时延配方）**：必填 `ports`（2–9 口，首口为组播源、其余口为 IGMPv2 主机口）、`frame_sizes`、`loads_pct`、`group_counts`，可选 `group_ip_base`（默认 `225.0.0.1`）、`group_ip_step`（默认 `2`）、`trials`（默认 1）及可选真机 `threshold`（`join_latency_us`/`leave_latency_us`/`frame_loss_pct`）。展开时固化每口独立网段（`198.18.<N>.1/24`）、`DeviceGenTopLevelIf -> Ipv4If`、`MulticastHostGenProtocolParams(IGMP_V2)`、`LearningFreqMode=LEARN_EVERY_TOPOLOGY_CHANGE` 与 `Rfc3918SetupJoinLeaveLatencyTest`。
-- **`kind:"objects"`（通用步骤计划）**：填 `ports`、`steps`（最多 64 步），端口别名从 `port1` 起，项目根别名为 `project`。每步按 `op` 区分：
+- **`kind:"errored_frames_filtering"`（RFC 2889 错帧过滤配方）**：必填 `ports`（2–15 口；`PAIR` 须正好 2 口）、`duration_sec`、`loads_pct`，可选 `traffic_pattern`（`PAIR`/`MESH`/`BACKBONE`，默认 `MESH`）、`trials`（默认 1）、`enable_crc`/`enable_undersize`/`enable_oversize`（默认全开，至少开一类）、`crc_frame_size`（默认 64）/ `undersize_frame_size`（默认 63）/ `oversize_frame_size`（默认 1523）/ `max_legal_frame_size`（默认 1518）及可选真机 `threshold`（`metric:"rx_error_frames", comparison:"at_most"` 与必填 `value`，如 `0`）。展开为设备与 `Rfc2889SetupErroredFramesFilteringTest`。
+- **`kind:"igmpv2_join_leave"`（RFC 3918 IGMPv2 入组/离组时延配方）**：必填 `ports`（2–9 口，首口为组播源、其余口为 IGMPv2 主机口）、`frame_sizes`、`loads_pct`、`group_counts`（1–32000），可选 `group_ip_base`（默认 `225.0.0.1`）、`group_ip_step`（默认 `2`）、`trials`（默认 1）及可选真机 `threshold`（`join_latency_us`/`leave_latency_us`/`frame_loss_pct`）。展开时固化每口独立网段（`198.18.<N>.1/24`）、`DeviceGenTopLevelIf -> Ipv4If`、`MulticastHostGenProtocolParams(IGMP_V2)`、`LearningFreqMode=LEARN_EVERY_TOPOLOGY_CHANGE` 与 `Rfc3918SetupJoinLeaveLatencyTest`。
+- **`kind:"objects"`（通用步骤计划）**：填 `ports`、`steps`（最多 64 步，无自带观测时长；若 `mode="live"` 下发固定流未配时长，服务默认观测 `10` 秒），端口别名从 `port1` 起，项目根别名为 `project`。每步按 `op` 区分：
   - `op:"create"`（默认可省）：`name`、`object_type`、`parent`（默认 `project`；注意 `EthIIIf`、`VlanIf`、`Ipv4If`/`Ipv6If` 均是 `EmulatedDevice`/`Host`/`Router` 的直接子级，如 `parent:"dev1"`，切勿把 `VlanIf` 的 `parent` 设为 `eth1`）、`attributes`（标量，不含 `handle`）、`targets`（关系名→别名列表，如 `AffiliationPort`、`SelectedPort`、`StackedOnEndpoint`、`TopLevelIf`；层叠关系靠 `targets:{"StackedOnEndpoint":["eth1"]}` 逐层向上挂载）。最底层接口 `EthIIIf` 的 `targets` 留空。
   - `op:"config"`：`ref`（必须是先前 `create` 的对象别名，不能是 `portN`/`project`/`bind`）、非空 `attributes`/`targets`。
   - `op:"perform"`：`command`、`args`（非句柄可写参数，支持标量或列表）、`refs`（来自目录 `handle_args` 的句柄参数→别名列表）、可选 `bind`（当 `readonly` 含 `ReturnList` 时捕获返回句柄为新别名）。
@@ -65,7 +65,7 @@ RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbon
 - **目标台架 / 模式**：<lab>（<offline / live>）
 - **当前状态 / 结论**：<待用户确认真机接线与通过条件 / 待确认（plan_id=...） / 离线配置已导出（未发流） / verdict（PASS/FAIL/OBSERVED） / 已停止（stopped） / 失败（error）>
 - **配置文件（XML）**：<回执 xml 路径；预览或失败时填“未生成”>
-- **Word 用例文档（DOCX）**：<成功导出或完成/停止执行时的回执 `docx` 路径；若使用 `stc_api` 的 `action="export_docx"` 合并导出，可传 `cases=[{run_id, case_id?, case_name?, objective?, complexity?}]`（`1–20` 条、`complexity` 限 `"低"`/`"中"`/`"高"`）、`title` 与单文件 `filename`（不含路径分隔符或保留设备名且以 `.docx` 结尾）并附返回 `docx` 路径>
+- **Word 用例文档（DOCX）**：<成功导出或已有 `xml` 后完成/停止执行时的回执 `docx` 路径（未生成 `xml` 时无此字段）；若使用 `stc_api` 的 `action="export_docx"` 合并导出，可传 `cases=[{run_id, case_id?, case_name?, objective?, complexity?}]`（`1–20` 条、`complexity` 限 `"低"`/`"中"`/`"高"`）、`title` 与单文件 `filename`（不含路径分隔符或保留设备名且以 `.docx` 结尾）并附返回 `docx` 路径>
 
 ### 2. 物理接线拓扑
 | 仪表端口 | 角色与流向 | DUT 接线建议 | 台架速率 / 介质 |

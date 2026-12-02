@@ -140,6 +140,11 @@ class RFC2544(BenchmarkPorts):
     @model_validator(mode="after")
     def validate_method(self) -> RFC2544:
         self.validate_ports(self.ports)
+        if self.direction == "bidirectional" and self.stream is not None:
+            if not _unicast_mac(self.stream.dst_mac):
+                raise ValueError("bidirectional RFC 2544 stream requires a unicast dst_mac")
+            if self.stream.dst_ip is not None and not _unicast_ip(self.stream.dst_ip):
+                raise ValueError("bidirectional RFC 2544 stream requires a unicast dst_ip")
         if self.stream is not None and self.stream.src_ip is None and self.learning == "l3":
             raise ValueError("l3 learning with a custom stream requires IPv4 addresses")
         if self.search is not None and self.test_type != "throughput":

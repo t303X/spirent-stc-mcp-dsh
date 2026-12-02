@@ -92,14 +92,14 @@ _WINDOWS_RESERVED_STEMS = frozenset({
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 })
-_DOCX_FILENAME_RE = re.compile(r"^[^/\\:*?\"<>|\x00-\x1f]+\.docx$", re.IGNORECASE)
+_DOCX_FILENAME_RE = re.compile(r"^[^/\\:*?\"<>|\x00-\x1f\x7f]+\.docx$", re.IGNORECASE)
 
 
 def sanitize_docx_filename(filename: str) -> str:
     """Validate that ``filename`` is a safe single ``.docx`` basename without path traversal."""
     if not isinstance(filename, str) or not _DOCX_FILENAME_RE.fullmatch(filename):
         raise ValueError("filename must be a valid single filename ending in .docx")
-    if filename in {".", ".."} or any(ord(ch) < 32 for ch in filename):
+    if filename in {".", ".."} or any(ord(ch) < 32 or ord(ch) == 127 for ch in filename):
         raise ValueError("filename contains invalid path or control characters")
     stem = Path(filename).stem.rstrip(". ").upper()
     if not stem or stem in _WINDOWS_RESERVED_STEMS:
@@ -120,6 +120,12 @@ def _role_palette(roles: list[str]) -> tuple[str, tuple[int, int, int], tuple[in
     has_tx = "TX" in joined
     has_rx = "RX" in joined
     if "Protocol:" in joined or "IGMPv2 Host" in joined:
+        if has_tx and has_rx:
+            return "PROTO+TX/RX", (237, 233, 254), (109, 40, 217)
+        if has_tx:
+            return "PROTO+TX", (237, 233, 254), (109, 40, 217)
+        if has_rx:
+            return "PROTO+RX", (237, 233, 254), (109, 40, 217)
         return "PROTO", (237, 233, 254), (109, 40, 217)
     if "Monitor" in joined or "Silent" in joined:
         return "OBS", (254, 243, 199), (180, 83, 9)
@@ -231,9 +237,7 @@ def render_topology_png(
     for idx, prow in enumerate(port_rows):
         port_name = prow["port"]
         roles = list(prow.get("roles") or ["Active"])
-        short_role = roles[0].split("（", 1)[0]
-        if len(roles) > 1:
-            short_role = f"{short_role} + {roles[1].split('（', 1)[0]}"
+        short_role = " + ".join(re.split(r"[（(]", role, maxsplit=1)[0].strip() for role in roles)
         badge, bg_col, fg_col = _role_palette(roles)
         cx = int(box_x0 + 40 + step * (idx + 0.5))
         centers[port_name] = cx
@@ -473,18 +477,33 @@ def _build_preconditions(
     ]
     if missing_speed:
         lines.append("3、当前台架物理端口速率未配置，百分比速率暂无法折算为精确 bps。")
+    vlan_ids: list[int] = []
+    if isinstance(params.get("stream"), dict) and params["stream"].get("vlan_id") is not None:
+        vlan_ids.append(int(params["stream"]["vlan_id"]))
+    for stream in params.get("streams") or []:
+        if stream.get("vlan_id") is not None and int(stream["vlan_id"]) not in vlan_ids:
+            vlan_ids.append(int(stream["vlan_id"]))
+    vlan_suffix = (
+        f"（对接端口须作为 Trunk/Tagged 放行 VLAN {', '.join(map(str, vlan_ids))}）"
+        if vlan_ids else ""
+    )
+
     if method == "rfc2544":
         learning = params.get("learning")
         if learning == "l2":
-            vlan_id = (params.get("stream") or {}).get("vlan_id")
-            vlan_note = f"（对接端口须作为 Trunk/Tagged 放行 VLAN {vlan_id}）" if vlan_id else ""
-            lines.append(f"{len(lines) + 1}、DUT 已启用二层转发与 MAC 地址学习能力{vlan_note}。")
+            lines.append(f"{len(lines) + 1}、DUT 已启用二层转发与 MAC 地址学习能力{vlan_suffix}。")
         elif learning == "l3":
-            lines.append(f"{len(lines) + 1}、DUT 已启用三层路由转发与 ARP/IP 学习能力。")
-    elif method == "protocol":
+            lines.append(
+                f"{len(lines) + 1}、DUT 已启用三层路由转发与 ARP/IP 学习能力{vlan_suffix}。",
+            )
+        elif vlan_suffix:
+            lines.append(f"{len(lines) + 1}、DUT 对接端口已完成 VLAN 配置{vlan_suffix}。")
+    elif method in {"traffic", "protocol"} and vlan_suffix and method == "traffic":
+        lines.append(f"{len(lines) + 1}、DUT 对接端口已完成 VLAN 透传/隔离配置{vlan_suffix}。")
+    if method == "protocol":
         needs = _protocol_labels(params, _PROTOCOL_NEEDS)
         note = "、".join(needs) if needs else "对应协议对端参数"
-        lines.append(f"{len(lines) + 1}、DUT 对应互联接口已配置同网段地址及 {note}。")
+        lines.append(f"{len(lines) + 1}、DUT 对应互联接口已配置同网段地址及 {note}{vlan_suffix}。")
     elif params.get("kind") == "igmpv2_join_leave":
         lines.append(
             f"{len(lines) + 1}、DUT 已开启 IGMPv2 组播路由或 Snooping，"
@@ -564,10 +583,11 @@ def _build_steps(
         kind = params.get("kind", "objects")
         if kind == "broadcast_forwarding":
             rx_ports = ",".join(params["ports"][1:])
+            step_count = len(params.get("steps") or []) or (4 * len(params["ports"]) + 1)
             steps.append(
-                f"2、按 broadcast_forwarding 配方展开 13 步：{params['ports'][0]} 为广播发送口"
-                f"（ff:ff:ff:ff:ff:ff），{rx_ports} 为接收口；帧长 {params['frame_sizes']} 字节，"
-                f"每轮 {params['duration_sec']} 秒，二分搜索 "
+                f"2、按 broadcast_forwarding 配方展开 {step_count} 步：{params['ports'][0]} "
+                f"为广播发送口（ff:ff:ff:ff:ff:ff），{rx_ports} 为接收口；帧长 "
+                f"{params['frame_sizes']} 字节，每轮 {params['duration_sec']} 秒，二分搜索 "
                 f"{params['min_pct']}%–{params['max_pct']}%（初始 {params['initial_pct']}%）。",
             )
         elif kind == "errored_frames_filtering":
@@ -773,6 +793,8 @@ def write_cases_docx(
     title: str | None = None,
 ) -> Path:
     """Render 1..N TestCenter cases into a Word .docx matching the course case-table template."""
+    if not case_records:
+        raise ValueError("case_records must not be empty")
     doc = Document(str(TEMPLATE_PATH))
     body = doc.element.body
     tbl_proto = deepcopy(doc.tables[0]._tbl)

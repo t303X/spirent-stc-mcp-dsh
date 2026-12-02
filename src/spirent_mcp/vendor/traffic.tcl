@@ -254,16 +254,18 @@ proc stage2_traffic_live_rows {ports} {
                     lappend rxLocs [stage2_json_str [dict get $locMap $rxH]]
                 }
             }
-            set txFrames 0
-            set rxFrames 0
+            set txFrames ""
+            set rxFrames ""
             set expectedRxFrames ""
             set nativeLost ""
             set nativeLossPct ""
             set minLat ""
             set avgLat ""
             set maxLat ""
-            set rxByPortPairs {}
-            if {$stats ne "" && [keylget stats status]} {
+            set rxByPortDict [dict create]
+            set statsOk 0
+            catch {set statsOk [expr {$stats ne "" && [keylget stats status]}]}
+            if {$statsOk} {
                 catch {set txFrames [keylget stats $p.stream.$sb.tx.total_pkts]}
                 catch {set rxFrames [keylget stats $p.stream.$sb.rx.total_pkts]}
                 catch {set minLat [keylget stats $p.stream.$sb.rx.min_delay]}
@@ -273,11 +275,18 @@ proc stage2_traffic_live_rows {ports} {
             catch {
                 set txResList [stc::get $sb -children-TxStreamResults]
                 if {[llength $txResList]} {
-                    catch {set expectedRxFrames [stc::get [lindex $txResList 0] -ExpectedRxFrameCount]}
+                    set tr0 [lindex $txResList 0]
+                    if {![stage2_is_json_num $txFrames]} {
+                        catch {set txFrames [stc::get $tr0 -FrameCount]}
+                    }
+                    catch {set expectedRxFrames [stc::get $tr0 -ExpectedRxFrameCount]}
                 }
                 set rxSumList [stc::get $sb -children-RxStreamSummaryResults]
                 if {[llength $rxSumList]} {
                     set rs0 [lindex $rxSumList 0]
+                    if {![stage2_is_json_num $rxFrames]} {
+                        catch {set rxFrames [stc::get $rs0 -FrameCount]}
+                    }
                     catch {set nativeLost [stc::get $rs0 -DroppedFrameCount]}
                     catch {set nativeLossPct [stc::get $rs0 -DroppedFramePercent]}
                     if {[catch {set perRx [stc::get $rs0 -summaryresultchild-Targets]}] == 0} {
@@ -289,21 +298,30 @@ proc stage2_traffic_live_rows {ports} {
                             if {$ana ne ""} {catch {set rxP [stc::get $ana -parent]}}
                             if {$rxP ne "" && [dict exists $locMap $rxP]} {
                                 catch {set rCnt [stc::get $rxRes -FrameCount]}
-                                lappend rxByPortPairs [stage2_json_str [dict get $locMap $rxP]] [stage2_json_num $rCnt 0]
+                                set rLoc [dict get $locMap $rxP]
+                                set rNum [expr {[stage2_is_json_num $rCnt] ? double($rCnt) : 0.0}]
+                                set prev [expr {[dict exists $rxByPortDict $rLoc] ? [dict get $rxByPortDict $rLoc] : 0.0}]
+                                dict set rxByPortDict $rLoc [expr {$prev + $rNum}]
                             }
                         }
                     }
                 }
             }
+            set rxByPortPairs {}
+            dict for {rLoc rTotal} $rxByPortDict {
+                lappend rxByPortPairs [stage2_json_str $rLoc] [stage2_json_num $rTotal 0]
+            }
             set txNum [expr {[stage2_is_json_num $txFrames] ? double($txFrames) : 0.0}]
             set rxNum [expr {[stage2_is_json_num $rxFrames] ? double($rxFrames) : 0.0}]
-            if {[stage2_is_json_num $expectedRxFrames] && double($expectedRxFrames) > 0} {
+            if {[stage2_is_json_num $expectedRxFrames] && double($expectedRxFrames) >= 0} {
                 set expectedTotal [expr {double($expectedRxFrames)}]
             } else {
-                set rxMult [expr {[llength $rxLocs] > 0 ? [llength $rxLocs] : 1}]
-                set expectedTotal [expr {$txNum * $rxMult}]
+                set expectedTotal [expr {$txNum * [llength $rxLocs]}]
             }
-            if {[stage2_is_json_num $nativeLost] && [stage2_is_json_num $nativeLossPct]} {
+            if {$expectedTotal <= 0} {
+                set lost 0.0
+                set lossPct 0.0
+            } elseif {[stage2_is_json_num $nativeLost] && [stage2_is_json_num $nativeLossPct]} {
                 set lost [expr {double($nativeLost) >= 0 ? double($nativeLost) : 0.0}]
                 set lossPct [expr {double($nativeLossPct) >= 0 ? double($nativeLossPct) : 0.0}]
             } else {
@@ -384,20 +402,26 @@ proc stage2_protocol_live_poll {} {
         set state ""
         switch -- $proto {
             bgp {
-                set cfg [stc::get $h -children-BgpRouterConfig]
-                catch {set state [stc::get $cfg -RouterState]}
+                set cfg ""
+                catch {set cfg [stc::get $h -children-BgpRouterConfig]}
+                if {$cfg ne ""} {catch {set state [stc::get $cfg -RouterState]}}
                 set up [expr {[string equal -nocase $state "ESTABLISHED"]}]
             }
             ospf {
-                set cfg [stc::get $h -children-Ospfv2RouterConfig]
-                catch {set state [stc::get $cfg -AdjacencyStatus]}
+                set cfg ""
+                catch {set cfg [stc::get $h -children-Ospfv2RouterConfig]}
+                if {$cfg ne ""} {catch {set state [stc::get $cfg -AdjacencyStatus]}}
                 set up [expr {[string equal -nocase $state "FULL"]}]
             }
             dhcp {
                 set target [dict get $session num_sessions]
                 set bound 0
                 set stats ""
-                if {![catch {set stats [sth::emulation_dhcp_stats -handle $h -action collect -mode session]}] && $stats ne "" && [keylget stats status]} {
+                set statsOk 0
+                if {![catch {set stats [sth::emulation_dhcp_stats -handle $h -action collect -mode session]}]} {
+                    catch {set statsOk [expr {$stats ne "" && [keylget stats status]}]}
+                }
+                if {$statsOk} {
                     catch {set bound [keylget stats group.$h.currently_bound]}
                 }
                 set state "bound:$bound/$target"
@@ -432,10 +456,14 @@ proc stage2_protocol_live_collect {params ports} {
         set session [dict get $entry session]
         switch -- $proto {
             bgp {
-                set cfg [stc::get $h -children-BgpRouterConfig]
+                set cfg ""
+                catch {set cfg [stc::get $h -children-BgpRouterConfig]}
                 set state ""
-                catch {set state [stc::get $cfg -RouterState]}
-                set res [stc::get $cfg -children-BgpRouterResults]
+                set res {}
+                if {$cfg ne ""} {
+                    catch {set state [stc::get $cfg -RouterState]}
+                    catch {set res [stc::get $cfg -children-BgpRouterResults]}
+                }
                 set upCnt 0
                 set txOpen 0
                 set rxOpen 0
@@ -472,12 +500,16 @@ proc stage2_protocol_live_collect {params ports} {
                 ]]
             }
             ospf {
-                set cfg [stc::get $h -children-Ospfv2RouterConfig]
+                set cfg ""
+                catch {set cfg [stc::get $h -children-Ospfv2RouterConfig]}
                 set rstate ""
                 set adj ""
-                catch {set rstate [stc::get $cfg -RouterState]}
-                catch {set adj [stc::get $cfg -AdjacencyStatus]}
-                set res [stc::get $cfg -children-Ospfv2RouterResults]
+                set res {}
+                if {$cfg ne ""} {
+                    catch {set rstate [stc::get $cfg -RouterState]}
+                    catch {set adj [stc::get $cfg -AdjacencyStatus]}
+                    catch {set res [stc::get $cfg -children-Ospfv2RouterResults]}
+                }
                 set upCnt 0
                 set txHello 0
                 set rxHello 0
@@ -508,7 +540,11 @@ proc stage2_protocol_live_collect {params ports} {
                 set totalBound 0
                 set failed 0
                 set stats ""
-                if {![catch {set stats [sth::emulation_dhcp_stats -handle $h -action collect -mode session]}] && $stats ne "" && [keylget stats status]} {
+                set statsOk 0
+                if {![catch {set stats [sth::emulation_dhcp_stats -handle $h -action collect -mode session]}]} {
+                    catch {set statsOk [expr {$stats ne "" && [keylget stats status]}]}
+                }
+                if {$statsOk} {
                     catch {set attempted [keylget stats group.$h.total_attempted]}
                     catch {set bound [keylget stats group.$h.currently_bound]}
                     catch {set totalBound [keylget stats group.$h.total_bound]}

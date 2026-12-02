@@ -31,6 +31,7 @@ REQUIRED_FILES = (
     "capabilities/api_catalog.json",
     "capabilities/command_policy.json",
     "dsh/skill.mjs",
+    "dsh/tool-scope.mjs",
     "dsh/testcenter/SKILL.md",
     "dsh/testcenter/references/methods-and-report.md",
     "scripts/register_dsh.py",

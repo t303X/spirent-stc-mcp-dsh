@@ -50,8 +50,8 @@ proc stage2_open {chassis locations {mode offline} {break_locks 0}} {
     } elseif {$mode eq "live"} {
         set opts [list -device $chassis -port_list $locations]
         if {$break_locks} {lappend opts -break_locks 1}
-        set result [stage2_checked [sth::connect {*}$opts]]
         if {[catch {
+            set result [stage2_checked [sth::connect {*}$opts]]
             if {[keylget result offline]} {error "TestCenter stayed in offline mode for live request"}
             puts "CONNECT $result"
             set handles {}
@@ -156,7 +156,8 @@ proc stage2_live_attach_and_status {ports locations} {
 
 proc stage2_live_stop {} {
     set errors {}
-    set seq [stc::get system1 -children-Sequencer]
+    set seq {}
+    catch {set seq [stc::get system1 -children-Sequencer]}
     set seqState "IDLE"
     if {[llength $seq] == 1} {
         catch {set seqState [stc::get $seq -State]}
@@ -166,18 +167,24 @@ proc stage2_live_stop {} {
             }
         }
     }
-    set project [stc::get system1 -children-Project]
-    set ports [stc::get $project -children-Port]
+    set ports {}
+    set project ""
+    catch {set project [stc::get system1 -children-Project]}
+    if {$project ne ""} {
+        catch {set ports [stc::get $project -children-Port]}
+    }
     set runningGens {}
     set runningAnas {}
     foreach p $ports {
-        set gen [stc::get $p -children-Generator]
+        set gen ""
+        catch {set gen [stc::get $p -children-Generator]}
         if {$gen ne ""} {
             set gstate ""
             catch {set gstate [stc::get $gen -State]}
             if {$gstate ne "" && $gstate ne "STOPPED"} {lappend runningGens $gen}
         }
-        set ana [stc::get $p -children-Analyzer]
+        set ana ""
+        catch {set ana [stc::get $p -children-Analyzer]}
         if {$ana ne ""} {
             set astate ""
             catch {set astate [stc::get $ana -State]}

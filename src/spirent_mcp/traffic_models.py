@@ -48,7 +48,7 @@ def _multicast_mac(address: IPv4Address | IPv6Address) -> str:
 class Stream(BaseModel):
     """One raw Ethernet stream with explicit expected receiving ports."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     tx_port: Port
     rx_ports: list[Port] = Field(
@@ -185,7 +185,7 @@ def _validate_ports(
 
 
 class _TrafficObservation(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     expect: Expectation | None = Field(
         default=None,
@@ -245,7 +245,7 @@ class _ProtocolConfig(_TrafficObservation):
 class _BgpFields(BaseModel):
     """Shared BGP IPv4 unicast peer parameters."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     protocol: Literal["bgp"]
     local_as: int = Field(strict=True, ge=1, le=65535)
@@ -268,7 +268,7 @@ class _BgpFields(BaseModel):
 class _OspfFields(BaseModel):
     """Shared OSPFv2 router parameters."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     protocol: Literal["ospf"]
     intf_ip_addr: IPv4Address
@@ -290,7 +290,7 @@ class _OspfFields(BaseModel):
 class _DhcpFields(BaseModel):
     """Shared untagged DHCPv4 client group parameters."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     protocol: Literal["dhcp"]
     mac_addr: Mac

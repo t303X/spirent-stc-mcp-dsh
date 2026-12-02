@@ -525,8 +525,8 @@ def _release_live_session(
         try:
             cleanup = json.loads(bridge.eval(
                 "set _s [stage2_live_stop]; "
-                f"set _r [stage2_live_release {literal(chassis)} {literal(ports)} "
-                "$::stage2_ports]; "
+                "set _p [expr {[info exists ::stage2_ports] ? $::stage2_ports : {}}]; "
+                f"set _r [stage2_live_release {literal(chassis)} {literal(ports)} $_p]; "
                 "stage2_json_obj [list stop $_s release $_r]",
                 timeout_s=30, start_if_needed=False,
             ))
@@ -540,12 +540,21 @@ def _release_live_session(
                 _append_log(log, f"live release errors: {rel_info['errors']}")
         except Exception as exc:
             _append_log(log, f"graceful live stop/release failed: {exc}")
+    if not released and bridge is not None:
+        try:
+            bridge.close()
+        except Exception as exc:
+            _append_log(log, f"bridge close before emergency release warning: {exc}")
     if not released and runtime is not None and cwd is not None:
         fallback = _emergency_release(
             runtime, chassis, ports, cwd, log, revoke_owner=revoke_owner,
         )
         sanity["ports_released"] = bool(fallback.get("ports_released", False))
         sanity["emergency_release"] = fallback
+        if isinstance(fallback.get("stop"), dict) and "stopped_observed" in fallback["stop"]:
+            sanity["stopped_observed"] = bool(fallback["stop"]["stopped_observed"])
+        elif "stopped_observed" not in sanity and sanity["ports_released"]:
+            sanity["stopped_observed"] = False
         if not sanity["ports_released"]:
             return RuntimeError(f"Failed to release chassis ports {ports}: {fallback}")
     return None

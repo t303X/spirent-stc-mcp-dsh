@@ -1,6 +1,7 @@
 """Evaluate live TestCenter measurements against thresholds and build wiring summaries."""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 _METRIC_KEYS: dict[str, tuple[str, ...]] = {
@@ -11,7 +12,7 @@ _METRIC_KEYS: dict[str, tuple[str, ...]] = {
     "forwarding_fps": ("forwarding_fps", "forwarding_rate"),
     "address_count": ("address_count", "caching_capacity"),
     "learning_fps": ("learning_fps", "learning_rate"),
-    "rx_error_frames": ("rx_sig_frames", "rx_frames"),
+    "rx_error_frames": ("rx_error_frames", "rx_sig_frames", "rx_frames"),
     "join_latency_us": ("max_join_latency_us", "avg_join_latency_us"),
     "leave_latency_us": ("max_leave_latency_us", "avg_leave_latency_us"),
 }
@@ -21,13 +22,16 @@ def _extract_numeric(row: dict[str, Any], candidates: tuple[str, ...]) -> float 
     for key in candidates:
         if key in row and row[key] is not None:
             value = row[key]
+            num: float | None = None
             if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return float(value)
-            if isinstance(value, str):
+                num = float(value)
+            elif isinstance(value, str):
                 try:
-                    return float(value)
+                    num = float(value)
                 except ValueError:
                     continue
+            if num is not None and math.isfinite(num):
+                return num
     return None
 
 
@@ -38,22 +42,28 @@ def _evaluate_threshold(threshold: dict[str, Any], rows: list[dict[str, Any]]) -
     candidates = _METRIC_KEYS.get(metric, (metric,))
     observed: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
+    missing_rows: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
-        fj = row.get("failed_joins")
-        if (isinstance(fj, bool) and fj) or (
-            isinstance(fj, (int, float)) and not isinstance(fj, bool) and fj > 0
-        ):
-            failures.append({"row": index, "failed_joins": fj, "reason": "IGMP failed joins > 0"})
+        raw_fj = row.get("failed_joins")
+        fj_num = _extract_numeric({"failed_joins": raw_fj}, ("failed_joins",))
+        if (isinstance(raw_fj, bool) and raw_fj) or (fj_num is not None and fj_num > 0):
+            failures.append({
+                "row": index,
+                "failed_joins": raw_fj,
+                "reason": "IGMP failed joins > 0",
+            })
         value = _extract_numeric(row, candidates)
         if value is None:
-            failures.append({
+            missing_rows.append({
                 "row": index,
                 "metric": metric,
                 "reason": f"metric {metric!r} missing from measured row",
             })
             continue
-        passed = value >= target if comparison == "at_least" else value <= target
-        entry = {"row": index, "value": value, "passed": passed}
+        passed = value >= 0 and (value >= target if comparison == "at_least" else value <= target)
+        entry: dict[str, Any] = {"row": index, "value": value, "passed": passed}
+        if value < 0:
+            entry["reason"] = "negative measurement"
         for tag in ("frame_size", "load_pct", "error_type", "group_count"):
             if tag in row:
                 entry[tag] = row[tag]
@@ -61,10 +71,19 @@ def _evaluate_threshold(threshold: dict[str, Any], rows: list[dict[str, Any]]) -
         if not passed:
             failures.append(entry)
     if not observed:
+        if failures:
+            return "FAIL", {
+                "metric": metric,
+                "comparison": comparison,
+                "target": target,
+                "checked_rows": 0,
+                "failures": failures,
+            }
         return "NOT_EVALUATED", {
             "metric": metric,
             "reason": f"metric {metric!r} missing from measured rows",
         }
+    failures.extend(missing_rows)
     verdict = "PASS" if not failures else "FAIL"
     return verdict, {
         "metric": metric,
@@ -114,9 +133,20 @@ def _evaluate_traffic(params: dict[str, Any], rows: list[dict[str, Any]]) -> tup
     expected_streams = [row for row in stream_rows if row.get("rx_ports")]
     for srow in expected_streams:
         tx_frames = float(srow.get("tx_frames", 0) or 0)
+        rx_ports = srow.get("rx_ports") or ()
+        if (
+            "tx_frames" in srow
+            and tx_frames <= 0
+            and any(expect.get(rp) == "receive" for rp in rx_ports)
+        ):
+            failures.append({
+                "stream": srow.get("name") or srow.get("stream_id"),
+                "tx_port": srow.get("tx_port"),
+                "reason": "tx_frames is 0 for expected receive stream",
+            })
         rx_by_port = srow.get("rx_by_port")
-        if isinstance(rx_by_port, dict) and tx_frames > 0:
-            for rx_port in srow.get("rx_ports") or ():
+        if isinstance(rx_by_port, dict) and rx_by_port and tx_frames > 0:
+            for rx_port in rx_ports:
                 if expect.get(rx_port) == "receive" and float(rx_by_port.get(rx_port, 0) or 0) <= 0:
                     failures.append({
                         "stream": srow.get("name") or srow.get("stream_id"),
@@ -150,18 +180,18 @@ def _evaluate_traffic(params: dict[str, Any], rows: list[dict[str, Any]]) -> tup
                 rx_by_port = srow.get("rx_by_port")
                 if isinstance(rx_by_port, dict) and rx_by_port:
                     for rx_port in srow.get("rx_ports") or ():
-                        if rx_port in rx_by_port and rx_by_port[rx_port] is not None:
-                            rx_val = float(rx_by_port[rx_port])
-                            per_loss = max(0.0, tx_frames - rx_val) * 100.0 / tx_frames
-                            if per_loss > float(max_loss):
-                                failures.append({
-                                    "stream": srow.get("name") or srow.get("stream_id"),
-                                    "tx_port": srow.get("tx_port"),
-                                    "rx_port": rx_port,
-                                    "frame_loss_pct": per_loss,
-                                    "max_loss_pct": float(max_loss),
-                                    "reason": "per-port stream frame loss exceeded max_loss_pct",
-                                })
+                        rx_raw = rx_by_port.get(rx_port, 0)
+                        rx_val = float(rx_raw if rx_raw is not None else 0)
+                        per_loss = max(0.0, tx_frames - rx_val) * 100.0 / tx_frames
+                        if per_loss > float(max_loss):
+                            failures.append({
+                                "stream": srow.get("name") or srow.get("stream_id"),
+                                "tx_port": srow.get("tx_port"),
+                                "rx_port": rx_port,
+                                "frame_loss_pct": per_loss,
+                                "max_loss_pct": float(max_loss),
+                                "reason": "per-port stream frame loss exceeded max_loss_pct",
+                            })
 
     return ("PASS" if not failures else "FAIL"), {
         "expect": expect,

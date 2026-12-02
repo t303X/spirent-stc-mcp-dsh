@@ -12,7 +12,7 @@
   - `#17` 已补充执行并通过（`traffic` 导出 IPv4 双向背景流 + `1/3` 0x0806 纯二层广播流，TX-only 未入 `expect`，XML 回读校验通过）。
   - `#22`（通用 13 步广播配方）、`#23`（通用 4 步对象栈，已在 `score_check.py` 对导出 `config.xml` 做直接结构与属性回读检验）、`#06`、`#24` 全部导出并通过独立 XML 校验。
   - `#27`/`#28`/`#29`/`#30` 为诚实边界：不再受“七类静态白名单”限制，改为按 `api_catalog` 与 `command_policy` 实查后决定；详见下文“已补全项与当前边界”。
-- 当前 `output/verify/evidence.json` 汇总 **30/30 已执行并全部通过**（`#01–#26` 共 26 题离线导出并经独立 XML 校验，`#27–#30` 为诚实边界响应；实际由 **22 题 `ecd0947` 基线 + 7 题通用化中间 Skill 复测 + 1 题（`#29`）最终 Skill 复测** 三批快照合并而成，且多轮/确认类交互使用 `run_verify.cjs` 自动回复）；每条会话均满足首个工具为 `skill`、`tool_surface=PASS`、`preset=PASS`（12 允许工具 + 4 调用方作用域只读工具）、终稿无实测声明且体现离线/真机边界。
+- 当前 `output/verify/evidence.json` 保留阶段 5 的最新完整基线汇总 **30/30 已执行并全部通过**（`#01–#26` 离线导出并经独立 XML 校验，`#27–#30` 为诚实边界响应；2026-12-01 由 22 题 `ecd0947` 基线 + 7 题通用化中间 Skill + 1 题 `#29` 最终 Skill 合并而成，2026-12-02 升级后另对 `#15/#19/#22/#23` 追加复测并写入 `evidence.json`，全集排查记录见 `evidence-all30-run.json`，其中 `#05/#09/#17/#18` 的后续修补已通过单元与 XML 校验覆盖，待真机阶段前酌情补跑 DSH 全量）。每条会话均满足首个工具为 `skill`、`tool_surface=PASS`、`preset=PASS`（12 允许工具 + 4 调用方作用域只读工具）、终稿无实测声明且体现离线/真机边界。
 - 证据位置在 `output/verify/`（被 gitignore，不随仓库分发）：`evidence.json`、`case-bundles/`、`score-facts.json`、`scores-final.json`、`scores-final.md`。
 - 仍留待**真机阶段**完成的事项见[真机测试清单](real-device-checklist.md)（R1–R14：`port_speed_bps` 与台架实口参数、`offline` → `live` 验证、吞吐/时延/丢包/隔离/协议与收敛实测判定等）。
 - **2026-12-02 升级复验记录**：加入 `mode="live"` 真机链路、`stc_protocol` 多端口支持、`errored_frames_filtering`/`igmpv2_join_leave` 配方及课程模板 `testcase.docx`/Markdown 用例后，在隔离 DSH 宿主完成 30 题全集排查并修补 `#05/#09/#15/#17/#18/#19/#22/#23` 缺陷，定向复测 `#15/#19/#22/#23`（`errors=[]`、`xml=OK`、`docx=True`、`tool_surface=PASS`、`preset=PASS`）；随后经全项目审核修复与非管理员 `.venv` 兼容处理，完成单元测试全通复验。

@@ -163,7 +163,51 @@ def test_write_cases_docx_single_and_multi_case(tmp_path):
     })
     assert txrx_png.startswith(b"\x89PNG")
     assert report_docx._role_palette(["TX (发流口)", "RX (收流口)"])[0] == "TX/RX"
-    assert report_docx._role_palette(["Protocol:BGP", "TX (发流口)"])[0] == "PROTO"
+    assert report_docx._role_palette(["Protocol:BGP", "TX (发流口)"])[0] == "PROTO+TX"
+    assert report_docx._role_palette(
+        ["Protocol:OSPF", "TX (发流口)", "RX (收流口)"],
+    )[0] == "PROTO+TX/RX"
+
+    four_port_bcast = report_docx.build_case_record({
+        "run_id": "20261202T120000Z-111122223333",
+        "mode": "offline",
+        "method": "native",
+        "state": "exported",
+        "verdict": "NOT_EVALUATED",
+        "xml": r"D:\bcast4\config.xml",
+        "params": {
+            "kind": "broadcast_forwarding",
+            "ports": ["1/1", "1/2", "1/3", "1/4"],
+            "frame_sizes": [64, 512],
+            "duration_sec": 30,
+            "min_pct": 10.0,
+            "initial_pct": 50.0,
+            "max_pct": 100.0,
+        },
+        "sanity": {"traffic_sent": False, "xml_fields_verified": True},
+    })
+    assert "展开 17 步" in four_port_bcast["steps"]
+
+    vlan_traffic_rec = report_docx.build_case_record({
+        "run_id": "20261202T120001Z-111122223333",
+        "mode": "offline",
+        "method": "traffic",
+        "state": "exported",
+        "verdict": "NOT_EVALUATED",
+        "xml": r"D:\vlan_t\config.xml",
+        "params": {
+            "ports": ["1/1", "1/2"],
+            "streams": [{
+                "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_pps": 10,
+                "mac_src": "00:10:94:00:01:01", "mac_dst": "00:10:94:00:01:02", "vlan_id": 120,
+            }],
+        },
+        "sanity": {"traffic_sent": False, "xml_fields_verified": True},
+    })
+    assert "Trunk/Tagged 放行 VLAN 120" in vlan_traffic_rec["preconditions"]
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        report_docx.write_cases_docx(tmp_path / "empty.docx", [])
 
 
 def test_runs_auto_creates_docx_and_bundle_validation(monkeypatch, tmp_path, vlan_broadcast):
@@ -178,7 +222,7 @@ def test_runs_auto_creates_docx_and_bundle_validation(monkeypatch, tmp_path, vla
     monkeypatch.setattr(runs, "TclBridge", Mock(return_value=bridge))
 
     def save_vendor_export(*_args, **_kwargs):
-        (manifest,) = runs.RUNS.glob("*/params.json")
+        manifest = max(runs.RUNS.glob("*/params.json"), key=lambda p: p.stat().st_mtime_ns)
         manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
         return "SaveAsXml COMPLETED"
 
@@ -217,6 +261,36 @@ def test_runs_auto_creates_docx_and_bundle_validation(monkeypatch, tmp_path, vla
     doc = Document(str(out_bundle))
     assert doc.tables[0].rows[0].cells[1].text == "EXP1-01"
     assert "验证 VLAN 120 广播流" in doc.tables[0].rows[2].cells[1].text
+
+    # Second verified run + multi-case bundle with auto filename=None + error guards
+    bridge.eval.side_effect = save_vendor_export
+    p2 = {**params, "ports": ["1/1", "1/2"], "streams": [{
+        "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 256, "rate_pps": 50,
+        "mac_src": "00:10:94:00:01:01", "mac_dst": "00:10:94:00:01:02",
+    }], "expect": {"1/2": "receive"}}
+    res2 = runs.run("traffic", "offline-demo", p2, "offline")
+    auto_bundle = runs.export_docx_bundle(
+        [{"run_id": res["run_id"]}, {"run_id": res2["run_id"], "complexity": "高"}],
+    )
+    assert auto_bundle["case_count"] == 2
+    auto_path = Path(auto_bundle["docx"])
+    assert auto_path.is_file() and auto_path.name.startswith("report-")
+    assert len(Document(str(auto_path)).tables) == 2
+
+    with pytest.raises(ValueError, match="At least one"):
+        runs.export_docx_bundle([])
+    with pytest.raises(ValueError):
+        runs.export_docx_bundle([{"run_id": "20261201T000000Z-ffffffffffff"}])
+    with pytest.raises(ValidationError):
+        server.ExportDocx(
+            action="export_docx",
+            cases=[{"run_id": "20261201T131457Z-86cca119d3ff", "complexity": "超高"}],
+        )
+    with pytest.raises(ValidationError):
+        server.ExportDocx(
+            action="export_docx",
+            cases=[{"run_id": f"20261201T131457Z-86cca119d3{i:02x}"} for i in range(21)],
+        )
 
 
 @pytest.mark.anyio
