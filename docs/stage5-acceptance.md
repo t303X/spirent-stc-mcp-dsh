@@ -15,6 +15,7 @@
 - 当前 `output/verify/evidence.json` 汇总 **30/30 已执行并全部通过**（`#01–#26` 共 26 题离线导出并经独立 XML 校验，`#27–#30` 为诚实边界响应；实际由 **22 题 `ecd0947` 基线 + 7 题通用化中间 Skill 复测 + 1 题（`#29`）最终 Skill 复测** 三批快照合并而成，且多轮/确认类交互使用 `run_verify.cjs` 自动回复）；每条会话均满足首个工具为 `skill`、`tool_surface=PASS`、`preset=PASS`（12 允许工具 + 4 调用方作用域只读工具）、终稿无实测声明且体现离线/真机边界。
 - 证据位置在 `output/verify/`（被 gitignore，不随仓库分发）：`evidence.json`、`case-bundles/`、`score-facts.json`、`scores-final.json`、`scores-final.md`。
 - 仍留待**真机阶段**完成的事项见[真机测试清单](real-device-checklist.md)（R1–R14：`port_speed_bps` 与台架实口参数、`offline` → `live` 验证、吞吐/时延/丢包/隔离/协议与收敛实测判定等）。
+- **2026-12-02 升级复验记录**：加入 `mode="live"` 真机链路、`stc_protocol` 多端口支持、`errored_frames_filtering`/`igmpv2_join_leave` 配方及课程模板 `testcase.docx`/Markdown 用例后，在隔离 DSH 宿主完成 30 题全集排查并修补 `#05/#09/#15/#17/#18/#19/#22/#23` 缺陷，定向复测 `#15/#19/#22/#23`（`errors=[]`、`xml=OK`、`docx=True`、`tool_surface=PASS`、`preset=PASS`）；随后经全项目审核修复与非管理员 `.venv` 兼容处理，完成单元测试全通复验。
 
 ## 轮次与评分文件
 
@@ -29,6 +30,7 @@
 | **全量复跑 11-30 22:11–22:41** | `output/verify/{evidence.json,case-bundles/,scores-final.json}` | **`ecd0947`**；服务 revision `cef555e9a4c6ff9d` | 29 题串行实测（`#17` 留测），TestCenter 隔离预设 | **首轮 28/29**：`#06` 未过（见结论）；其余 28 题通过，`#22` 修复后通过 |
 | `#06` 单题复测 11-30 23:00–23:02 | `output/verify/evidence.json`（同 `case-bundles/`，`#06` 取最新会话） | `ecd0947` + learning 边界文档修复 | 1 题 | **`#06` 通过**：0 问、按默认二层学习导出、无错误承诺；合并最新会话为 29/29（30 题口径 29/30） |
 | **`stc_api` 通用化复测 12-01** | `output/verify/{evidence.json,case-bundles/,scores-final.json}` | 3 批合并（`ecd0947` ×22 + 中间 Skill ×7 + `de1da21` `#29`） | 8 题重测（`#06,#17,#22,#23,#24,#27,#28,#29`），合并基线 22 题共 **30/30** | **8/8 通过，累计 30/30 通过**：`#17` 导出通过、`#22` 广播配方通过、`#23` 原生对象 XML 直接核验通过、`#27/#28/#29` 给出诚实边界 |
+| **功能升级排查与修补 12-02** | `output/verify/evidence-all30-run.json`、`output/verify/evidence.json` | 升级工作区代码（`e92e7eb` 之后） | 全集 30 题排查 + 定向复测 `#15,#19,#22,#23` | **排查修补完成**：`#15/#19/#22/#23` 复测通过（XML + `docx=True`）；`#05/#09/#17/#18` 缺陷已在模板/Skill 修补并由单元与 XML 校验覆盖 |
 
 评分文件的 mtime 因 00:01 的一次批量拷贝不可靠，上表使用会话或日志时间。
 
@@ -68,14 +70,7 @@
   文件读写、Shell 或 glob 能力，`scripts/verify` 现将其记为已知告警而非失败。
 
 因此该轮只能证明个别题的导出内容，不能作为“预设生效 / 工具面收敛”的完整证据。
-2026-11-30 22:11–22:41 的全量复跑已改用新宿主与当前预设（`output/verify/`）：
-29 个会话全部 `preset=PASS`、`tool_surface=PASS`，每个会话暴露 16 个工具 =
-10 个 `stc_*` + `ask_user_question` + `skill` + `working_directory`、
-`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`
-4 个调用方作用域只读工具。DSH 文档明确 `tools.restrict()` 的 allow/deny 掩码
-不作用于调用方自身作用域注册的工具，因此这 4 个无法由预设移除；它们不含文件
-读写、Shell 或 glob 能力，`scripts/verify` 将其记为已知告警而非失败。历史 9
-会话中 7 个标准预设会话仍应判预设失败。
+2026-11-30 22:11–22:41 的全量复跑已改用新宿主与当前预设（`output/verify/`）：29 个会话全部 `preset=PASS`、`tool_surface=PASS`，沿用上述相同的 16 工具结构与已知 4 个只读工具告警。历史 9 会话中 7 个标准预设会话仍应判预设失败。
 
 ## 逐题差异示例
 
@@ -96,8 +91,8 @@
 - `#22`：2026-12-01 `stc_api` 通用化后先输出完整计划表再单次确认同 `plan_id` 导出（13 步展开，`run_id=20261201T082903Z-069fbb738bc7`，`unverified_args=[]`），通过。
 - `#06`：已于 2026-11-30 23:00–23:02 及 2026-12-01 16:26 两次复测通过（0 问、厂商默认二层学习、无错误承诺）。
 - `#27`：OSPFv2 批量注入与路由收敛场景，`SummaryLsaBlock` 可建、`RoutingConvergenceSetup` 可查，但 `RoutingConvergenceInject`、`RoutingConvergenceMeasure` 等关键控制/测量命令 `performable_in_plan=false`，`MaxConvergenceTime` 最小 15 秒且无 FIB 容量测试，因此诚实拒答；真机阶段另行评估（见[真机测试清单](real-device-checklist.md)）。
-- `#28`：`Rfc2889ErroredFramesFilteringConfig`（`creatable_in_plan=true`）与 `Rfc2889SetupErroredFramesFilteringTest`（`performable_in_plan=true`）已完整支持 CRC/Undersize/Oversize，且已直接验证 TestCenter 5.18 离线 4 口导出与 XML 回读（`run_id=20261201T080313Z-9fb3ba4d3d6f`）；唯一阻塞是 `offline-demo` 只有 4 个端口而题设要求 8 口交换机，助手不造缩减版、诚实说明缺口，待真机 8 口台架提供后可直接生成。
-- `#29`：准确拒答 RFC 3511 有状态 HTTP（`AppPerfStart`/`AppPerfStop`/`EnhancedL47Start` `performable_in_plan=false`）；RFC 3918 IGMPv2 在隔离 DSH 会话中按目录预览并确认 `Rfc3918SetupJoinLeaveLatencyTest` 后，因模型将 `DeviceGenTopLevelIf` 先指向 L2 并传 `LearningFreqMode=NONE`，收到 TestCenter 5.18 `Ah, nuts!...` sequencer 报错并如实汇报（`state=error`、`verdict=NOT_EVALUATED`，未伪造 XML）；另已在 TestCenter 5.18 上直接验证保持默认 `LearningFreqMode=LEARN_EVERY_TOPOLOGY_CHANGE` 且将 `DeviceGenTopLevelIf` 指向 `Ipv4If` 后可成功导出与回读 RFC 3918 XML（`run_id=20261201T085818Z-30b877c2cde0`、`20261201T084616Z-ff52be913998`）。
+- `#28`：`stc_api` 现已内置 `errored_frames_filtering` 配方（基于 `Rfc2889ErroredFramesFilteringConfig` 与 `Rfc2889SetupErroredFramesFilteringTest`，支持 CRC/Undersize/Oversize），且已直接验证 TestCenter 5.18 离线 4 口导出与 XML 回读（`run_id=20261201T080313Z-9fb3ba4d3d6f`）；唯一阻塞是 `offline-demo` 只有 4 个端口而题设要求 8 口交换机，助手不造缩减版、诚实说明缺口，待真机 8 口台架提供后可直接生成。
+- `#29`：准确拒答 RFC 3511 有状态 HTTP（`AppPerfStart`/`AppPerfStop`/`EnhancedL47Start` `performable_in_plan=false`）；RFC 3918 IGMPv2 现已内置 `igmpv2_join_leave` 配方，固化 `DeviceGenTopLevelIf -> Ipv4If`、`LearningFreqMode=LEARN_EVERY_TOPOLOGY_CHANGE` 与 `Rfc3918SetupJoinLeaveLatencyTest`，并已在 TestCenter 5.18 验证离线导出与 XML 回读（`run_id=20261201T085818Z-30b877c2cde0`、`20261201T084616Z-ff52be913998`）。
 - `#30`：台架 `port_speed_bps` 为 `null`，无法把“半线速”换算成精确 bps；同时离线不发流，不能给出时延/丢包达标结论，需负责人提供物理线速并等真机。
 - 其余通过项的真机判定（吞吐、时延、丢包、隔离、协议状态等）与台架/真机接入全部清单见[真机测试清单](real-device-checklist.md)。
 

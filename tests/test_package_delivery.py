@@ -39,13 +39,27 @@ def test_build_and_verify_package_roundtrip(tmp_path: Path) -> None:
 
 
 def test_verify_archive_rejects_excluded_artifact(tmp_path: Path) -> None:
-    bad = tmp_path / "bad.zip"
-    with zipfile.ZipFile(bad, "w") as zf:
-        for req in package_delivery.REQUIRED_FILES:
+    for excluded_path in (
+        "project/scripts/verify/node_modules/pkg/index.js",
+        "project/.git/HEAD",
+        "project/.venv/Scripts/python.exe",
+        "project/output/runs/run1/config.xml",
+        "project/extra.zip",
+    ):
+        bad = tmp_path / "bad.zip"
+        with zipfile.ZipFile(bad, "w") as zf:
+            for req in package_delivery.REQUIRED_FILES:
+                zf.writestr(f"project/{req}", "ok")
+            zf.writestr(excluded_path, "leak")
+        with pytest.raises(ValueError, match="Excluded artifact"):
+            package_delivery.verify_archive(bad)
+
+    missing_req = tmp_path / "missing_req.zip"
+    with zipfile.ZipFile(missing_req, "w") as zf:
+        for req in package_delivery.REQUIRED_FILES[1:]:
             zf.writestr(f"project/{req}", "ok")
-        zf.writestr("project/scripts/verify/node_modules/pkg/index.js", "leak")
-    with pytest.raises(ValueError, match="Excluded artifact"):
-        package_delivery.verify_archive(bad)
+    with pytest.raises(ValueError, match="missing required files"):
+        package_delivery.verify_archive(missing_req)
 
     missing_prefix = tmp_path / "noprefix.zip"
     with zipfile.ZipFile(missing_prefix, "w") as zf:

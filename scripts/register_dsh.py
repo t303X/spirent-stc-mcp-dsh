@@ -23,7 +23,7 @@ ALLOWED_IDS = {
 def service_revision() -> str:
     digest = hashlib.sha256()
     watched = [
-        ("src/spirent_mcp", ROOT / "src" / "spirent_mcp", {".py", ".tcl"}),
+        ("src/spirent_mcp", ROOT / "src" / "spirent_mcp", {".py", ".tcl", ".docx"}),
         ("capabilities", ROOT / "capabilities", {".json"}),
         ("config", ROOT / "config", {".json"}),
     ]
@@ -78,7 +78,9 @@ def build_entries() -> list[dict]:
         "config": {
             "id": "testcenter",
             "name": "TestCenter",
-            "description": "TestCenter 离线测试专用会话（仅用 stc 工具与问答）",
+            "description": (
+                "TestCenter 测试专用会话（支持离线配置与已开放台架真机执行，仅用 stc 工具与问答）"
+            ),
             "order": 5,
             "plugins": [
                 {
@@ -86,9 +88,10 @@ def build_entries() -> list[dict]:
                     "name": "@deepseek-ai/dsh-persona",
                     "config": {
                         "prefix": (
-                            "You are a Spirent TestCenter offline network testing agent powered by "
-                            "the {{model}} model. Use only the testcenter skill, stc MCP tools, "
-                            "and ask_user_question."
+                            "You are a Spirent TestCenter offline network testing agent (and live "
+                            "hardware execution assistant when a commissioned live lab is chosen) "
+                            "powered by the {{model}} model. Use only the testcenter skill, stc "
+                            "MCP tools, and ask_user_question."
                         ),
                     },
                 },

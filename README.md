@@ -1,8 +1,8 @@
 # DSH 的 Spirent TestCenter 测试助手
 
-在 DeepSeek Harness 普通聊天里描述要验证的网络行为。DSH 的 `testcenter` Skill 负责理解需求和追问，一个名为 `stc` 的 MCP 服务调用本机 TestCenter 5.18。当前交付支持离线生成原厂配置，真机性能结论需要实测数据。
+在 DeepSeek Harness 普通聊天里描述要验证的网络行为。DSH 的 `testcenter` Skill 负责理解需求和追问，一个名为 `stc` 的 MCP 服务调用本机 TestCenter 5.18。当前默认台架 `offline-demo` 生成并回读原厂离线 XML，同时支持在开放 `mode="live"` 台架后按确认计划执行真机测试、实时停流与门槛判定，并自动产出课程模板 Word 测试用例（`testcase.docx`）。
 
-普通测试会话一次加载选型说明和完整参数表。助手根据 MCP 的最终回执，用约 5–10 行中文给出端口、关键参数、XML 路径和待测指标。缺少关键条件时一次最多追问三项。
+普通测试会话一次加载选型说明和完整参数表。助手根据 MCP 的最终回执，输出标准 Markdown 测试用例并附带原厂 `xml` 与 `docx` 文件路径，明确端口、关键参数和待测/实测判定项。缺少关键条件时一次最多追问三项。
 
 例如，可以说「用演示台架离线配一份吞吐测试，1/1 发到 1/2，64 和 512 字节，从 50% 线速开始，在 10% 到 90% 之间搜索」。如果只说「测下 MAC 学习」，助手应先确认想看转发是否正确、容量还是学习速率。
 
@@ -32,11 +32,11 @@ py -3.10 -m venv .venv
 | 吞吐、时延、丢帧、背靠背 | `stc_rfc2544` |
 | 转发、最大转发、MAC 容量与学习速率 | `stc_rfc2889` |
 | 固定负载、普通广播与 VLAN 隔离 | `stc_traffic` |
-| BGP、OSPFv2、DHCPv4 仿真配置 | `stc_protocol` |
-| 查询、停止单次导出、停止本服务所有活动导出 | `stc_status`、`stc_stop`、`stc_panic` |
-| 查询原生 API、预览或确认一个原生配置计划 | `stc_api`（`broadcast_forwarding` 配方与通用 `objects`：`create`/`config`/`perform`） |
+| 单/多端口 BGP、OSPFv2、DHCPv4 仿真与伴随流配置 | `stc_protocol` |
+| 查询、停止单次任务、停止本服务所有活动任务 | `stc_status`、`stc_stop`、`stc_panic` |
+| 查询原生 API、预览或确认原生计划/配方，以及多用例 `.docx` 汇总 | `stc_api`（`broadcast_forwarding`、`errored_frames_filtering`、`igmpv2_join_leave`、通用 `objects` 与 `export_docx`） |
 
-台架及允许使用的端口见 [labs.json](config/labs.json)。演示台架的端口角色由需求指定，每口的物理速率均未知。百分比折算为精确 bps 需要实际端口速率。原厂会话通过 `sth::connect -offline 1` 建立。每次导出在 `output/runs/<run_id>/` 保存请求参数、日志、原厂 XML 和结果回执。普通广播验证逐口核对预期；需要 RFC 2889 广播转发速率或目录支持的原生对象/向导步骤时，助手先通过 `stc_api` 展示完整原生计划，确认后才生成配置。
+台架及允许使用的端口见 [labs.json](config/labs.json)。演示台架的端口角色由需求指定，每口的物理速率均未知。百分比折算为精确 bps 需要实际端口速率。离线会话通过 `sth::connect -offline 1` 建立；真机台架 `mode="live"` 需先向用户完整确认物理接线、参数与通过门槛后再传入 `confirmed_by_user=true`。每次成功运行在 `output/runs/<run_id>/` 保存请求参数、日志、原厂 XML、结果回执与课程模板 `testcase.docx`（含动态拓扑图）；多用例汇总报告保存于 `output/reports/`。普通广播验证逐口核对预期；需要 RFC 2889 广播转发速率、错帧过滤、IGMPv2 入离组或目录支持的原生对象/向导步骤时，助手先通过 `stc_api` 展示完整原生计划，确认后才生成配置。
 
 `state=exported` 表示配置已被 TestCenter 接受。离线的 `rows` 为空，`verdict=NOT_EVALUATED`。核对字段、端口绑定和报文头可以发现配置错误；设备的吞吐、收发、丢包及通过条件留待仪表实测。
 
@@ -59,7 +59,7 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 测试使用已保存的原厂 XML 核对关键字段，并覆盖真实 MCP stdio、参数边界和取消行为。工作约定见 [AGENTS.md](AGENTS.md)。阶段证据见[离线能力核实](docs/offline-5.18/原厂离线能力核实.pdf)、[单一服务核实报告](docs/stage2/阶段2核实报告.pdf)和[阶段 3–4 验收报告](docs/stage3-4/阶段3-4验收报告.pdf)。
 
-阶段 5 的 30 题验收按真实需求逐条记录。2026-11-30 在隔离 DSH 宿主、`ecd0947` 上全量运行 29 题（`#06` 复测后 29/29）；**2026-12-01 完成 `stc_api` 通用化及后续加固后，重测 `#06`、`#17`、`#22`、`#23`、`#24`、`#27`、`#28`、`#29`（8 题全部通过，`#17` 已补充执行并通过），合并基线 22 题累计 30/30 通过（`#01–#26` 离线导出并经 XML/readback 校验通过，`#27–#30` 为诚实边界响应）**。当前所有离线开发、测试与打包已就绪，仅剩[真机测试清单](docs/real-device-checklist.md)（`port_speed_bps` 与真机实测/判决）待开放实验室后完成。各轮评分、覆盖范围与边界见[阶段 5 验收现状](docs/stage5-acceptance.md)。需要在本机重跑时，用 [scripts/verify](scripts/verify/README.md) 的隔离宿主与 Playwright 脚本，运行产物写入 `output/verify/`。当前 TestCenter 预设会话暴露 12 个允许工具，另有 4 个 DSH 调用方作用域只读工具为已知告警（不含文件/Shell/glob）。
+阶段 5 的 30 题验收按真实需求逐条记录。2026-11-30 在隔离 DSH 宿主、`ecd0947` 上全量运行 29 题（`#06` 复测后 29/29）；2026-12-01 完成 `stc_api` 通用化及后续加固后，合并基线累计 30/30 通过。**2026-12-02 升级 `mode="live"` 真机链路、`stc_protocol` 多口仿真、`errored_frames_filtering`/`igmpv2_join_leave` 原生配方与课程模板 `.docx`/Markdown 用例后，在隔离 DSH 宿主重跑全套 30 题查漏并完成 `#15/#19/#22/#23` 定向修补复测（均产出并核验 XML + `testcase.docx`），`.venv` 全量单元测试经项目审核加固后达 256 项全部通过**。当前[config/labs.json](config/labs.json) 仍保持仅 `offline-demo` 禁用真机，[真机测试清单](docs/real-device-checklist.md) 中的真实机箱与 `port_speed_bps` 实测待开放实验室后完成。各轮评分、覆盖范围与边界见[阶段 5 验收现状](docs/stage5-acceptance.md)。需要在本机重跑时，用 [scripts/verify](scripts/verify/README.md) 的隔离宿主与 Playwright 脚本，运行产物写入 `output/verify/`。当前 TestCenter 预设会话暴露 12 个允许工具，另有 4 个 DSH 调用方作用域只读工具为已知告警（不含文件/Shell/glob）。
 
 ### API catalog 的来源与重建
 

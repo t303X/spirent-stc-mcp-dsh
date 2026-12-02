@@ -22,9 +22,11 @@ from .core.safety import allowlisted, validate_chassis
 from .core.tcl import tcl_value
 from .native_xml import check_objects_export
 from .native_xml import verified_scope as native_verified_scope
+from .report_docx import build_case_record, sanitize_docx_filename, write_cases_docx
 from .traffic_xml import check_export as check_traffic_export
 from .traffic_xml import verified_scope as traffic_verified_scope
 from .vendor_runtime import discover_runtime
+from .verdict import build_wiring_summary, evaluate_verdict
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNS = ROOT / "output" / "runs"
@@ -33,13 +35,17 @@ SCRIPTS = {"rfc2544": "bench", "rfc2889": "bench", "traffic": "traffic",
            "protocol": "traffic", "native": "native"}
 DUPLICATE_WAIT_SECONDS = 300.0
 SAVE_JSON_ATTEMPTS = 3
+LIVE_POLL_SECONDS = 1.0
+LIVE_PROTOCOL_TIMEOUT_SECONDS = 30.0
 
 
 def labs() -> dict:
     return json.loads((ROOT / "config" / "labs.json").read_text(encoding="utf-8"))
 
 
-def validate_lab(lab: str, ports: list[str], mode: str = "offline") -> str:
+def _validate_lab_profile(
+    lab: str, ports: list[str], mode: str = "offline",
+) -> tuple[dict, str]:
     profile = labs().get(lab)
     if not profile:
         raise ValueError(f"Unknown lab {lab!r}. See stc_labs.")
@@ -50,7 +56,11 @@ def validate_lab(lab: str, ports: list[str], mode: str = "offline") -> str:
     if not ports or len(set(ports)) != len(ports) or not profile["ports"]:
         raise ValueError("Supply distinct ports from the lab profile.")
     allowlisted(ports, profile["ports"])
-    return validate_chassis(profile["chassis"])
+    return profile, validate_chassis(profile["chassis"])
+
+
+def validate_lab(lab: str, ports: list[str], mode: str = "offline") -> str:
+    return _validate_lab_profile(lab, ports, mode)[1]
 
 
 def save_json(path: Path, data: dict) -> None:
@@ -83,6 +93,7 @@ class Job:
     cancelled: bool = False
     phase: str = "queued"
     run_id: str = ""
+    mode: str = "offline"
     receipt: Future[dict] = field(default_factory=Future)
 
 
@@ -96,9 +107,16 @@ def _recover_receipt(run_id: str, folder: Path) -> dict:
     """Rebuild a minimal receipt from disk when results.json could not be written."""
     xml = folder / "config.xml"
     exported = xml.is_file()
+    mode = "offline"
+    params_path = folder / "params.json"
+    if params_path.is_file():
+        try:
+            mode = json.loads(params_path.read_text(encoding="utf-8")).get("mode", "offline")
+        except (OSError, ValueError):
+            pass
     receipt = {
         "run_id": run_id,
-        "mode": "offline",
+        "mode": mode,
         "verdict": "NOT_EVALUATED",
         "state": "exported" if exported else "error",
         "rows": [],
@@ -143,12 +161,13 @@ def stop(run_id: str) -> dict:
         job = _jobs.get(run_id)
         if job is None:
             return status(run_id)
+        is_live = job.mode == "live"
         bridge = _mark_cancelled(job)
-    if bridge:
+    if bridge and not is_live:
         bridge.interrupt()
-    if not wait([job.receipt], timeout=8)[0]:
+    if not wait([job.receipt], timeout=12 if is_live else 8)[0]:
         _append_log(RUNS / run_id / "run.log",
-                    "receipt still pending 8s after stop; interrupting the tcl session again")
+                    "receipt still pending after stop; interrupting the tcl session")
         with _lock:
             bridge = job.bridge
         if bridge:
@@ -157,15 +176,19 @@ def stop(run_id: str) -> dict:
 
 
 def panic() -> dict:
-    bridges: list[TclBridge] = []
+    offline_bridges: list[TclBridge] = []
+    any_live = False
     with _lock:
         ids = list(_jobs)
         for job in _jobs.values():
-            if bridge := _mark_cancelled(job):
-                bridges.append(bridge)
-    for bridge in bridges:
+            if job.mode == "live":
+                any_live = True
+            bridge = _mark_cancelled(job)
+            if bridge and job.mode != "live":
+                offline_bridges.append(bridge)
+    for bridge in offline_bridges:
         bridge.interrupt()
-    return {"mode": "offline", "runs": [stop(key) for key in ids]}
+    return {"mode": "live" if any_live else "offline", "runs": [stop(key) for key in ids]}
 
 
 def _shared_receipt(job: Job, method: str) -> dict:
@@ -192,9 +215,14 @@ def _shared_receipt(job: Job, method: str) -> dict:
 
 
 def run(method: str, lab: str, params: dict, mode: str) -> dict:
-    if mode != "offline":
-        raise ValueError("Live mode requires a commissioned hardware lab. Available mode: offline.")
-    chassis = validate_lab(lab, params["ports"], mode)
+    if mode not in {"offline", "live"}:
+        raise ValueError(f"Unsupported mode {mode!r}. Expected 'offline' or 'live'.")
+    profile, chassis = _validate_lab_profile(lab, params["ports"], mode)
+    if mode == "live":
+        if method == "traffic" and not params.get("duration_sec"):
+            raise ValueError("Live fixed-rate traffic requires duration_sec.")
+        if method == "protocol" and params.get("streams") and not params.get("duration_sec"):
+            raise ValueError("Live protocol run with streams requires duration_sec.")
     params = deepcopy(params)
     manifest = dict(method=method, lab=lab, mode=mode, params=params)
     key = json.dumps([chassis, manifest], sort_keys=True)
@@ -208,13 +236,13 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
             folder.mkdir(parents=True)
             save_json(folder / "params.json", manifest)
             (folder / "run.log").touch()
-            job = _jobs[run_id] = _inflight[key] = Job(run_id=run_id)
+            job = _jobs[run_id] = _inflight[key] = Job(run_id=run_id, mode=mode)
     if not owner:
         return _shared_receipt(job, method)
 
     error = None
     try:
-        result = _execute(run_id, folder, job, method, chassis, params, mode)
+        result = _execute(run_id, folder, job, method, chassis, params, mode, profile, lab)
         shared_result = deepcopy(result)
     except BaseException as exc:
         error = exc
@@ -245,14 +273,16 @@ def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
         sanity["traffic_paths"] = check_traffic_export(pending, params)
         sanity["verified_scope"] = traffic_verified_scope(params)
     elif method == "native":
-        if params["kind"] == "broadcast_forwarding":
+        kind = params["kind"]
+        if kind == "broadcast_forwarding":
             traffic_paths = benchmark_xml.check_broadcast_export(pending, params)
             sanity.update(benchmark_xml.broadcast_sanity(traffic_paths, params))
-            if "steps" in params:
-                meta = check_objects_export(pending, params, cwd)
-                # check_broadcast_export already verified all broadcast/endpoint parameters.
-                meta["unverified_args"] = []
-                sanity.update(meta)
+        elif kind == "errored_frames_filtering":
+            traffic_paths = benchmark_xml.check_errored_filtering_export(pending, params)
+            sanity.update(benchmark_xml.errored_filtering_sanity(traffic_paths, params))
+        elif kind == "igmpv2_join_leave":
+            traffic_paths = benchmark_xml.check_igmpv2_join_leave_export(pending, params)
+            sanity.update(benchmark_xml.igmpv2_join_leave_sanity(traffic_paths, params))
         else:
             meta = check_objects_export(pending, params, cwd)
             sanity["verified_scope"] = native_verified_scope()
@@ -260,6 +290,11 @@ def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
                 sanity["verified_scope"].append("perform_state_completed")
             sanity.update(meta)
             sanity["xml_fields_verified"] = not meta["unverified_args"]
+        if kind != "objects" and "steps" in params:
+            meta = check_objects_export(pending, params, cwd)
+            # The recipe-specific XML check already verified all parameters and endpoints.
+            meta["unverified_args"] = []
+            sanity.update(meta)
     if "threshold" in params or "max_loss_pct" in params:
         sanity["thresholds_in_xml"] = False
     return sanity
@@ -328,8 +363,196 @@ def _save_results(path: Path, result: dict, log: Path) -> None:
             time.sleep(0.05 * attempt)
 
 
+def _wait_poll_slice(job: Job, seconds: float) -> bool:
+    """Sleep up to ``seconds`` unless ``job.cancelled`` becomes True."""
+    with _changed:
+        return _changed.wait_for(lambda: job.cancelled, timeout=seconds)
+
+
+def _sleep_duration_cancellable(job: Job, bridge: TclBridge, duration_sec: float) -> None:
+    deadline = time.monotonic() + float(duration_sec)
+    while not job.cancelled:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        _wait_poll_slice(job, min(LIVE_POLL_SECONDS, remaining))
+        if job.cancelled:
+            return
+        bridge.eval("stage2_traffic_live_poll $::stage2_ports", timeout_s=30, start_if_needed=False)
+
+
+def _poll_sequencer_until_done(job: Job, bridge: TclBridge) -> None:
+    while not job.cancelled:
+        poll = json.loads(
+            bridge.eval("stage2_sequencer_live_poll", timeout_s=30, start_if_needed=False)
+        )
+        if not poll.get("running", False):
+            return
+        _wait_poll_slice(job, LIVE_POLL_SECONDS)
+
+
+def _run_live_execution(
+    bridge: TclBridge, job: Job, method: str, params: dict, sanity: dict, log: Path,
+) -> list[dict]:
+    """Attach live ports, execute the configured test, poll until done/cancelled, and read rows."""
+    links_json = bridge.eval(
+        f"stage2_live_attach_and_status $::stage2_ports {literal(params['ports'])}",
+        timeout_s=60, start_if_needed=False,
+    )
+    sanity["port_links"] = json.loads(links_json)
+
+    if method in {"rfc2544", "rfc2889"}:
+        bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
+        sanity["traffic_sent"] = True
+        _poll_sequencer_until_done(job, bridge)
+        if job.cancelled:
+            return []
+        rows_json = bridge.eval(
+            f"stage2_bench_live_collect {literal(method)} {literal(params)}",
+            timeout_s=60, start_if_needed=False,
+        )
+        return json.loads(rows_json)
+
+    if method == "traffic":
+        bridge.eval(
+            "stage2_traffic_live_start $::stage2_ports",
+            timeout_s=60, start_if_needed=False,
+        )
+        sanity["traffic_sent"] = True
+        _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]))
+        if job.cancelled:
+            return []
+        rows_json = bridge.eval(
+            "stage2_traffic_live_collect $::stage2_ports",
+            timeout_s=60, start_if_needed=False,
+        )
+        return json.loads(rows_json)
+
+    if method == "protocol":
+        bridge.eval("stage2_protocol_live_start", timeout_s=60, start_if_needed=False)
+        deadline = time.monotonic() + LIVE_PROTOCOL_TIMEOUT_SECONDS
+        while not job.cancelled and time.monotonic() < deadline:
+            poll = json.loads(
+                bridge.eval("stage2_protocol_live_poll", timeout_s=30, start_if_needed=False)
+            )
+            if poll.get("all_up", False):
+                break
+            _wait_poll_slice(job, LIVE_POLL_SECONDS)
+        if job.cancelled:
+            return []
+        if params.get("streams"):
+            bridge.eval(
+                "stage2_traffic_live_start $::stage2_ports",
+                timeout_s=60, start_if_needed=False,
+            )
+            sanity["traffic_sent"] = True
+            _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]))
+            if job.cancelled:
+                return []
+        rows_json = bridge.eval(
+            f"stage2_protocol_live_collect {literal(params)} $::stage2_ports",
+            timeout_s=60, start_if_needed=False,
+        )
+        return json.loads(rows_json)
+
+    if method == "native":
+        exec_kind = bridge.eval(
+            "stage2_native_live_kind $::stage2_ports",
+            timeout_s=30, start_if_needed=False,
+        ).strip()
+        if exec_kind == "sequencer":
+            bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
+            sanity["traffic_sent"] = True
+            _poll_sequencer_until_done(job, bridge)
+        elif exec_kind == "traffic":
+            duration = float(params.get("duration_sec") or 10.0)
+            bridge.eval(
+                "stage2_traffic_live_start $::stage2_ports",
+                timeout_s=60, start_if_needed=False,
+            )
+            sanity["traffic_sent"] = True
+            _sleep_duration_cancellable(job, bridge, duration)
+        if job.cancelled:
+            return []
+        rows_json = bridge.eval(
+            f"stage2_native_live_collect {literal(params)} $::stage2_ports",
+            timeout_s=60, start_if_needed=False,
+        )
+        return json.loads(rows_json)
+
+    _append_log(log, f"unhandled live execution method {method}")
+    return []
+
+
+def _emergency_release(
+    runtime, chassis: str, ports: list[str], cwd: Path, log: Path, revoke_owner: bool = True,
+) -> dict:
+    """Release reserved chassis ports in a fresh Tcl process if the main bridge died."""
+    env = runtime.environment(cwd)
+    env["STC_DEFER_PACKAGE_LOAD"] = "1"
+    emergency = TclBridge(
+        str(runtime.tclsh), str(runtime.app), env=env, cwd=cwd, log_path=log, boot_timeout=30,
+    )
+    try:
+        emergency.start()
+        script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
+        revoke_flag = 1 if revoke_owner else 0
+        script += [
+            f"source {literal((VENDOR / 'session.tcl').as_posix())}",
+            f"stage2_emergency_release {literal(chassis)} {literal(ports)} {revoke_flag}",
+        ]
+        return json.loads(emergency.eval("\n".join(script), timeout_s=30, start_if_needed=False))
+    except Exception as exc:
+        _append_log(log, f"emergency port release failed: {exc}")
+        return {"ports_released": False, "errors": [str(exc)]}
+    finally:
+        with_exc = None
+        try:
+            emergency.close()
+        except Exception as exc:
+            with_exc = exc
+        if with_exc is not None:
+            _append_log(log, f"emergency bridge close warning: {with_exc}")
+
+
+def _release_live_session(
+    bridge: TclBridge | None, runtime, chassis: str, ports: list[str],
+    cwd: Path, sanity: dict, log: Path, revoke_owner: bool = True,
+) -> Exception | None:
+    """Stop any live traffic/sequencer/protocols and release chassis ports reliably."""
+    released = False
+    if bridge is not None:
+        try:
+            cleanup = json.loads(bridge.eval(
+                "set _s [stage2_live_stop]; "
+                f"set _r [stage2_live_release {literal(chassis)} {literal(ports)} "
+                "$::stage2_ports]; "
+                "stage2_json_obj [list stop $_s release $_r]",
+                timeout_s=30, start_if_needed=False,
+            ))
+            stop_info = cleanup.get("stop", {})
+            rel_info = cleanup.get("release", {})
+            sanity["stop_receipt"] = stop_info
+            sanity["stopped_observed"] = bool(stop_info.get("stopped_observed", False))
+            released = bool(rel_info.get("ports_released", False))
+            sanity["ports_released"] = released
+            if rel_info.get("errors"):
+                _append_log(log, f"live release errors: {rel_info['errors']}")
+        except Exception as exc:
+            _append_log(log, f"graceful live stop/release failed: {exc}")
+    if not released and runtime is not None and cwd is not None:
+        fallback = _emergency_release(
+            runtime, chassis, ports, cwd, log, revoke_owner=revoke_owner,
+        )
+        sanity["ports_released"] = bool(fallback.get("ports_released", False))
+        sanity["emergency_release"] = fallback
+        if not sanity["ports_released"]:
+            return RuntimeError(f"Failed to release chassis ports {ports}: {fallback}")
+    return None
+
+
 def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
-             params: dict, mode: str) -> dict:
+             params: dict, mode: str, profile: dict | None = None, lab: str = "") -> dict:
     log = folder / "run.log"
     xml = folder / "config.xml"
     # Only publish the final XML after native SaveAsXml reports completion.
@@ -337,9 +560,16 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
     result = {"run_id": run_id, "mode": mode, "method": method, "verdict": "NOT_EVALUATED",
               "rows": [], "sanity": {"traffic_sent": False}, "directory": str(folder)}
     bridge = None
+    runtime = None
     scratch = None
+    cwd = None
     verified = False
+    session_opened = False
+    live_open_attempted = False
+    break_locks = 0
+    rows: list[dict] = []
     failure: Exception | None = None
+    rel_err: Exception | None = None
     try:
         # Registration order is FIFO. A stopped job can finalize without taking the vendor slot.
         with _changed:
@@ -360,21 +590,73 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
             job.bridge = bridge
         bridge.start()
         modules = [VENDOR / "session.tcl", VENDOR / (SCRIPTS[method] + ".tcl")]
+        if mode == "live" and method == "native":
+            modules.append(VENDOR / "traffic.tcl")
         script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
         script += [f"source {literal(p.as_posix())}" for p in modules]
         native_readback = ""
         if method == "native" and "steps" in params:
             native_readback = " " + literal(cwd.as_posix())
-        script += [f"set ports [stage2_open {literal(chassis)} {literal(params['ports'])}]",
-                   f"puts [stage2_{method} {literal(params)} $ports{native_readback}]",
-                   f"stage2_save {literal(pending.as_posix())}"]
-        receipt = bridge.eval("\n".join(script), timeout_s=240, start_if_needed=False)
-        _append_log(log, receipt)
-        result["sanity"] = _verify_export(method, pending, params, cwd)
-        verified = True
+
+        if mode == "offline":
+            script += [
+                f"set ports [stage2_open {literal(chassis)} {literal(params['ports'])}]",
+                f"puts [stage2_{method} {literal(params)} $ports{native_readback}]",
+                f"stage2_save {literal(pending.as_posix())}",
+            ]
+            receipt = bridge.eval("\n".join(script), timeout_s=240, start_if_needed=False)
+            _append_log(log, receipt)
+            result["sanity"] = _verify_export(method, pending, params, cwd)
+            verified = True
+        else:
+            break_locks = 1 if (profile or {}).get("break_locks") else 0
+            open_script = script + [
+                f"set ::stage2_ports [stage2_open {literal(chassis)} "
+                f"{literal(params['ports'])} \"live\" {break_locks}]",
+            ]
+            live_open_attempted = True
+            open_out = bridge.eval("\n".join(open_script), timeout_s=120, start_if_needed=False)
+            _append_log(log, open_out)
+            session_opened = True
+            cfg_script = [
+                f"puts [stage2_{method} {literal(params)} $::stage2_ports{native_readback}]",
+                f"stage2_save {literal(pending.as_posix())}",
+            ]
+            receipt = bridge.eval("\n".join(cfg_script), timeout_s=240, start_if_needed=False)
+            _append_log(log, receipt)
+            result["sanity"] = _verify_export(method, pending, params, cwd)
+            verified = True
+            if profile is not None:
+                result["sanity"]["wiring"] = build_wiring_summary(profile, method, params)
+            if job.cancelled:
+                raise InterruptedError()
+            pending.replace(xml)
+            result["xml"] = str(xml)
+            rows = _run_live_execution(bridge, job, method, params, result["sanity"], log)
     except Exception as exc:
         failure = exc
     finally:
+        should_release = mode == "live" and (
+            session_opened
+            or (
+                live_open_attempted
+                and (
+                    job.cancelled
+                    or isinstance(failure, TimeoutError)
+                    or (
+                        isinstance(failure, MCPError)
+                        and failure.code in {"E_TCL_TIMEOUT", "E_TCL_INTERRUPTED", "E_TCL_DIED"}
+                    )
+                )
+            )
+        )
+        if should_release:
+            rel_err = _release_live_session(
+                bridge, runtime, chassis, params["ports"], cwd, result["sanity"], log,
+                revoke_owner=bool(session_opened or break_locks),
+            )
+            if failure is None and rel_err is not None:
+                failure = rel_err
         try:
             if bridge:
                 bridge.close()
@@ -385,18 +667,109 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
             _clean_scratch(scratch, log)
         with _lock:
             if job.cancelled:
-                result.update(state="stopped")
-            elif verified and failure is None:
-                try:
-                    pending.replace(xml)
-                except OSError as exc:
-                    failure = exc
+                result.update(state="stopped", rows=rows)
+                if verified:
+                    result["params"] = params
+                if rel_err is not None:
+                    result["error"] = _failure_text(rel_err)
+            elif verified:
+                if rows:
+                    result["rows"] = rows
+                if failure is None:
+                    if mode == "offline":
+                        try:
+                            pending.replace(xml)
+                        except OSError as exc:
+                            failure = exc
+                        else:
+                            result.update(state="exported", xml=str(xml), params=params)
+                    else:
+                        try:
+                            verdict, verdict_details = evaluate_verdict(method, params, rows)
+                        except Exception as exc:
+                            failure = exc
+                            result.update(xml=str(xml), params=params)
+                        else:
+                            result.update(
+                                state="completed",
+                                verdict=verdict,
+                                verdict_details=verdict_details,
+                                rows=rows,
+                                xml=str(xml),
+                                params=params,
+                            )
                 else:
-                    result.update(state="exported", xml=str(xml), params=params)
+                    result["params"] = params
+                    if mode == "live" and xml.is_file():
+                        result["xml"] = str(xml)
             if failure is not None and not job.cancelled:
                 result.update(state="error", error=_failure_text(failure))
         if failure is not None:
             _append_log(log, _failure_text(failure))
         _settle_pending(pending, result, job, log)
+        if result.get("state") in {"exported", "completed", "stopped"} and result.get("xml"):
+            try:
+                docx_path = write_cases_docx(
+                    folder / "testcase.docx",
+                    [build_case_record(result, lab_profile=profile, lab=lab)],
+                )
+                result["docx"] = str(docx_path)
+            except Exception as exc:
+                _append_log(log, f"could not write testcase.docx: {exc}")
         _save_results(folder / "results.json", result, log)
     return result
+
+
+def export_docx_bundle(
+    cases: list[dict], title: str | None = None, filename: str | None = None,
+) -> dict:
+    """Merge 1..N verified run receipts into one Word .docx test case / report file."""
+    if not cases:
+        raise ValueError("At least one run_id is required to export a .docx report.")
+    all_labs = labs()
+    records: list[dict] = []
+    run_ids: list[str] = []
+    for item in cases:
+        run_id = item["run_id"]
+        receipt = status(run_id)
+        if (
+            receipt.get("state") not in {"exported", "completed", "stopped"}
+            or not receipt.get("xml")
+        ):
+            raise ValueError(
+                f"Run {run_id!r} cannot be added to .docx report "
+                f"(state={receipt.get('state')!r}, xml={receipt.get('xml')!r})."
+            )
+        folder = RUNS / run_id
+        params_path = folder / "params.json"
+        if not params_path.is_file():
+            raise ValueError(f"Run {run_id!r} is missing params.json metadata.")
+        manifest = json.loads(params_path.read_text(encoding="utf-8"))
+        lab_name = manifest.get("lab") or "offline-demo"
+        enriched = {
+            **receipt,
+            "method": receipt.get("method") or manifest.get("method"),
+            "params": receipt.get("params") or manifest.get("params") or {},
+            "lab": lab_name,
+        }
+        records.append(build_case_record(
+            enriched, lab_profile=all_labs.get(lab_name), override=item, lab=lab_name,
+        ))
+        run_ids.append(run_id)
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_name = sanitize_docx_filename(filename) if filename is not None else (
+        f"report-{stamp}-{uuid4().hex[:6]}.docx"
+    )
+    reports_dir = (RUNS.parent / "reports").resolve()
+    out_path = (reports_dir / out_name).resolve()
+    if out_path.parent != reports_dir:
+        raise ValueError("filename must resolve inside output/reports")
+    write_cases_docx(out_path, records, title=title)
+    return {
+        "action": "export_docx",
+        "state": "exported",
+        "docx": str(out_path),
+        "case_count": len(records),
+        "run_ids": run_ids,
+    }

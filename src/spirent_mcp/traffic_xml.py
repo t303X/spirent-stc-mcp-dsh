@@ -97,16 +97,26 @@ def check_headers(element: ET.Element, row: dict) -> None:
             _match(l4_pdu.findtext(field, "1024"), str(row[f"{l4}_{key}_port"]), field)
 
 
-def _protocol(root: ET.Element, row: dict, port: ET.Element) -> None:
+def _protocol(
+    devices: dict[str, ET.Element], row: dict, port: ET.Element,
+) -> tuple[str, ET.Element]:
     protocol = row["protocol"]
     tag = {"bgp": "BgpRouterConfig", "ospf": "Ospfv2RouterConfig", "dhcp": "Dhcpv4BlockConfig"}[
         protocol
     ]
-    config = _one(list(root.iter(tag)), tag)
-    owner = next(element for element in root.iter() if config in element)
-    affiliations = port.findall("./Relation[@type='AffiliationPort']")
-    if owner.get("id") not in {item.get("source") for item in affiliations}:
+    affiliations = {
+        item.get("source") for item in port.findall("./Relation[@type='AffiliationPort']")
+    }
+    matches = [
+        (devices[dev_id], devices[dev_id].find(tag))
+        for dev_id in affiliations
+        if dev_id in devices and devices[dev_id].find(tag) is not None
+    ]
+    if not matches:
         raise ValueError(f"{tag} is not affiliated with {row['port']}")
+    if len(matches) != 1:
+        raise ValueError(f"Expected 1 {tag} affiliated with {row['port']}, found {len(matches)}")
+    owner, config = matches[0]
 
     if protocol == "dhcp":
         _attrs(owner, {"DeviceCount": row["num_sessions"]})
@@ -117,7 +127,7 @@ def _protocol(root: ET.Element, row: dict, port: ET.Element) -> None:
         ethernet = _one(owner.findall("EthIIIf"), "EthIIIf")
         _match(ethernet.attrib["SourceMac"].replace(".", ":").lower(),
                row["mac_addr"].lower(), "DHCP client MAC")
-        return
+        return tag, config
 
     _attrs(owner, {"DeviceCount": 1})
     interface = _one(owner.findall("Ipv4If"), "Ipv4If")
@@ -135,6 +145,7 @@ def _protocol(root: ET.Element, row: dict, port: ET.Element) -> None:
             "Address": row["intf_ip_addr"], "PrefixLength": row["intf_prefix_length"],
             "Gateway": row["gateway_ip_addr"],
         })
+    return tag, config
 
 
 def format_traffic_paths(paths: dict[str, set[str]], locations: dict[str, str]) -> list[str]:
@@ -162,6 +173,10 @@ def verified_scope(params: dict) -> list[str]:
                 scope.append(transport)
     if "protocol" in params:
         scope.append(params["protocol"])
+    elif "sessions" in params:
+        for session in params["sessions"]:
+            if session["protocol"] not in scope:
+                scope.append(session["protocol"])
     return scope
 
 
@@ -184,8 +199,14 @@ def check_export(path: str | Path, params: dict) -> list[str]:
         for element, stream in zip(exported, submitted, strict=True):
             _stream(element, stream, ports, ids)
             paths.setdefault(location, set()).update(stream["rx_ports"])
-    if "protocol" in row:
-        _protocol(root, row, ports[row["port"]])
+    sessions = row["sessions"] if "sessions" in row else ([row] if "protocol" in row else [])
+    if sessions:
+        seen_tags: dict[str, list[ET.Element]] = {}
+        for session in sessions:
+            tag, config = _protocol(ids, session, ports[session["port"]])
+            seen_tags.setdefault(tag, []).append(config)
+        for tag, matched in seen_tags.items():
+            _match(len(list(root.iter(tag))), len(matched), tag + " count")
     return format_traffic_paths(paths, {location: location for location in row["ports"]})
 
 

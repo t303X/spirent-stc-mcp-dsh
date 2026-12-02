@@ -15,9 +15,11 @@ from uuid import uuid4
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Discriminator,
     Field,
+    StrictBool,
     StrictInt,
     Tag,
     field_validator,
@@ -29,6 +31,18 @@ from .runs import ROOT, validate_lab
 Ref = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
 Port = Annotated[str, Field(pattern=r"^[1-9][0-9]*/[1-9][0-9]*$")]
 Scalar = str | int | float | bool
+
+
+def _reject_bool_num(value: object) -> object:
+    if isinstance(value, (bool, str)):
+        raise ValueError("numeric field must be a number, not boolean or string")
+    return value
+
+
+Percent = Annotated[
+    float, BeforeValidator(_reject_bool_num), Field(gt=0, le=100, allow_inf_nan=False)
+]
+FrameSize = Annotated[StrictInt, Field(ge=64, le=16383)]
 CORE_INTERFACE_TYPES = frozenset({"EthIIIf", "Ipv4If", "Ipv6If", "VlanIf"})
 INT_WIDTH_BOUNDS = {
     "u8": (0, 255),
@@ -139,7 +153,7 @@ class Perform(StrictModel):
     def reject_dotted_command(cls, value: object) -> object:
         if isinstance(value, str) and "." in value:
             raise ValueError(
-                f"Command {value} is not allowed in offline plans (execution/file/session/"
+                f"Command {value} is not allowed in native plans (execution/file/session/"
                 "chassis/namespaced commands are reserved for the service). Configuration "
                 "commands such as DeviceGenConfigExpand or Rfc*Setup*Test are allowed."
             )
@@ -168,16 +182,41 @@ class Objects(StrictModel):
     steps: list[Step] = Field(min_length=1, max_length=64)
 
 
+class BroadcastThreshold(StrictModel):
+    """Optional pass criterion for live RFC 2889 broadcast forwarding."""
+
+    metric: Literal["forwarding_fps", "throughput_pct"]
+    comparison: Literal["at_least"] = "at_least"
+    value: Annotated[float, BeforeValidator(_reject_bool_num), Field(ge=0, allow_inf_nan=False)]
+
+
+class ErroredThreshold(StrictModel):
+    """Optional pass criterion for live RFC 2889 errored frames filtering."""
+
+    metric: Literal["rx_error_frames"] = "rx_error_frames"
+    comparison: Literal["at_most"] = "at_most"
+    value: Annotated[float, BeforeValidator(_reject_bool_num), Field(ge=0, allow_inf_nan=False)]
+
+
+class JoinLeaveThreshold(StrictModel):
+    """Optional pass criterion for live RFC 3918 IGMPv2 join/leave latency."""
+
+    metric: Literal["join_latency_us", "leave_latency_us", "frame_loss_pct"]
+    comparison: Literal["at_most"] = "at_most"
+    value: Annotated[float, BeforeValidator(_reject_bool_num), Field(ge=0, allow_inf_nan=False)]
+
+
 class Broadcast(StrictModel):
     """Native RFC 2889 broadcast configuration. First port sends, remaining ports receive."""
 
     kind: Literal["broadcast_forwarding"]
     ports: list[Port] = Field(min_length=3, max_length=15)
-    frame_sizes: list[Annotated[StrictInt, Field(ge=64, le=16383)]] = Field(min_length=1)
+    frame_sizes: list[FrameSize] = Field(min_length=1)
     duration_sec: StrictInt = Field(ge=1, le=86400)
     min_pct: float = Field(ge=0.001, le=100)
     initial_pct: float = Field(ge=0.001, le=100)
     max_pct: float = Field(ge=0.001, le=100)
+    threshold: BroadcastThreshold | None = None
 
     @field_validator("min_pct", "initial_pct", "max_pct", mode="before")
     @classmethod
@@ -188,9 +227,73 @@ class Broadcast(StrictModel):
 
     @model_validator(mode="after")
     def ordered_rates(self):
+        if len(set(self.ports)) != len(self.ports):
+            raise ValueError("ports must be distinct")
         if not self.min_pct <= self.initial_pct <= self.max_pct:
             raise ValueError("min_pct <= initial_pct <= max_pct is required")
         return self
+
+
+class ErroredFramesFiltering(StrictModel):
+    """Native RFC 2889 errored frames filtering recipe (CRC, undersize, oversize)."""
+
+    kind: Literal["errored_frames_filtering"]
+    ports: list[Port] = Field(min_length=2, max_length=15)
+    traffic_pattern: Literal["PAIR", "MESH", "BACKBONE"] = "MESH"
+    duration_sec: StrictInt = Field(ge=1, le=86400)
+    loads_pct: list[Percent] = Field(min_length=1, max_length=128)
+    trials: StrictInt = Field(default=1, ge=1, le=60)
+    enable_crc: StrictBool = True
+    enable_undersize: StrictBool = True
+    enable_oversize: StrictBool = True
+    crc_frame_size: StrictInt = Field(default=64, ge=64, le=10000)
+    undersize_frame_size: StrictInt = Field(default=63, ge=40, le=63)
+    oversize_frame_size: StrictInt = Field(default=1523, ge=1519, le=16383)
+    max_legal_frame_size: StrictInt = Field(default=1518, ge=64, le=16383)
+    threshold: ErroredThreshold | None = None
+
+    @model_validator(mode="after")
+    def validate_recipe(self) -> ErroredFramesFiltering:
+        if len(set(self.ports)) != len(self.ports):
+            raise ValueError("ports must be distinct")
+        if self.traffic_pattern == "PAIR" and len(self.ports) != 2:
+            raise ValueError("PAIR topology requires exactly 2 ports")
+        if not (self.enable_crc or self.enable_undersize or self.enable_oversize):
+            raise ValueError("enable at least one of enable_crc, enable_undersize, enable_oversize")
+        if self.enable_oversize and self.max_legal_frame_size >= self.oversize_frame_size:
+            raise ValueError("oversize_frame_size must exceed max_legal_frame_size")
+        return self
+
+
+class Igmpv2JoinLeave(StrictModel):
+    """Native RFC 3918 IGMPv2 join/leave latency recipe (first port sends, others join)."""
+
+    kind: Literal["igmpv2_join_leave"]
+    ports: list[Port] = Field(min_length=2, max_length=9)
+    frame_sizes: list[FrameSize] = Field(min_length=1, max_length=32)
+    loads_pct: list[Percent] = Field(min_length=1, max_length=128)
+    group_counts: list[Annotated[StrictInt, Field(ge=1, le=32000)]] = Field(
+        min_length=1, max_length=32,
+    )
+    group_ip_base: IPv4Address = Field(default=IPv4Address("225.0.0.1"))
+    group_ip_step: StrictInt = Field(default=2, ge=1, le=65535)
+    trials: StrictInt = Field(default=1, ge=1, le=60)
+    threshold: JoinLeaveThreshold | None = None
+
+    @model_validator(mode="after")
+    def validate_recipe(self) -> Igmpv2JoinLeave:
+        if len(set(self.ports)) != len(self.ports):
+            raise ValueError("ports must be distinct")
+        if not self.group_ip_base.is_multicast:
+            raise ValueError("group_ip_base must be an IPv4 multicast address")
+        max_offset = (max(self.group_counts) - 1) * self.group_ip_step
+        last_int = int(self.group_ip_base) + max_offset
+        if last_int > 0xFFFFFFFF or not IPv4Address(last_int).is_multicast:
+            raise ValueError("multicast group range exceeds IPv4 multicast block 224.0.0.0/4")
+        return self
+
+
+RecipePlan = Broadcast | ErroredFramesFiltering | Igmpv2JoinLeave
 
 
 @lru_cache(maxsize=1)
@@ -270,7 +373,7 @@ def _attribute_rejection(owner: str, field: str, spec: dict) -> str | None:
         or _effective_type(spec) in FILE_ARG_TYPES
     ):
         return (
-            f"Parameter {owner}.{field} is not allowed in offline plans "
+            f"Parameter {owner}.{field} is not allowed in native plans "
             "(external process and host file-path attributes are reserved)."
         )
     return None
@@ -285,20 +388,20 @@ def _type_rejection(name: str) -> str | None:
         )
     if "." in name:
         return (
-            f"Object type {name} is not allowed in offline plans "
+            f"Object type {name} is not allowed in native plans "
             "(internal methodology/results types are reserved for the service)."
         )
     policy = command_policy()
     tokens = set(TOKEN_RE.findall(name))
     if name in policy["deny_create_types"] or "Chassis" in tokens or "License" in tokens:
         return (
-            f"Object type {name} is not allowed in offline plans "
+            f"Object type {name} is not allowed in native plans "
             "(project, port, sequencer, chassis, and license objects are managed by the service). "
             "Use port1/port2 or project as parent/targets instead."
         )
     if any(_effective_type(attr) in FILE_ARG_TYPES for attr in types[name]["writable"].values()):
         return (
-            f"Object type {name} is not allowed in offline plans "
+            f"Object type {name} is not allowed in native plans "
             "(file-importing/exporting configuration objects are reserved)."
         )
     return None
@@ -325,7 +428,7 @@ def _command_rejection(name: str) -> str | None:
         or not allowed_by_rule
     ):
         return (
-            f"Command {name} is not allowed in offline plans "
+            f"Command {name} is not allowed in native plans "
             "(execution/file/session/chassis/meta commands are reserved for the service). "
             "Configuration commands such as DeviceGenConfigExpand or Rfc*Setup*Test are allowed."
         )
@@ -716,42 +819,95 @@ def _validate_steps(ports: list[str], steps: list[Step]) -> None:
                 aliases[step.bind] = "*"
 
 
+def _device_gen_steps(
+    index: int,
+    endpoint: dict,
+    *,
+    stack_interfaces: bool = False,
+    extra_steps: list[dict] | None = None,
+) -> list[dict]:
+    """Build EmulatedDeviceGenParams + Eth/IPv4 + optional protocol + DeviceGenConfigExpand."""
+    gen = f"gen{index}"
+    eth = f"eth{index}"
+    ip = f"ip{index}"
+    ip_attrs: dict[str, Scalar] = {
+        "Addr": endpoint["ipv4"],
+        "PrefixLength": endpoint["prefix_length"],
+    }
+    if "gateway" in endpoint:
+        ip_attrs["Gateway"] = endpoint["gateway"]
+    steps: list[dict] = [
+        {
+            "op": "create",
+            "name": gen,
+            "object_type": "EmulatedDeviceGenParams",
+            "parent": "project",
+            "attributes": {"Count": 1},
+            "targets": {"SelectedPort": [f"port{index}"]},
+        },
+        {
+            "op": "create",
+            "name": eth,
+            "object_type": "DeviceGenEthIIIfParams",
+            "parent": gen,
+            "attributes": {"UseDefaultPhyMac": "FALSE", "SrcMac": endpoint["mac"]},
+        },
+        {
+            "op": "create",
+            "name": ip,
+            "object_type": "DeviceGenIpv4IfParams",
+            "parent": gen,
+            "attributes": ip_attrs,
+        },
+    ]
+    if stack_interfaces:
+        steps.extend([
+            {
+                "op": "config",
+                "ref": ip,
+                "targets": {"DeviceGenStackedOnIf": [eth]},
+            },
+            {
+                "op": "config",
+                "ref": gen,
+                "targets": {"DeviceGenTopLevelIf": [ip]},
+            },
+        ])
+    if extra_steps:
+        steps.extend(extra_steps)
+    steps.append({
+        "op": "perform",
+        "command": "DeviceGenConfigExpand",
+        "args": {"DeleteExisting": "NO"},
+        "refs": {"GenParams": [gen]},
+        "bind": f"dev{index}",
+    })
+    return steps
+
+
+def _recipe_endpoints(ports: list[str], *, per_port_subnet: bool = False) -> dict[str, dict]:
+    endpoints: dict[str, dict] = {}
+    for index, port in enumerate(ports, 1):
+        row: dict = {
+            "mac": f"02:{index.to_bytes(5, 'big').hex(':')}",
+            "ipv4": (
+                f"198.18.{index}.1"
+                if per_port_subnet
+                else str(IPv4Address("198.18.0.0") + index)
+            ),
+            "prefix_length": 24 if per_port_subnet else 16,
+        }
+        if per_port_subnet:
+            row["gateway"] = f"198.18.{index}.254"
+        endpoints[port] = row
+    return endpoints
+
+
 def broadcast_steps(plan: Broadcast, endpoints: dict[str, dict]) -> list[dict]:
     """Expand a broadcast benchmark request into generic create/perform steps."""
     steps: list[dict] = []
     for index, port in enumerate(plan.ports, 1):
-        endpoint = endpoints[port]
-        steps.extend([
-            {
-                "op": "create",
-                "name": f"gen{index}",
-                "object_type": "EmulatedDeviceGenParams",
-                "parent": "project",
-                "attributes": {"Count": 1},
-                "targets": {"SelectedPort": [f"port{index}"]},
-            },
-            {
-                "op": "create",
-                "name": f"eth{index}",
-                "object_type": "DeviceGenEthIIIfParams",
-                "parent": f"gen{index}",
-                "attributes": {"UseDefaultPhyMac": "FALSE", "SrcMac": endpoint["mac"]},
-            },
-            {
-                "op": "create",
-                "name": f"ip{index}",
-                "object_type": "DeviceGenIpv4IfParams",
-                "parent": f"gen{index}",
-                "attributes": {"Addr": endpoint["ipv4"], "PrefixLength": 16},
-            },
-            {
-                "op": "perform",
-                "command": "DeviceGenConfigExpand",
-                "args": {"DeleteExisting": "NO"},
-                "refs": {"GenParams": [f"gen{index}"]},
-                "bind": f"dev{index}",
-            },
-        ])
+        steps.extend(_device_gen_steps(index, endpoints[port]))
     steps.append({
         "op": "perform",
         "command": "Rfc2889SetupBroadcastFrameForwardingTest",
@@ -772,11 +928,105 @@ def broadcast_steps(plan: Broadcast, endpoints: dict[str, dict]) -> list[dict]:
     return steps
 
 
+def errored_filtering_steps(
+    plan: ErroredFramesFiltering, endpoints: dict[str, dict],
+) -> list[dict]:
+    """Expand an RFC 2889 errored frames filtering recipe into generic create/perform steps."""
+    steps: list[dict] = []
+    for index, port in enumerate(plan.ports, 1):
+        steps.extend(_device_gen_steps(index, endpoints[port]))
+    all_devs = [f"dev{index}" for index in range(1, len(plan.ports) + 1)]
+    if plan.traffic_pattern == "MESH":
+        src_devs, dst_devs = all_devs, all_devs
+    elif plan.traffic_pattern == "PAIR":
+        src_devs, dst_devs = [all_devs[0]], [all_devs[1]]
+    else:
+        src_devs, dst_devs = [all_devs[0]], all_devs[1:]
+    steps.append({
+        "op": "perform",
+        "command": "Rfc2889SetupErroredFramesFilteringTest",
+        "args": {
+            "TrafficPattern": plan.traffic_pattern,
+            "DurationMode": "SECONDS",
+            "Duration": plan.duration_sec,
+            "LoadUnits": "PERCENT_LINE_RATE",
+            "LoadList": list(plan.loads_pct),
+            "NumOfTrials": plan.trials,
+            "EnableCrc": plan.enable_crc,
+            "EnableUndersize": plan.enable_undersize,
+            "EnableOversize": plan.enable_oversize,
+            "Crc": plan.crc_frame_size,
+            "Undersize": plan.undersize_frame_size,
+            "Oversize": plan.oversize_frame_size,
+            "MaxLegalFrameSize": plan.max_legal_frame_size,
+        },
+        "refs": {
+            "SrcDeviceList": src_devs,
+            "DstDeviceList": dst_devs,
+        },
+    })
+    return steps
+
+
+def igmpv2_join_leave_steps(
+    plan: Igmpv2JoinLeave, endpoints: dict[str, dict],
+) -> list[dict]:
+    """Expand an RFC 3918 IGMPv2 join/leave latency recipe into verified native steps."""
+    src_port = plan.ports[0]
+    src_ip = endpoints[src_port]["ipv4"]
+    steps: list[dict] = _device_gen_steps(1, endpoints[src_port], stack_interfaces=True)
+    max_groups = max(plan.group_counts)
+    for index, port in enumerate(plan.ports[1:], 2):
+        igmp_step = {
+            "op": "create",
+            "name": f"hostIgmp{index}",
+            "object_type": "MulticastHostGenProtocolParams",
+            "parent": f"gen{index}",
+            "attributes": {
+                "McastGroupCount": max_groups,
+                "McastIpv4Addr": str(plan.group_ip_base),
+                "RouterAlert": True,
+                "SrcIpv4Addr": src_ip,
+                "SrcIpv4Prefix": 32,
+                "Version": "IGMP_V2",
+            },
+        }
+        steps.extend(
+            _device_gen_steps(
+                index, endpoints[port], stack_interfaces=True, extra_steps=[igmp_step],
+            )
+        )
+    steps.append({
+        "op": "perform",
+        "command": "Rfc3918SetupJoinLeaveLatencyTest",
+        "args": {
+            "LatencyType": "LILO",
+            "LearningFreqMode": "LEARN_EVERY_TOPOLOGY_CHANGE",
+            "MulticastClientVersion": "IGMP_V2",
+            "MulticastFrameSizeList": list(plan.frame_sizes),
+            "MulticastGroupCountList": list(plan.group_counts),
+            "MulticastGroupIpAddrBase": str(plan.group_ip_base),
+            "MulticastGroupIpAddrStep": plan.group_ip_step,
+            "MulticastLoadList": list(plan.loads_pct),
+            "MulticastLoadUnits": "PERCENT_LINE_RATE",
+            "MulticastTrafficPattern": "BACKBONE",
+            "NumOfTrials": plan.trials,
+            "TrafficVerificationFreqMode": "NONE",
+        },
+        "refs": {
+            "SrcDeviceList": ["dev1"],
+            "DstDeviceList": [f"dev{index}" for index in range(2, len(plan.ports) + 1)],
+        },
+    })
+    return steps
+
+
 @dataclass(frozen=True)
 class PlanEntry:
     created_at: float
     lab: str
     parameters: dict
+    mode: str = "offline"
 
 
 _pending: dict[str, PlanEntry] = {}
@@ -796,24 +1046,28 @@ def _prune_pending(now: float) -> None:
         del _pending[oldest]
 
 
-def preview(lab: str, plan: Objects | Broadcast) -> dict:
-    validate_lab(lab, plan.ports)
+def preview(lab: str, plan: Objects | RecipePlan, mode: str = "offline") -> dict:
+    validate_lab(lab, plan.ports, mode)
     parameters = plan.model_dump(mode="json", exclude_none=True)
     if isinstance(plan, Objects):
         _validate_steps(plan.ports, plan.steps)
         steps = [step.model_dump(mode="json", exclude_none=True) for step in plan.steps]
         parameters["steps"] = deepcopy(steps)
     else:
-        endpoints = {
-            port: {"mac": f"02:{index.to_bytes(5, 'big').hex(':')}",
-                   "ipv4": str(IPv4Address("198.18.0.0") + index), "prefix_length": 16}
-            for index, port in enumerate(plan.ports, 1)
-        }
+        endpoints = _recipe_endpoints(
+            plan.ports, per_port_subnet=isinstance(plan, Igmpv2JoinLeave),
+        )
         parameters["endpoints"] = endpoints
+        if isinstance(plan, Broadcast):
+            raw_steps = broadcast_steps(plan, endpoints)
+        elif isinstance(plan, ErroredFramesFiltering):
+            raw_steps = errored_filtering_steps(plan, endpoints)
+        else:
+            raw_steps = igmpv2_join_leave_steps(plan, endpoints)
         expanded = Objects.model_validate({
             "kind": "objects",
             "ports": plan.ports,
-            "steps": broadcast_steps(plan, endpoints),
+            "steps": raw_steps,
         })
         _validate_steps(expanded.ports, expanded.steps)
         steps = [step.model_dump(mode="json", exclude_none=True) for step in expanded.steps]
@@ -822,13 +1076,14 @@ def preview(lab: str, plan: Objects | Broadcast) -> dict:
     now = monotonic()
     with _lock:
         _prune_pending(now)
-        _pending[key] = PlanEntry(now, lab, deepcopy(parameters))
-    return {"state": "awaiting_user_confirmation", "plan_id": key, "lab": lab, "mode": "offline",
+        _pending[key] = PlanEntry(now, lab, deepcopy(parameters), mode=mode)
+    return {"state": "awaiting_user_confirmation", "plan_id": key, "lab": lab, "mode": mode,
             "parameters": parameters, "steps": steps,
             "confirmation_guidance": f"{CONFIRMATION_GUIDANCE} {CONFIRMATION_FAILURE_GUIDANCE}"}
 
 
-def claim(plan_id: str, confirmed_by_user: bool) -> tuple[str, dict]:
+def claim_entry(plan_id: str, confirmed_by_user: bool) -> tuple[str, dict, str]:
+    """Validate and pop a pending plan, returning (lab, parameters, mode)."""
     if not confirmed_by_user:
         raise ValueError(
             "Show the plan to the user and obtain explicit confirmation first. "
@@ -844,4 +1099,10 @@ def claim(plan_id: str, confirmed_by_user: bool) -> tuple[str, dict]:
                 f"This plan expired; preview it again. {CONFIRMATION_FAILURE_GUIDANCE}"
             )
         del _pending[plan_id]
-        return entry.lab, deepcopy(entry.parameters)
+        return entry.lab, deepcopy(entry.parameters), entry.mode
+
+
+def claim(plan_id: str, confirmed_by_user: bool) -> tuple[str, dict]:
+    """Validate and pop a pending plan, returning (lab, parameters)."""
+    lab, parameters, _ = claim_entry(plan_id, confirmed_by_user)
+    return lab, parameters

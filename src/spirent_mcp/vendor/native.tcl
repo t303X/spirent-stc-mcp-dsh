@@ -142,3 +142,116 @@ proc stage2_native {params ports {readback_dir {}}} {
     }
     return $aliases
 }
+
+proc stage2_native_live_kind {ports} {
+    set seq [stc::get system1 -children-Sequencer]
+    if {[llength $seq] == 1 && [llength [stc::get $seq -CommandList]] > 0} {
+        return "sequencer"
+    }
+    foreach p $ports {
+        if {[llength [stc::get $p -children-StreamBlock]] > 0} {
+            return "traffic"
+        }
+    }
+    return "static"
+}
+
+proc stage2_native_live_collect {params ports} {
+    set kind [expr {[dict exists $params kind] ? [dict get $params kind] : "objects"}]
+    set execKind [stage2_native_live_kind $ports]
+    if {$execKind eq "traffic"} {
+        return [stage2_traffic_live_collect $ports]
+    }
+    if {$execKind eq "static"} {
+        set project [stc::get system1 -children-Project]
+        set rows {}
+        foreach dev [stc::get $project -children-EmulatedDevice] {
+            set name ""
+            catch {set name [stc::get $dev -Name]}
+            set ip ""
+            set ifs [stc::get $dev -children-Ipv4If]
+            if {[llength $ifs]} {catch {set ip [stc::get [lindex $ifs 0] -Address]}}
+            lappend rows [stage2_json_obj [list \
+                row_type [stage2_json_str "device"] \
+                handle [stage2_json_str $dev] \
+                name [stage2_json_str $name] \
+                ipv4 [stage2_json_str $ip] \
+            ]]
+        }
+        return [stage2_json_arr $rows]
+    }
+    set dbFile [stage2_find_summary_db "*Summary*.db"]
+    if {$dbFile eq ""} {set dbFile [stage2_find_summary_db "*.db"]}
+    if {$dbFile eq ""} {error "No TestCenter native result database found after execution"}
+    switch -- $kind {
+        broadcast_forwarding {
+            set query "SELECT IterationNum, FrameSize, OfferedPCTLoad, ForwardingRate, Throughput, TxFrameCount, RxFrameCount, FrameLoss, PercentLoss, FloodedFrameCount, MinLatency, AvgLatency, MaxLatency, Result FROM Rfc2889BroadcastFrameForwardingPerFrameSizeResult"
+            set cols {
+                IterationNum iteration num FrameSize frame_size num OfferedPCTLoad offered_pct num
+                ForwardingRate forwarding_fps num Throughput throughput_pct num
+                TxFrameCount tx_frames num RxFrameCount rx_frames num
+                FrameLoss frame_lost num PercentLoss frame_loss_pct num
+                FloodedFrameCount flooded_frames num
+                MinLatency min_latency_us num AvgLatency avg_latency_us num MaxLatency max_latency_us num
+                Result vendor_result str
+            }
+            return [stage2_json_arr [stage2_sqlite_query $dbFile $query $cols]]
+        }
+        errored_frames_filtering {
+            set query "SELECT IterationNum, ErrorType, FrameSize, OfferedPCTLoad, TxFrameCount, RxFrameCount, RxSigFrameCount, CrcErrorCount, UndersizeCount, OversizeCount, Passed FROM Rfc2889ErroredFramesFilteringPerErrorTypeResult"
+            set cols {
+                IterationNum iteration num ErrorType error_type str FrameSize frame_size num
+                OfferedPCTLoad load_pct num TxFrameCount tx_frames num
+                RxFrameCount rx_frames num RxSigFrameCount rx_sig_frames num
+                CrcErrorCount crc_error_count num UndersizeCount undersize_count num
+                OversizeCount oversize_count num Passed vendor_passed bool
+            }
+            return [stage2_json_arr [stage2_sqlite_query $dbFile $query $cols]]
+        }
+        igmpv2_join_leave {
+            set query "SELECT TrialNum, MulticastGroupCount, MulticastAvgFrameSize, MulticastIntendedPCTLoad, MulticastRxGroupCount, MinJoinLatency, AvgJoinLatency, MaxJoinLatency, MinLeaveLatency, AvgLeaveLatency, MaxLeaveLatency, TxFrameCount, ExpectedRxFrameCount, RxFrameCount, DroppedFrameCount, DroppedFramePct, FailedJoins, Result FROM Rfc3918JoinLeaveLatencyPerIterationResult"
+            set cols {
+                TrialNum trial num MulticastGroupCount group_count num
+                MulticastAvgFrameSize frame_size num MulticastIntendedPCTLoad load_pct num
+                MulticastRxGroupCount rx_group_count num
+                MinJoinLatency min_join_latency_us num AvgJoinLatency avg_join_latency_us num
+                MaxJoinLatency max_join_latency_us num
+                MinLeaveLatency min_leave_latency_us num AvgLeaveLatency avg_leave_latency_us num
+                MaxLeaveLatency max_leave_latency_us num
+                TxFrameCount tx_frames num ExpectedRxFrameCount expected_rx_frames num
+                RxFrameCount rx_frames num DroppedFrameCount frame_lost num
+                DroppedFramePct frame_loss_pct num FailedJoins failed_joins num Result vendor_result str
+            }
+            return [stage2_json_arr [stage2_sqlite_query $dbFile $query $cols]]
+        }
+        default {
+            package require sqlite3
+            set rows {}
+            sqlite3 stage2natdb $dbFile
+            try {
+                set tables [stage2natdb eval "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Rfc%Per%Result'"]
+                if {![llength $tables]} {
+                    set tables [stage2natdb eval "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Rfc%TestResult'"]
+                }
+                foreach tbl $tables {
+                    stage2natdb eval "SELECT * FROM \"$tbl\"" row {
+                        set kv [list table [stage2_json_str $tbl]]
+                        foreach col $row(*) {
+                            set val $row($col)
+                            set trimmed [string trim $val]
+                            if {[stage2_is_json_num $trimmed]} {
+                                lappend kv [stage2_json_str $col] $trimmed
+                            } else {
+                                lappend kv [stage2_json_str $col] [stage2_json_str $val]
+                            }
+                        }
+                        lappend rows [stage2_json_obj $kv]
+                    }
+                }
+            } finally {
+                catch {stage2natdb close}
+            }
+            return [stage2_json_arr $rows]
+        }
+    }
+}

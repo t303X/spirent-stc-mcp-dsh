@@ -5,7 +5,17 @@ from __future__ import annotations
 from ipaddress import IPv4Address, IPv4Network, IPv6Address
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    RootModel,
+    StrictBool,
+    Tag,
+    field_validator,
+    model_validator,
+)
 
 Port = Annotated[str, Field(pattern=r"^[1-9][0-9]*/[1-9][0-9]*$")]
 Mac = Annotated[str, Field(pattern=r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")]
@@ -148,17 +158,18 @@ class Stream(BaseModel):
 
 def _validate_ports(
     ports: list[Port], streams: list[Stream], expect: Expectation | None,
-    protocol_port: Port | None = None,
+    protocol_ports: set[Port] | None = None,
 ) -> None:
     rx_ports = {port for stream in streams for port in stream.rx_ports}
     tx_ports = {stream.tx_port for stream in streams}
     tx_only = tx_ports - rx_ports
     used = rx_ports | tx_ports
-    if protocol_port is not None and (expect or {}).get(protocol_port) == "silent":
-        raise ValueError(
-            f"expect[{protocol_port}] is a protocol emulation port, not a silent observation "
-            "port; omit it from expect"
-        )
+    for protocol_port in protocol_ports or ():
+        if (expect or {}).get(protocol_port) == "silent":
+            raise ValueError(
+                f"expect[{protocol_port}] is a protocol emulation port, not a silent observation "
+                "port; omit it from expect"
+            )
     for port, expected in (expect or {}).items():
         if expected == "silent" and port in tx_only:
             raise ValueError(
@@ -168,8 +179,7 @@ def _validate_ports(
         if (port in rx_ports) != (expected == "receive"):
             raise ValueError(f"expect[{port}] conflicts with the stream receiving ports")
         used.add(port)
-    if protocol_port is not None:
-        used.add(protocol_port)
+    used.update(protocol_ports or ())
     if set(ports) != used or len(ports) != len(used):
         raise ValueError("ports must list each referenced slot/port exactly once")
 
@@ -218,18 +228,24 @@ class _ProtocolConfig(_TrafficObservation):
     ports: list[Port] = Field(min_length=1)
     port: Port
     streams: list[Stream] = Field(default_factory=list)
+    require_protocol_up: StrictBool | None = Field(
+        default=None,
+        description="Live mode: require protocol sessions up/bound for PASS (defaults to true).",
+    )
 
     @model_validator(mode="after")
     def validate_ports(self) -> _ProtocolConfig:
         """Bind the protocol and any raw traffic to the same local configuration."""
-        if not self.streams and (self.expect or self.duration_sec is not None):
+        if not self.streams and (self.expect is not None or self.duration_sec is not None):
             raise ValueError("traffic observation criteria require at least one stream")
-        _validate_ports(self.ports, self.streams, self.expect, self.port)
+        _validate_ports(self.ports, self.streams, self.expect, {self.port})
         return self
 
 
-class Bgp(_ProtocolConfig):
-    """One BGP IPv4 unicast peer with a two-byte local and remote AS."""
+class _BgpFields(BaseModel):
+    """Shared BGP IPv4 unicast peer parameters."""
+
+    model_config = ConfigDict(extra="forbid")
 
     protocol: Literal["bgp"]
     local_as: int = Field(strict=True, ge=1, le=65535)
@@ -249,8 +265,10 @@ class Bgp(_ProtocolConfig):
         return address
 
 
-class Ospf(_ProtocolConfig):
-    """One OSPFv2 router with an explicit interface and network type."""
+class _OspfFields(BaseModel):
+    """Shared OSPFv2 router parameters."""
+
+    model_config = ConfigDict(extra="forbid")
 
     protocol: Literal["ospf"]
     intf_ip_addr: IPv4Address
@@ -269,8 +287,10 @@ class Ospf(_ProtocolConfig):
         return address
 
 
-class Dhcp(_ProtocolConfig):
-    """One untagged DHCPv4 client group with incrementing MAC addresses."""
+class _DhcpFields(BaseModel):
+    """Shared untagged DHCPv4 client group parameters."""
+
+    model_config = ConfigDict(extra="forbid")
 
     protocol: Literal["dhcp"]
     mac_addr: Mac
@@ -279,7 +299,7 @@ class Dhcp(_ProtocolConfig):
     release_rate: int = Field(strict=True, ge=1, le=10000)
 
     @model_validator(mode="after")
-    def validate_mac_range(self) -> Dhcp:
+    def validate_mac_range(self) -> _DhcpFields:
         """Keep every incremented client address within the unicast range."""
         low_bits = int(self.mac_addr[3:].replace(":", ""), 16)
         if not _unicast_mac(self.mac_addr) or low_bits + self.num_sessions > 1 << 40:
@@ -287,8 +307,90 @@ class Dhcp(_ProtocolConfig):
         return self
 
 
-class Protocol(RootModel[Annotated[Bgp | Ospf | Dhcp, Field(discriminator="protocol")]]):
-    """Choose one of the supported protocol configurations by name."""
+class Bgp(_ProtocolConfig, _BgpFields):
+    """One BGP IPv4 unicast peer with a two-byte local and remote AS."""
+
+
+class Ospf(_ProtocolConfig, _OspfFields):
+    """One OSPFv2 router with an explicit interface and network type."""
+
+
+class Dhcp(_ProtocolConfig, _DhcpFields):
+    """One untagged DHCPv4 client group with incrementing MAC addresses."""
+
+
+class BgpSession(_BgpFields):
+    """One BGP session entry inside a multi-port protocol request."""
+
+    port: Port
+
+
+class OspfSession(_OspfFields):
+    """One OSPFv2 session entry inside a multi-port protocol request."""
+
+    port: Port
+
+
+class DhcpSession(_DhcpFields):
+    """One DHCPv4 client group entry inside a multi-port protocol request."""
+
+    port: Port
+
+
+ProtocolSession = Annotated[BgpSession | OspfSession | DhcpSession, Field(discriminator="protocol")]
+
+
+class MultiProtocol(_TrafficObservation):
+    """Multiple BGP, OSPFv2, or DHCPv4 port sessions with optional raw traffic streams."""
+
+    ports: list[Port] = Field(min_length=1)
+    sessions: list[ProtocolSession] = Field(min_length=1, max_length=64)
+    streams: list[Stream] = Field(default_factory=list)
+    require_protocol_up: StrictBool | None = Field(
+        default=None,
+        description=(
+            "Live mode: require all protocol sessions up/bound for PASS (defaults to true)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_ports(self) -> MultiProtocol:
+        """Bind every protocol session, stream, and observation port to the connection scope."""
+        if not self.streams and (self.expect is not None or self.duration_sec is not None):
+            raise ValueError("traffic observation criteria require at least one stream")
+        seen: set[tuple[str, str]] = set()
+        for session in self.sessions:
+            key = (session.port, session.protocol)
+            if key in seen:
+                raise ValueError(f"duplicate {session.protocol} session on port {session.port}")
+            seen.add(key)
+        _validate_ports(
+            self.ports, self.streams, self.expect, {session.port for session in self.sessions},
+        )
+        return self
+
+
+def _protocol_choice(value: object) -> str:
+    if isinstance(value, dict):
+        if "sessions" in value and "protocol" not in value:
+            return "multi"
+        return str(value.get("protocol", ""))
+    if hasattr(value, "sessions"):
+        return "multi"
+    return str(getattr(value, "protocol", ""))
+
+
+ProtocolChoice = Annotated[
+    Annotated[Bgp, Tag("bgp")]
+    | Annotated[Ospf, Tag("ospf")]
+    | Annotated[Dhcp, Tag("dhcp")]
+    | Annotated[MultiProtocol, Tag("multi")],
+    Discriminator(_protocol_choice),
+]
+
+
+class Protocol(RootModel[ProtocolChoice]):
+    """Choose a single-port or multi-port protocol emulation configuration."""
 
     @property
     def ports(self) -> list[Port]:

@@ -167,3 +167,106 @@ proc stage2_rfc2889 {params ports} {
     }
     return $result
 }
+
+proc stage2_bench_live_collect {method params} {
+    set kind [dict get $params test_type]
+    set dbFile [stage2_find_summary_db "*Summary*.db"]
+    if {$dbFile eq ""} {set dbFile [stage2_find_summary_db "*.db"]}
+    if {$dbFile eq ""} {error "No TestCenter benchmark result database found after execution"}
+    switch -- "$method:$kind" {
+        rfc2544:throughput {
+            set query "SELECT TrialNum, FrameSize, IntendedLoad, OfferedLoad, OfferedPCTLoad, ThroughputRate, ForwardingRate, MbpsLineRate, PercentLoss, MinLatency, AvgLatency, MaxLatency FROM Rfc2544ThroughputPerFrameSizeResult"
+            set cols {
+                TrialNum trial num FrameSize frame_size num
+                IntendedLoad intended_load num OfferedLoad offered_load num
+                ThroughputRate throughput_pct num ForwardingRate throughput_fps num
+                MbpsLineRate throughput_mbps num PercentLoss frame_loss_pct num
+                MinLatency min_latency_us num AvgLatency avg_latency_us num MaxLatency max_latency_us num
+            }
+        }
+        rfc2544:latency {
+            set query "SELECT TrialNum, FrameSize, IntendedLoad, MinLatency, AvgLatency, MaxLatency, TxSigFrameCount, RxSigFrameCount FROM Rfc2544LatencyPerLoadResult"
+            set cols {
+                TrialNum trial num FrameSize frame_size num IntendedLoad load_pct num
+                MinLatency min_latency_us num AvgLatency avg_latency_us num MaxLatency max_latency_us num
+                TxSigFrameCount tx_frames num RxSigFrameCount rx_frames num
+            }
+        }
+        rfc2544:frame_loss {
+            set query "SELECT TrialNum, FrameSize, IntendedLoad, TxSigFrameCount, RxSigFrameCount, FrameLoss, PercentLoss FROM Rfc2544FrameLossPerLoadResult"
+            set cols {
+                TrialNum trial num FrameSize frame_size num IntendedLoad load_pct num
+                TxSigFrameCount tx_frames num RxSigFrameCount rx_frames num
+                FrameLoss frame_lost num PercentLoss frame_loss_pct num
+            }
+        }
+        rfc2544:back_to_back {
+            set query "SELECT TrialNum, FrameSize, IntendedLoad, OfferedLoad, BurstSize, DurationInSec, TxSigFrameCount, RxSigFrameCount, FrameLoss, MinLatency, AvgLatency, MaxLatency FROM Rfc2544Back2BackPerFrameSizeResult"
+            set cols {
+                TrialNum trial num FrameSize frame_size num
+                IntendedLoad intended_load num OfferedLoad offered_load num
+                BurstSize burst_frames num DurationInSec burst_duration_sec num
+                TxSigFrameCount tx_frames num RxSigFrameCount rx_frames num FrameLoss frame_lost num
+                MinLatency min_latency_us num AvgLatency avg_latency_us num MaxLatency max_latency_us num
+            }
+        }
+        rfc2889:forwarding {
+            set query "SELECT IterationNum, FrameSize, OfferedPCTLoad, ForwardingRate, Throughput, TxFrameCount, RxFrameCount, FrameLoss, PercentLoss, FloodedFrameCount, MinLatency, AvgLatency, MaxLatency, Result FROM Rfc2889ForwardingPerFrameSizeResult"
+            set cols {
+                IterationNum iteration num FrameSize frame_size num OfferedPCTLoad offered_pct num
+                ForwardingRate forwarding_fps num Throughput throughput_fps num
+                TxFrameCount tx_frames num RxFrameCount rx_frames num
+                FrameLoss frame_lost num PercentLoss frame_loss_pct num
+                FloodedFrameCount flooded_frames num
+                MinLatency min_latency_us num AvgLatency avg_latency_us num MaxLatency max_latency_us num
+                Result vendor_result str
+            }
+        }
+        rfc2889:max_forwarding {
+            set query "SELECT IterationNum, FrameSize, OfferedPCTLoad, ForwardingRate, Throughput, TxFrameCount, RxFrameCount, FrameLoss, PercentLoss, FloodedFrameCount, MinLatency, AvgLatency, MaxLatency, Result FROM Rfc2889MaxForwardingRatePerLoadResult"
+            set cols {
+                IterationNum iteration num FrameSize frame_size num OfferedPCTLoad load_pct num
+                ForwardingRate forwarding_fps num Throughput throughput_fps num
+                TxFrameCount tx_frames num RxFrameCount rx_frames num
+                FrameLoss frame_lost num PercentLoss frame_loss_pct num
+                FloodedFrameCount flooded_frames num
+                MinLatency min_latency_us num AvgLatency avg_latency_us num MaxLatency max_latency_us num
+                Result vendor_result str
+            }
+        }
+        rfc2889:addr_caching {
+            set query "SELECT IterationNum, FrameSize, CachingCapacityPerIteration, TxFrameCount, RxFrameCount, FrameLoss, PercentLoss, FloodedFrameCount, Passed FROM Rfc2889AddrCachingPerFrameSizeResult"
+            set cols {
+                IterationNum iteration num FrameSize frame_size num
+                CachingCapacityPerIteration address_count num
+                TxFrameCount tx_frames num RxFrameCount rx_frames num
+                FrameLoss frame_lost num PercentLoss frame_loss_pct num
+                FloodedFrameCount flooded_frames num Passed vendor_passed bool
+            }
+        }
+        rfc2889:addr_learning {
+            set query "SELECT IterationNum, FrameSize, LearningRate, TxFrameCount, RxFrameCount, FrameLoss, PercentLoss, FloodedFrameCount, Passed FROM Rfc2889AddrLearningPerFrameSizeResult"
+            set cols {
+                IterationNum iteration num FrameSize frame_size num
+                LearningRate learning_fps num
+                TxFrameCount tx_frames num RxFrameCount rx_frames num
+                FrameLoss frame_lost num PercentLoss frame_loss_pct num
+                FloodedFrameCount flooded_frames num Passed vendor_passed bool
+            }
+        }
+        default {error "Unsupported benchmark collection target $method:$kind"}
+    }
+    set rows {}
+    if {$method eq "rfc2889" && $kind eq "max_forwarding"} {
+        if {[catch {set rows [stage2_sqlite_query $dbFile $query $cols]}]} {
+            set rows {}
+        }
+        if {![llength $rows]} {
+            set fallback "SELECT IterationNum, FrameSize, OfferedPCTLoad, ForwardingRate, Throughput, TxFrameCount, RxFrameCount, FrameLoss, PercentLoss, FloodedFrameCount, MinLatency, AvgLatency, MaxLatency, Result FROM Rfc2889MaxForwardingRatePerFrameSizeResult"
+            set rows [stage2_sqlite_query $dbFile $fallback $cols]
+        }
+    } else {
+        set rows [stage2_sqlite_query $dbFile $query $cols]
+    }
+    return [stage2_json_arr $rows]
+}

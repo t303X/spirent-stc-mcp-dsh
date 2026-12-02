@@ -1,0 +1,844 @@
+"""Unit and boundary tests for multi-port protocols, native recipes, verdicts, and live gating."""
+from __future__ import annotations
+
+import json
+import threading
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import Mock
+from xml.sax.saxutils import quoteattr
+
+import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
+from pydantic import ValidationError
+
+from spirent_mcp import benchmark_xml, native_plan, runs, server, traffic_xml, verdict
+from spirent_mcp.bench_models import RFC2544
+from spirent_mcp.bridge.tcl_bridge import TclBridge
+from spirent_mcp.traffic_models import Protocol
+
+LIVE_LAB = {
+    "live-demo": {
+        "chassis": "10.0.0.10",
+        "ports": ["1/1", "1/2", "1/3", "1/4"],
+        "mode": "live",
+        "port_speed_bps": {"1/1": 1_000_000_000, "1/2": 1_000_000_000},
+        "media": {"1/1": "COPPER"},
+    },
+    "offline-demo": {
+        "chassis": "127.0.0.1",
+        "ports": ["1/1", "1/2", "1/3", "1/4"],
+        "mode": "offline",
+        "port_speed_bps": None,
+    },
+}
+
+
+def _multi_ospf_payload() -> dict:
+    return {
+        "ports": ["1/1", "1/2"],
+        "sessions": [
+            {
+                "protocol": "ospf",
+                "port": "1/1",
+                "intf_ip_addr": "10.0.1.2",
+                "gateway_ip_addr": "10.0.1.1",
+                "intf_prefix_length": 24,
+                "router_id": "10.0.1.2",
+                "area_id": "0.0.0.0",
+                "network_type": "broadcast",
+            },
+            {
+                "protocol": "ospf",
+                "port": "1/2",
+                "intf_ip_addr": "10.0.2.2",
+                "gateway_ip_addr": "10.0.2.1",
+                "intf_prefix_length": 24,
+                "router_id": "10.0.2.2",
+                "area_id": "0.0.0.0",
+                "network_type": "ptop",
+            },
+        ],
+        "streams": [
+            {
+                "tx_port": "1/1",
+                "rx_ports": ["1/2"],
+                "frame_size": 128,
+                "rate_pps": 100,
+                "mac_src": "00:10:94:00:01:02",
+                "mac_dst": "00:10:94:00:02:02",
+                "l3_protocol": "ipv4",
+                "ip_src_addr": "10.0.1.2",
+                "ip_dst_addr": "10.0.2.2",
+            },
+        ],
+    }
+
+
+def _build_multi_protocol_xml(path: Path) -> Path:
+    frame_xml = quoteattr(
+        "<frame><config><pdus>"
+        "<pdu name='eth1' pdu='ethernet:EthernetII'>"
+        "<srcMac>00:10:94:00:01:02</srcMac><dstMac>00:10:94:00:02:02</dstMac></pdu>"
+        "<pdu name='ip_1' pdu='ipv4:IPv4'>"
+        "<sourceAddr>10.0.1.2</sourceAddr><destAddr>10.0.2.2</destAddr></pdu>"
+        "</pdus></config></frame>"
+    )
+    xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<StcSystem id="1">
+  <Project id="2">
+    <Port id="10" Location="//127.0.0.1/1/1">
+      <Relation type="AffiliationPort" source="100"/>
+      <StreamBlock id="200" FrameLengthMode="FIXED" FixedFrameLength="128" FrameConfig={frame_xml}>
+        <Relation type="ExpectedRx" target="20"/>
+        <Relation type="AffiliationStreamBlockLoadProfile" target="201"/>
+        <StreamBlockLoadProfile id="201" Load="100" LoadUnit="FRAMES_PER_SECOND"/>
+      </StreamBlock>
+    </Port>
+    <Port id="20" Location="//127.0.0.1/1/2">
+      <Relation type="AffiliationPort" source="101"/>
+    </Port>
+    <Router id="100" DeviceCount="1" RouterId="10.0.1.2">
+      <Ipv4If id="110" Address="10.0.1.2" PrefixLength="24" Gateway="10.0.1.1"/>
+      <Ospfv2RouterConfig id="120" NetworkType="BROADCAST" AreaId="0.0.0.0"/>
+    </Router>
+    <Router id="101" DeviceCount="1" RouterId="10.0.2.2">
+      <Ipv4If id="111" Address="10.0.2.2" PrefixLength="24" Gateway="10.0.2.1"/>
+      <Ospfv2RouterConfig id="121" NetworkType="P2P" AreaId="0.0.0.0"/>
+    </Router>
+  </Project>
+</StcSystem>
+"""
+    path.write_text(xml, encoding="utf-8")
+    return path
+
+
+def _endpoint_xml(
+    idx: int, port_loc: str, endpoint: dict | None = None, igmp: bool = False,
+) -> tuple[str, str]:
+    pid = 10 + idx
+    did = 100 + idx
+    eid = 200 + idx
+    iid = 300 + idx
+    mac = endpoint["mac"] if endpoint else f"02:00:00:00:00:{idx + 1:02x}"
+    ip = endpoint["ipv4"] if endpoint else f"192.0.2.{idx + 11}"
+    prefix = endpoint["prefix_length"] if endpoint else 24
+    gw = endpoint.get("gateway", "192.0.2.1") if endpoint else "192.0.2.1"
+    igmp_xml = f'<IgmpHostConfig id="{400 + idx}" Version="IGMP_V2"><Relation type="UsesIf" target="{iid}"/></IgmpHostConfig>' if igmp else ""  # noqa: E501
+    port_xml = f'<Port id="{pid}" Location="//127.0.0.1/{port_loc}"><Relation type="AffiliationPort" source="{did}"/></Port>'  # noqa: E501
+    dev_xml = (
+        f'<EmulatedDevice id="{did}" DeviceCount="1">'
+        f'<EthIIIf id="{eid}" SourceMac="{mac}"/>'
+        f'<Ipv4If id="{iid}" Address="{ip}" PrefixLength="{prefix}" Gateway="{gw}">'
+        f'<Relation type="StackedOnEndpoint" target="{eid}"/></Ipv4If>'
+        f'{igmp_xml}</EmulatedDevice>'
+    )
+    return port_xml, dev_xml
+
+
+def _build_errored_filtering_xml(path: Path, params: dict) -> Path:
+    ports = params["ports"]
+    eps = params.get("endpoints") or {}
+    entries = [_endpoint_xml(i, p, eps.get(p)) for i, p in enumerate(ports)]
+    ports_xml_list: list[str] = []
+    devs_xml_list: list[str] = []
+    eids = [str(200 + i) for i in range(len(ports))]
+    pattern = params["traffic_pattern"]
+    tx_indices = set(range(len(ports))) if pattern == "MESH" else {0}
+    for i, (p_xml, d_xml) in enumerate(entries):
+        if i in tx_indices:
+            sb = (
+                f'<StreamBlock id="{810 + i}">'
+                '<Relation type="AffiliationStreamBlock" target="800"/></StreamBlock>'
+            )
+            p_xml = p_xml.replace("</Port>", f"  {sb}\n    </Port>")
+        ports_xml_list.append(p_xml)
+        devs_xml_list.append(d_xml)
+    ports_xml = "\n".join(ports_xml_list)
+    devs_xml = "\n".join(devs_xml_list)
+    src_ids = eids if pattern == "MESH" else eids[:1]
+    dst_ids = eids if pattern == "MESH" else (eids[1:2] if pattern == "PAIR" else eids[1:])
+    src_rels = "".join(f'<Relation type="SrcBinding" target="{eid}"/>' for eid in src_ids)
+    dst_rels = "".join(f'<Relation type="DstBinding" target="{eid}"/>' for eid in dst_ids)
+    loads = " ".join(str(x) for x in params["loads_pct"])
+    attrs = (
+        f'DurationMode="SECONDS" LoadType="CUSTOM" LoadUnits="PERCENT_LINE_RATE" '
+        f'CustomLoadList="{loads}" '
+        f'EnableCrc="{"TRUE" if params["enable_crc"] else "FALSE"}" '
+        f'EnableUndersize="{"TRUE" if params["enable_undersize"] else "FALSE"}" '
+        f'EnableOversize="{"TRUE" if params["enable_oversize"] else "FALSE"}" '
+        f'DurationSeconds="{params["duration_sec"]}" NumOfTrials="{params["trials"]}" '
+        f'Crc="{params["crc_frame_size"]}" Undersize="{params["undersize_frame_size"]}" '
+        f'Oversize="{params["oversize_frame_size"]}" '
+        f'MaxLegalFrameSize="{params["max_legal_frame_size"]}"'
+    )
+    xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<StcSystem id="1">
+  <Project id="2">
+    {ports_xml}
+    {devs_xml}
+    <StreamBlock id="800" Name="StreamBlock 1"/>
+    <TrafficDescriptorGroup id="500">
+      <TrafficDescriptor id="501" TrafficPattern="{pattern}">
+        {src_rels}{dst_rels}
+        <Relation type="StreamBlockBinding" target="800"/>
+      </TrafficDescriptor>
+    </TrafficDescriptorGroup>
+    <Rfc2889ErroredFramesFilteringConfig id="600" {attrs}>
+      <Relation type="TrafficDescriptorGroupBinding" target="500"/>
+    </Rfc2889ErroredFramesFilteringConfig>
+  </Project>
+  <Sequencer id="700" CommandList="701">
+    <Rfc2889ErroredFramesFilteringSequencerGroupCommand id="701" Active="TRUE" LocalActive="TRUE" CommandList="710">
+      <Rfc2889ErroredFramesFilteringCommand id="702" Active="TRUE" LocalActive="TRUE" StreamBlockList="800">
+        <Rfc2889ErroredFramesFilteringConfig id="601" {attrs}/>
+      </Rfc2889ErroredFramesFilteringCommand>
+      <SequencerLoopCommand id="710" Active="TRUE" LocalActive="TRUE" CommandList="707 711">
+        <BenchmarkIterateTrialCommand id="707" Active="TRUE" LocalActive="TRUE" NumTrials="{params["trials"]}"/>
+        <SequencerLoopCommand id="711" Active="TRUE" LocalActive="TRUE" CommandList="703 712">
+          <BenchmarkIterateErroredFrameSizeCommand id="703" Active="TRUE" LocalActive="TRUE"/>
+          <SequencerLoopCommand id="712" Active="TRUE" LocalActive="TRUE" CommandList="704 705 706">
+            <BenchmarkIterateLoadSizeCommand id="704" Active="TRUE" LocalActive="TRUE" LoadType="CUSTOM" LoadUnits="PERCENT_LINE_RATE" CustomLoadList="{loads}"/>
+            <SetDurationCommand id="705" Active="TRUE" LocalActive="TRUE" DurationMode="SECONDS" DurationSeconds="{params["duration_sec"]}"/>
+            <BenchmarkRfc2889ResultsWriteIterationCommand id="706" Active="TRUE" LocalActive="TRUE" TestCaseType="EFF"/>
+          </SequencerLoopCommand>
+        </SequencerLoopCommand>
+      </SequencerLoopCommand>
+    </Rfc2889ErroredFramesFilteringSequencerGroupCommand>
+  </Sequencer>
+</StcSystem>
+"""  # noqa: E501
+    path.write_text(xml, encoding="utf-8")
+    return path
+
+
+def _build_igmpv2_xml(path: Path, params: dict) -> Path:
+    ports = params["ports"]
+    eps = params.get("endpoints") or {}
+    entries = [_endpoint_xml(i, p, eps.get(p), igmp=(i > 0)) for i, p in enumerate(ports)]
+    ports_xml = "\n".join(p for p, _ in entries)
+    devs_xml = "\n".join(d for _, d in entries)
+    dids = [str(100 + i) for i in range(len(ports))]
+    dst_rels = "".join(f'<Relation type="MulticastDstBinding" target="{did}"/>' for did in dids[1:])
+    fsizes = " ".join(str(x) for x in params["frame_sizes"])
+    gcounts = " ".join(str(x) for x in params["group_counts"])
+    loads = " ".join(str(x) for x in params["loads_pct"])
+    xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<StcSystem id="1">
+  <Project id="2">
+    {ports_xml}
+    {devs_xml}
+    <Rfc3918Config id="600" MulticastClientVersion="IGMP_V2"
+      LearningFreqMode="LEARN_EVERY_TOPOLOGY_CHANGE"
+      MulticastFrameSizeMode="CUSTOM" CustomMulticastFrameSizeList="{fsizes}"
+      MulticastGroupBaseIpAddr="{params["group_ip_base"]}"
+      MulticastGroupIncrement="{params["group_ip_step"]}"
+      NumOfTrials="{params["trials"]}">
+      <Relation type="MulticastSrcBinding" target="{dids[0]}"/>
+      {dst_rels}
+      <Rfc3918JoinLeaveLatencyTestCaseConfig id="601"
+        GroupCountType="CUSTOM" CustomGroupCountList="{gcounts}"
+        LoadType="CUSTOM" LoadUnits="PERCENT_LINE_RATE" CustomLoadList="{loads}"/>
+    </Rfc3918Config>
+  </Project>
+  <Sequencer id="700" CommandList="701">
+    <Rfc3918SequencerGroupCommand id="701" Active="TRUE" LocalActive="TRUE"/>
+  </Sequencer>
+</StcSystem>
+"""
+    path.write_text(xml, encoding="utf-8")
+    return path
+
+
+def test_multiprotocol_validation_and_serialization():
+    model = Protocol.model_validate(_multi_ospf_payload())
+    dumped = model.model_dump(mode="json", exclude_none=True)
+    assert model.ports == ["1/1", "1/2"]
+    assert "require_protocol_up" not in dumped
+
+    dumped_false = Protocol.model_validate(
+        {**_multi_ospf_payload(), "require_protocol_up": False},
+    ).model_dump(mode="json", exclude_none=True)
+    assert dumped_false["require_protocol_up"] is False
+
+    # Reject duplicate (port, protocol)
+    dup = _multi_ospf_payload()
+    dup["sessions"][1]["port"] = "1/1"
+    with pytest.raises(ValidationError, match="duplicate ospf session"):
+        Protocol.model_validate(dup)
+
+    # Reject silent expectation on protocol port
+    silent = {**_multi_ospf_payload(), "expect": {"1/2": "silent"}}
+    with pytest.raises(ValidationError, match="protocol emulation port"):
+        Protocol.model_validate(silent)
+
+
+def test_multiprotocol_xml_check_and_drift_detection(tmp_path):
+    params = Protocol.model_validate(_multi_ospf_payload()).model_dump(
+        mode="json", exclude_none=True,
+    )
+    xml = _build_multi_protocol_xml(tmp_path / "mp.xml")
+    assert traffic_xml.check_export(xml, params) == ["1/1 -> 1/2"]
+    assert traffic_xml.verified_scope(params) == ["ports", "l2_ethernet", "ipv4", "ospf"]
+
+    # Mutate one Ospfv2RouterConfig attribute to prove mismatch fails
+    root = ET.fromstring(xml.read_text(encoding="utf-8"))
+    root.find(".//Ospfv2RouterConfig[@id='121']").set("NetworkType", "BROADCAST")
+    bad = tmp_path / "mp-bad.xml"
+    ET.ElementTree(root).write(bad, encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match="NetworkType"):
+        traffic_xml.check_export(bad, params)
+
+
+def test_errored_filtering_and_igmpv2_validation_and_xml(monkeypatch, tmp_path):
+    with pytest.raises(ValidationError, match="PAIR topology requires exactly 2 ports"):
+        native_plan.ErroredFramesFiltering.model_validate({
+            "kind": "errored_frames_filtering",
+            "ports": ["1/1", "1/2", "1/3"],
+            "traffic_pattern": "PAIR",
+            "duration_sec": 10,
+            "loads_pct": [10],
+        })
+    with pytest.raises(ValidationError, match="enable at least one"):
+        native_plan.ErroredFramesFiltering.model_validate({
+            "kind": "errored_frames_filtering",
+            "ports": ["1/1", "1/2"],
+            "traffic_pattern": "PAIR",
+            "duration_sec": 10,
+            "loads_pct": [10],
+            "enable_crc": False,
+            "enable_undersize": False,
+            "enable_oversize": False,
+        })
+    with pytest.raises(ValidationError, match="oversize_frame_size must exceed max_legal"):
+        native_plan.ErroredFramesFiltering.model_validate({
+            "kind": "errored_frames_filtering",
+            "ports": ["1/1", "1/2"],
+            "traffic_pattern": "PAIR",
+            "duration_sec": 10,
+            "loads_pct": [10],
+            "oversize_frame_size": 1520,
+            "max_legal_frame_size": 1520,
+        })
+    with pytest.raises(ValidationError, match="multicast address"):
+        native_plan.Igmpv2JoinLeave.model_validate({
+            "kind": "igmpv2_join_leave",
+            "ports": ["1/1", "1/2"],
+            "frame_sizes": [128],
+            "loads_pct": [10],
+            "group_counts": [10],
+            "group_ip_base": "10.0.0.1",
+        })
+    with pytest.raises(ValidationError):
+        native_plan.Igmpv2JoinLeave.model_validate({
+            "kind": "igmpv2_join_leave",
+            "ports": ["1/1", "1/2"],
+            "frame_sizes": [128],
+            "loads_pct": [10],
+            "group_counts": [32001],
+        })
+    with pytest.raises(ValidationError, match="224.0.0.0/4"):
+        native_plan.Igmpv2JoinLeave.model_validate({
+            "kind": "igmpv2_join_leave",
+            "ports": ["1/1", "1/2"],
+            "frame_sizes": [128],
+            "loads_pct": [10],
+            "group_counts": [10],
+            "group_ip_base": "239.255.255.250",
+            "group_ip_step": 2,
+        })
+
+    eff = native_plan.ErroredFramesFiltering.model_validate({
+        "kind": "errored_frames_filtering",
+        "ports": ["1/1", "1/2", "1/3"],
+        "traffic_pattern": "MESH",
+        "duration_sec": 10,
+        "loads_pct": [10, 50],
+        "threshold": {"value": 0},
+    })
+    pv = native_plan.preview("offline-demo", eff, mode="offline")
+    with pytest.raises(ValueError, match="explicit confirmation"):
+        native_plan.claim_entry(pv["plan_id"], False)
+    lab, claimed, mode = native_plan.claim_entry(pv["plan_id"], True)
+    assert (lab, mode) == ("offline-demo", "offline")
+
+    eff_xml = _build_errored_filtering_xml(tmp_path / "eff.xml", claimed)
+    paths = benchmark_xml.check_errored_filtering_export(eff_xml, claimed)
+    assert len(paths) == 6
+    root = ET.fromstring(eff_xml.read_text(encoding="utf-8"))
+    root.find(".//TrafficDescriptor").set("TrafficPattern", "PAIR")
+    ET.ElementTree(root).write(tmp_path / "eff-bad.xml", encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match="errored filtering pattern"):
+        benchmark_xml.check_errored_filtering_export(tmp_path / "eff-bad.xml", claimed)
+
+    root_sb = ET.fromstring(eff_xml.read_text(encoding="utf-8"))
+    root_sb.find(".//Rfc2889ErroredFramesFilteringCommand").set("StreamBlockList", "999")
+    bad_sb = tmp_path / "eff-bad-sb.xml"
+    ET.ElementTree(root_sb).write(bad_sb, encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match="errored filtering stream binding"):
+        benchmark_xml.check_errored_filtering_export(bad_sb, claimed)
+
+    igmp = native_plan.Igmpv2JoinLeave.model_validate({
+        "kind": "igmpv2_join_leave",
+        "ports": ["1/1", "1/2", "1/3"],
+        "frame_sizes": [128],
+        "loads_pct": [10],
+        "group_counts": [10],
+        "threshold": {"metric": "join_latency_us", "value": 500},
+    })
+    pv_i = native_plan.preview("offline-demo", igmp)
+    _, claimed_i, _ = native_plan.claim_entry(pv_i["plan_id"], True)
+    igmp_xml = _build_igmpv2_xml(tmp_path / "igmp.xml", claimed_i)
+    assert benchmark_xml.check_igmpv2_join_leave_export(igmp_xml, claimed_i) == [
+        "1/1 -> 1/2", "1/1 -> 1/3",
+    ]
+    igmp_root = ET.fromstring(igmp_xml.read_text(encoding="utf-8"))
+    igmp_root.find(".//IgmpHostConfig").set("Version", "IGMP_V3")
+    ET.ElementTree(igmp_root).write(tmp_path / "igmp-bad.xml", encoding="utf-8")
+    with pytest.raises(ValueError, match="IGMP version"):
+        benchmark_xml.check_igmpv2_join_leave_export(tmp_path / "igmp-bad.xml", claimed_i)
+
+    monkeypatch.setattr(
+        runs, "check_objects_export",
+        Mock(return_value={
+            "consumed_aliases": [],
+            "created_by_perform": {},
+            "unverified_args": ["Rfc2889SetupErroredFramesFilteringTest.TrafficPattern"],
+        }),
+    )
+    eff_sanity = runs._verify_export("native", eff_xml, claimed, tmp_path)
+    igmp_sanity = runs._verify_export("native", igmp_xml, claimed_i, tmp_path)
+    assert eff_sanity["xml_fields_verified"] is True
+    assert eff_sanity["unverified_args"] == []
+    assert eff_sanity["thresholds_in_xml"] is False
+    assert igmp_sanity["xml_fields_verified"] is True
+    assert igmp_sanity["unverified_args"] == []
+    assert igmp_sanity["igmp_version"] == "IGMP_V2"
+
+
+def test_verdict_evaluation_and_wiring_summary():
+    assert verdict.evaluate_verdict("rfc2544", {}, [])[0] == "NOT_EVALUATED"
+    assert verdict.evaluate_verdict(
+        "rfc2544", {}, [{"throughput_pct": 100.0}],
+    )[0] == "OBSERVED"
+    assert verdict.evaluate_verdict(
+        "rfc2544",
+        {"threshold": {"metric": "throughput_pct", "comparison": "at_least", "value": 95}},
+        [{"throughput_pct": 99.5}],
+    )[0] == "PASS"
+    assert verdict.evaluate_verdict(
+        "rfc2544",
+        {"threshold": {"metric": "latency_us", "comparison": "at_most", "value": 10}},
+        [{"max_latency_us": 12.5}],
+    )[0] == "FAIL"
+
+    traffic_params = {"expect": {"1/2": "receive", "1/3": "silent"}, "max_loss_pct": 0.1}
+    assert verdict.evaluate_verdict("traffic", traffic_params, [
+        {"row_type": "port", "port": "1/2", "rx_sig_frames": 100},
+        {"row_type": "port", "port": "1/3", "rx_sig_frames": 0},
+        {"row_type": "stream", "rx_ports": ["1/2"], "tx_frames": 100, "frame_loss_pct": 0.0},
+    ])[0] == "PASS"
+    assert verdict.evaluate_verdict("traffic", traffic_params, [
+        {"row_type": "port", "port": "1/2", "rx_sig_frames": 100},
+        {"row_type": "port", "port": "1/3", "rx_sig_frames": 5},
+        {"row_type": "stream", "rx_ports": ["1/2"], "tx_frames": 100, "frame_loss_pct": 0.0},
+    ])[0] == "FAIL"
+
+    proto_rows = [
+        {"row_type": "protocol", "protocol": "bgp", "port": "1/1", "router_state": "ESTABLISHED"},
+        {"row_type": "protocol", "protocol": "ospf", "port": "1/2", "adjacency_status": "FULL"},
+        {"row_type": "protocol", "protocol": "dhcp", "port": "1/3",
+         "currently_bound": 5, "num_sessions": 5},
+        {"row_type": "port", "port": "1/2", "rx_sig_frames": 50},
+        {"row_type": "stream", "rx_ports": ["1/2"], "tx_frames": 50, "frame_loss_pct": 0.0},
+    ]
+    assert verdict.evaluate_verdict(
+        "protocol", {"streams": [{"tx_port": "1/1"}], "expect": {"1/2": "receive"}}, proto_rows,
+    )[0] == "PASS"
+    assert verdict.evaluate_verdict(
+        "protocol",
+        {"require_protocol_up": False},
+        [proto_rows[0]],
+    )[0] == "OBSERVED"
+    fail_rows = [{**proto_rows[1], "adjacency_status": "INIT"}]
+    assert verdict.evaluate_verdict("protocol", {}, fail_rows)[0] == "FAIL"
+    assert verdict.evaluate_verdict(
+        "rfc2544",
+        {"threshold": {"metric": "throughput_pct", "comparison": "at_least", "value": 95}},
+        [{"throughput_pct": 100.0}, {"frame_size": 128}],
+    )[0] == "FAIL"
+    assert verdict.evaluate_verdict(
+        "native",
+        {"threshold": {"metric": "join_latency_us", "comparison": "at_most", "value": 500}},
+        [{"max_join_latency_us": 100.0, "failed_joins": 2}],
+    )[0] == "FAIL"
+    assert verdict.evaluate_verdict(
+        "traffic",
+        {"expect": {"1/2": "receive", "1/3": "receive"}, "max_loss_pct": 0.0},
+        [
+            {"row_type": "port", "port": "1/2", "rx_sig_frames": 100},
+            {"row_type": "port", "port": "1/3", "rx_sig_frames": 5},
+            {
+                "row_type": "stream",
+                "tx_port": "1/1",
+                "rx_ports": ["1/2", "1/3"],
+                "tx_frames": 100,
+                "frame_loss_pct": 0.0,
+                "rx_by_port": {"1/2": 100, "1/3": 0},
+            },
+        ],
+    )[0] == "FAIL"
+    assert verdict.evaluate_verdict("traffic", {}, [
+        {"row_type": "port", "port": "1/2", "rx_sig_frames": 10},
+    ])[0] == "OBSERVED"
+    assert verdict.evaluate_verdict("protocol", {}, [
+        {
+            "row_type": "protocol", "protocol": "dhcp", "port": "1/1",
+            "currently_bound": 2, "num_sessions": 5,
+        },
+    ])[0] == "FAIL"
+
+    wiring = verdict.build_wiring_summary(LIVE_LAB["live-demo"], "rfc2889", {
+        "ports": ["1/1", "1/2", "1/3"], "topology": "pair",
+    })
+    assert wiring["chassis"] == "10.0.0.10"
+    assert wiring["ports"][2]["roles"] == ["Monitor (泛洪监听口)"]
+    assert wiring["ports"][0]["port_speed_bps"] == 1_000_000_000
+
+
+def _live_mock_runtime(
+    monkeypatch, tmp_path, bridge: Mock, extra_bridges: list[Mock] | None = None,
+):
+    monkeypatch.setattr(runs, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(runs, "labs", lambda: LIVE_LAB)
+    runtime = Mock(
+        tclsh=Path("tclsh.exe"),
+        app=Path("app"),
+        lib_paths=(),
+        environment=lambda _: {},
+    )
+    monkeypatch.setattr(runs, "discover_runtime", lambda: runtime)
+    queue = [bridge, *(extra_bridges or [])]
+    monkeypatch.setattr(runs, "TclBridge", Mock(side_effect=queue))
+    with runs._lock:
+        runs._jobs.clear()
+        runs._inflight.clear()
+
+
+@pytest.mark.anyio
+async def test_live_confirmation_gate_and_methods(monkeypatch):
+    monkeypatch.setattr(runs, "labs", lambda: LIVE_LAB)
+    async with create_connected_server_and_client_session(server.mcp) as client:
+        labs_res = await client.call_tool("stc_labs", {})
+        assert not labs_res.isError
+        assert labs_res.structuredContent["available_modes"] == ["offline", "live"]
+
+        methods_res = await client.call_tool("stc_methods", {})
+        assert methods_res.structuredContent["live_requires_confirmed_wiring"] is True
+        assert "errored_frames_filtering" in methods_res.structuredContent["native_recipes"]
+
+        for tool_name, sample_params in (
+            ("stc_rfc2544", {"ports": ["1/1", "1/2"], "test_type": "throughput"}),
+            ("stc_rfc2889", {"ports": ["1/1", "1/2"], "test_type": "forwarding"}),
+            ("stc_traffic", {
+                "ports": ["1/1", "1/2"],
+                "streams": [{
+                    "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_pps": 10,
+                    "mac_src": "00:10:94:00:01:01", "mac_dst": "00:10:94:00:01:02",
+                }],
+                "duration_sec": 5,
+            }),
+            ("stc_protocol", _multi_ospf_payload()),
+        ):
+            blocked = await client.call_tool(tool_name, {
+                "lab": "live-demo",
+                "mode": "live",
+                "params": sample_params,
+            })
+            assert blocked.isError, tool_name
+            msg = blocked.content[0].text
+            assert "confirmed_by_user=True" in msg
+            assert "Wiring summary:" in msg
+
+            for bad_bool in ("true", 1):
+                bad_confirm = await client.call_tool(tool_name, {
+                    "lab": "live-demo",
+                    "mode": "live",
+                    "confirmed_by_user": bad_bool,
+                    "params": sample_params,
+                })
+                assert bad_confirm.isError, (tool_name, bad_bool)
+
+        monkeypatch.setattr(runs, "labs", lambda: {
+            "offline-demo": {
+                "chassis": "192.0.2.10", "mode": "offline",
+                "ports": ["1/1", "1/2", "1/3", "1/4"],
+            },
+            **LIVE_LAB,
+        })
+        offline_preview = await client.call_tool("stc_api", {
+            "request": {
+                "action": "plan",
+                "lab": "offline-demo",
+                "mode": "live",
+                "plan": {
+                    "kind": "igmpv2_join_leave",
+                    "ports": ["1/1", "1/2", "1/3"],
+                    "frame_sizes": [128],
+                    "loads_pct": [10],
+                    "group_counts": [10],
+                },
+            },
+        })
+        assert offline_preview.isError
+        monkeypatch.setattr(runs, "labs", lambda: LIVE_LAB)
+
+        pv = await client.call_tool("stc_api", {
+            "request": {
+                "action": "plan",
+                "lab": "live-demo",
+                "mode": "live",
+                "plan": {
+                    "kind": "igmpv2_join_leave",
+                    "ports": ["1/1", "1/2", "1/3"],
+                    "frame_sizes": [128],
+                    "loads_pct": [10],
+                    "group_counts": [10],
+                },
+            },
+        })
+        assert not pv.isError
+        assert "wiring" in pv.structuredContent
+
+        dispatched = Mock(return_value={"run_id": "20261201T000000Z-abcdef012345",
+                                        "mode": "live", "method": "native",
+                                        "state": "completed", "verdict": "OBSERVED"})
+        monkeypatch.setattr(runs, "run", dispatched)
+        conf = await client.call_tool("stc_api", {
+            "request": {
+                "action": "confirm",
+                "plan_id": pv.structuredContent["plan_id"],
+                "confirmed_by_user": True,
+            },
+        })
+        assert not conf.isError
+        assert dispatched.call_args.args == ("native", "live-demo",
+                                             pv.structuredContent["parameters"], "live")
+
+
+def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
+    monkeypatch.setattr(runs, "labs", lambda: LIVE_LAB)
+    with pytest.raises(ValueError, match="requires duration_sec"):
+        runs.run("traffic", "live-demo", {
+            "ports": ["1/1", "1/2"],
+            "streams": [{"tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_pps": 10}],
+        }, "live")
+    with pytest.raises(ValueError, match="requires duration_sec"):
+        runs.run("protocol", "live-demo", _multi_ospf_payload(), "live")
+
+    params = RFC2544(
+        ports=["1/1", "1/2"], test_type="throughput", frame_sizes=[128],
+        search={"min_pct": 10, "start_pct": 50, "max_pct": 90},
+        threshold={"metric": "throughput_pct", "comparison": "at_least", "value": 95},
+    ).model_dump(mode="json", exclude_none=True)
+
+    # 1. Happy path live execution
+    bridge = Mock(spec=TclBridge)
+
+    def eval_live(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            return json.dumps([{"port": "1/1", "link_status": "UP"}])
+        if "stage2_sequencer_live_poll" in cmd:
+            return json.dumps({"running": False, "state": "IDLE"})
+        if "stage2_bench_live_collect" in cmd:
+            return json.dumps([{"frame_size": 128, "throughput_pct": 100.0}])
+        if "stage2_live_release" in cmd:
+            return json.dumps({
+                "stop": {"stopped_observed": True, "errors": []},
+                "release": {"ports_released": True, "errors": []},
+            })
+        return "OK"
+
+    bridge.eval.side_effect = eval_live
+    _live_mock_runtime(monkeypatch, tmp_path, bridge)
+    monkeypatch.setattr(runs, "_verify_export", Mock(return_value={"xml_fields_verified": True}))
+    res = runs.run("rfc2544", "live-demo", params, "live")
+    assert res["state"] == "completed"
+    assert res["verdict"] == "PASS"
+    assert res["sanity"]["ports_released"] is True
+    assert res["sanity"]["stopped_observed"] is True
+    assert res["sanity"]["traffic_sent"] is True
+    assert "wiring" in res["sanity"]
+
+    # 2. Pre-run verification error releases ports cleanly before execution
+    bridge_err = Mock(spec=TclBridge)
+
+    def eval_verify_fail(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            raise AssertionError("live execution must not start after verify failure")
+        if "stage2_live_release" in cmd:
+            return json.dumps({
+                "stop": {"stopped_observed": True},
+                "release": {"ports_released": True, "errors": []},
+            })
+        return "OK"
+
+    bridge_err.eval.side_effect = eval_verify_fail
+    _live_mock_runtime(monkeypatch, tmp_path / "e", bridge_err)
+    monkeypatch.setattr(runs, "_verify_export", Mock(side_effect=ValueError("xml drift")))
+    res_err = runs.run("rfc2544", "live-demo", params, "live")
+    assert res_err["state"] == "error"
+    assert res_err["verdict"] == "NOT_EVALUATED"
+    assert res_err["sanity"]["ports_released"] is True
+
+    # 3. Stop / panic triggers graceful live cleanup & emergency fallback if bridge release fails
+    bridge_stop = Mock(spec=TclBridge)
+    emergency = Mock(spec=TclBridge)
+    polling_started = threading.Event()
+
+    def eval_stop(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            return "[]"
+        if "stage2_sequencer_live_poll" in cmd:
+            polling_started.set()
+            return json.dumps({"running": True, "state": "RUNNING"})
+        if "stage2_live_release" in cmd:
+            raise RuntimeError("primary bridge lost")
+        return "OK"
+
+    bridge_stop.eval.side_effect = eval_stop
+    emergency.eval.return_value = json.dumps({
+        "stop": {"stopped_observed": True}, "ports_released": True, "errors": [],
+    })
+    _live_mock_runtime(monkeypatch, tmp_path / "s", bridge_stop, [emergency])
+    monkeypatch.setattr(runs, "_verify_export", Mock(return_value={"xml_fields_verified": True}))
+    monkeypatch.setattr(runs, "LIVE_POLL_SECONDS", 0.02)
+
+    out: dict = {}
+    worker = threading.Thread(target=lambda: out.update(runs.run("rfc2544", "live-demo", params, "live")))  # noqa: E501
+    worker.start()
+    assert polling_started.wait(timeout=3)
+    panic_res = runs.panic()
+    worker.join(timeout=5)
+    assert panic_res["mode"] == "live"
+    assert out["state"] == "stopped"
+    assert out["sanity"]["ports_released"] is True
+    assert out["sanity"]["emergency_release"]["ports_released"] is True
+    bridge_stop.interrupt.assert_not_called()
+
+    # 4. Post-measurement release error preserves collected rows while reporting state=error
+    bridge_rel_fail = Mock(spec=TclBridge)
+    emerg_fail = Mock(spec=TclBridge)
+
+    def eval_rel_fail(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            return json.dumps([{"port": "1/1", "link_status": "UP"}])
+        if "stage2_sequencer_live_poll" in cmd:
+            return json.dumps({"running": False, "state": "IDLE"})
+        if "stage2_bench_live_collect" in cmd:
+            return json.dumps([{"frame_size": 128, "throughput_pct": 100.0}])
+        if "stage2_live_release" in cmd:
+            return json.dumps({
+                "stop": {"stopped_observed": True, "errors": []},
+                "release": {"ports_released": False, "errors": ["busy"]},
+            })
+        return "OK"
+
+    bridge_rel_fail.eval.side_effect = eval_rel_fail
+    emerg_fail.eval.return_value = json.dumps({"ports_released": False, "errors": ["busy"]})
+    _live_mock_runtime(monkeypatch, tmp_path / "rf", bridge_rel_fail, [emerg_fail])
+    monkeypatch.setattr(runs, "_verify_export", Mock(return_value={"xml_fields_verified": True}))
+    res_rf = runs.run("rfc2544", "live-demo", params, "live")
+    assert res_rf["state"] == "error"
+    assert res_rf["rows"] == [{"frame_size": 128, "throughput_pct": 100.0}]
+    assert res_rf["sanity"]["ports_released"] is False
+    assert "Failed to release" in res_rf["error"]
+
+    # 5. Live open timeout uses revoke_owner=0 in emergency cleanup (never revoking other owners)
+    bridge_open_to = Mock(spec=TclBridge)
+    emerg_open = Mock(spec=TclBridge)
+
+    def eval_open_to(cmd: str, **_kwargs):
+        if "stage2_open" in cmd:
+            raise runs.MCPError("E_TCL_TIMEOUT", "tcl command timed out after 120s")
+        return "OK"
+
+    bridge_open_to.eval.side_effect = eval_open_to
+    emerg_open.eval.return_value = json.dumps({"ports_released": True, "errors": []})
+    _live_mock_runtime(monkeypatch, tmp_path / "ot", bridge_open_to, [emerg_open])
+    res_ot = runs.run("rfc2544", "live-demo", params, "live")
+    assert res_ot["state"] == "error"
+    assert (
+        'stage2_emergency_release "10.0.0.10" [list "1/1" "1/2"] 0'
+        in emerg_open.eval.call_args.args[0]
+    )
+
+    # 6. Streamless protocol & traffic live lifecycle paths execute cleanly
+    bridge_proto = Mock(spec=TclBridge)
+
+    def eval_proto(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            return json.dumps([{"port": "1/1", "link_status": "UP"}])
+        if "stage2_protocol_live_poll" in cmd:
+            return json.dumps({"all_up": True, "sessions": []})
+        if "stage2_protocol_live_collect" in cmd:
+            return json.dumps([
+                {
+                    "row_type": "protocol", "protocol": "ospf",
+                    "port": "1/1", "adjacency_status": "FULL",
+                },
+                {
+                    "row_type": "protocol", "protocol": "ospf",
+                    "port": "1/2", "adjacency_status": "FULL",
+                },
+            ])
+        if "stage2_live_release" in cmd:
+            return json.dumps({
+                "stop": {"stopped_observed": True, "errors": []},
+                "release": {"ports_released": True, "errors": []},
+            })
+        return "OK"
+
+    bridge_proto.eval.side_effect = eval_proto
+    _live_mock_runtime(monkeypatch, tmp_path / "pr", bridge_proto)
+    monkeypatch.setattr(
+        runs,
+        "_verify_export",
+        Mock(return_value={"xml_fields_verified": True, "traffic_sent": False}),
+    )
+    streamless_proto = {k: v for k, v in _multi_ospf_payload().items() if k != "streams"}
+    res_pr = runs.run("protocol", "live-demo", streamless_proto, "live")
+    assert res_pr["state"] == "completed"
+    assert res_pr["verdict"] == "PASS"
+    assert res_pr["sanity"]["traffic_sent"] is False
+
+    # 7. evaluate_verdict failure does not lose results.json and marks state=error
+    bridge_verr = Mock(spec=TclBridge)
+    bridge_verr.eval.side_effect = eval_proto
+    _live_mock_runtime(monkeypatch, tmp_path / "ve", bridge_verr)
+    monkeypatch.setattr(runs, "evaluate_verdict", Mock(side_effect=RuntimeError("verdict bug")))
+    res_ve = runs.run("protocol", "live-demo", streamless_proto, "live")
+    assert res_ve["state"] == "error"
+    assert "verdict bug" in res_ve["error"]
+    assert len(res_ve["rows"]) == 2
+    assert runs.status(res_ve["run_id"])["state"] == "error"

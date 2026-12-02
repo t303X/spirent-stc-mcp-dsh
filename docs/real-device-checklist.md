@@ -1,16 +1,14 @@
 # 真机测试清单与边界
 
-当前仓库只做离线配置验收：用 `sth::connect -offline 1` 生成并回读原厂 XML。
-本文列开放真机台架后需要补做的测试、通过标准和禁止事项；它不是当前已经
-完成的验收记录。
+`config/labs.json` 当前仅配置了 `offline-demo` 离线演示台架（`sth::connect -offline 1` 生成并回读原厂 XML）。代码库已具备 `mode="live"` 真机确认门控、预约、发停流及指标判定能力，但开放真机台架前禁止连接真实机箱；本文列开放真机台架后需要补做的测试、通过标准和禁止事项，不是当前已经完成的真机验收记录。
 
 ## 当前边界
 
-- 离线回执只证明配置被 TestCenter 接受：`state=exported`、
+- `offline-demo` 离线回执只证明配置被 TestCenter 接受：`state=exported`、
   `verdict=NOT_EVALUATED`、`rows` 为空、`traffic_sent=false`。
 - 演示台架 `config/labs.json` 的每口物理速率未知，百分比无法折算为精确
   bps，线速和吞吐结论均未产生。
-- 仓库不访问机箱、现场网络或测试仪表；端口预约、实际发流和停流确认都
+- 仓库不访问未开放机箱或现场网络；真实硬件的端口预约、实际发流和停流确认都
   尚未发生。
 - `#17` 离线导出已通过，真机实测待开放台架；`#27`（OSPF LSA 注入/动态撤路收敛与 FIB）和 `#29` 前半（RFC 3511 有状态 HTTP 压测）仍含能力缺口，开放台架也不能仅靠重跑补齐。通用化后的 `stc_api` 已允许规划 `Rfc2889SetupErroredFramesFilteringTest`（`#28`，但仍缺 8 端口台架）与 `Rfc3918SetupJoinLeaveLatencyTest`（`#29` 后半）。
 
@@ -79,9 +77,9 @@
 | 24 | 澄清后的路由器吞吐测试（按实验 3） | 以澄清时确认的门槛为准；未确认前不判 | R4 |
 | 25 | 澄清后的 MAC 学习速率测试 | 以澄清时确认的 fps/地址数为准 | R9 |
 | 26 | 澄清后的三条优先级流拥塞测试（按实验 7） | 高优先级流量按策略保底，低优先级按预期让步 | R6 |
-| 27 | 非真机项（能力缺口）：两个 OSPFv2 邻居 + 5000 条 Summary LSA + 撤优路径 | 毫秒级收敛时间与 FIB 最大表项可测；通用 `stc_api` 虽允许 `Ospfv2LsaGenParams`/`RoutingConvergenceSetup`，但动态 `Inject`/`Measure` 与多口协议会话仍未开放 | R12 |
-| 28 | 8 口同步错帧（CRC/Undersize/Oversize）过滤 | 错误帧全部被过滤，无转发；`stc_api` 已支持 `Rfc2889SetupErroredFramesFilteringTest`，但现台架仅 4 口，需 8 口真机台架 | R6、R8 |
-| 29 | 半缺口项：RFC 3511 HTTP CPS/并发/事务吞吐（缺口），或 RFC 3918 IGMPv2 入组/离组（已可离线规划） | RFC 3511 有状态 HTTP 仍属能力缺口（`AppPerfStart` 等执行命令禁止）；RFC 3918 IGMPv2 入组/离组时延已可通过 `stc_api`（`Rfc3918SetupJoinLeaveLatencyTest`）离线规划并在真机实测 | — |
+| 27 | 非真机项（能力缺口）：两个 OSPFv2 邻居 + 5000 条 Summary LSA + 撤优路径 | 毫秒级收敛时间与 FIB 最大表项可测；`stc_protocol` 已支持多口协议，但 `RoutingConvergenceInject`/`RoutingConvergenceMeasure` 动态注入撤路与毫秒收敛测量仍属能力缺口 | R12 |
+| 28 | 8 口同步错帧（CRC/Undersize/Oversize）过滤 | 错误帧全部被过滤，无转发；`stc_api` 已内置 `errored_frames_filtering` 配方（`Rfc2889SetupErroredFramesFilteringTest`），但现台架仅 4 口，需 8 口真机台架 | R6、R8 |
+| 29 | 半缺口项：RFC 3511 HTTP CPS/并发/事务吞吐（缺口），或 RFC 3918 IGMPv2 入组/离组（已可离线规划） | RFC 3511 有状态 HTTP 仍属能力缺口（`AppPerfStart` 等执行命令禁止）；RFC 3918 IGMPv2 入组/离组时延已内置 `igmpv2_join_leave` 配方（`Rfc3918SetupJoinLeaveLatencyTest`）可在真机实测 | — |
 | 30 | 1/1 按物理线速一半换算 bps 发 128 字节 IPv4 流 | 先用 `port_speed_bps` 算出精确 bps；时延/丢包只报观测值，需求未给门槛 | R2、R5、R6 |
 
 `#17` 的离线导出只说明配置被接受，不计为真机通过；`#27` 与 `#29` 前半（RFC 3511 HTTP）需要额外协议/执行能力，不能靠开放台架自动补齐。`#28` 的 8 口规模需在台架端口数满足后执行，或与负责人约定分批发送的等效方案并留证。

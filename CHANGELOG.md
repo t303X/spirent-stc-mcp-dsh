@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2026-12-02 · 真机执行链路、`stc_api` 配方扩展、课程模板 DOCX 与 30 题修补
+
+- **真机执行闭环与安全拦截**：`stc_rfc2544`/`stc_rfc2889`/`stc_traffic`/`stc_protocol` 与 `stc_api` 新增 `mode="live"` 及 `confirmed_by_user` 确认门控（`live` 须先向用户展示物理拓扑、参数与通过门槛后再确认执行）；新增 `src/spirent_mcp/verdict.py` 实现实测指标/端口预期判定与接线摘要生成，`vendor/{session,bench,traffic,native}.tcl` 支持真机端口预约、发停流及计数采集；`config/labs.json` 仍保持仅 `offline-demo` 禁用真机。
+- **能力与配方扩展**：`stc_protocol` 扩展支持多端口仿真与独立端口配置；`stc_api` 配方新增 `errored_frames_filtering`（`Rfc2889SetupErroredFramesFilteringTest`）与 `igmpv2_join_leave`（`Rfc3918SetupJoinLeaveLatencyTest`）。
+- **课程模板 `.docx` 与标准 Markdown 用例**：接入 `src/spirent_mcp/templates/testcase_template.docx` 与 `src/spirent_mcp/report_docx.py`（动态生成 TestCenter ↔ DUT 拓扑图与课程 10 行测试用例表，`runs.py` 验证导出自动产出 `testcase.docx`，`stc_api(action="export_docx")` 支持汇总多条用例到 `output/reports/`）；同步更新 `dsh/testcenter/SKILL.md` 与 `references/methods-and-report.md` 的 Markdown 用例结构、协议默认条件与 `expect` 口径。
+- **30 题查漏修补、项目审验与环境恢复**：针对 30 题全量复跑暴露问题修复 IPv6 地址字段（`#15`）、`ether_type` 映射（`#17`）、`ip_dst_prefix_length`（`#18`）、`rate_pct`（`#05`）、`monitor_port`（`#09`）、协议前置/预期标签（`#19`）及 `objects` 步骤摘要（`#23`）等缺陷并复测 `#15/#19/#22/#23`；经全项目审核修复 `stage2_open` 异常放行/非 `break_locks` 防抢占、`runs.py` 实测 `rows` 保留与 `evaluate_verdict` 防护、`verdict.py` 缺指标行/`failed_joins`/多接收口 `rx_by_port` 丢包、`native_plan.py` `group_counts<=32000` 及组播越界、`traffic.tcl` per-port 流统计与 DHCP `catch`、`session.tcl` JSON 数字校验与去重、`report_docx.py` 复合角色拓扑图及原子写文件、`benchmark_xml.py` 错帧过滤序列与 `StreamBlock` 核验；将工作区重设为 `Medium Mandatory Level` 以支持非管理员直接运行 `.venv`。
+
 ## 2026-12-01 · `stc_api` 通用化（阶段 A–D）及全项目审验修复与 `#17` 补测
 
 - 修复 `scripts/build_api_catalog.py`（支持无描述属性行与无冒号 `Type`/`Default`/空格分隔 `Values`）并配合 `scripts/enrich_api_catalog.py` 重建清洗 `capabilities/api_catalog.json`（可建 `config_types` 空类型清零、拆分 `config_types`/`commands`）；`capabilities/command_policy.json` 收紧为 `allow_patterns`/`allow_exact` + 危险命令/外部进程与主机文件路径属性拦截（`ExternalProcessCommand`/`CommandLine`/`*FilePath`/`*FileName` 等）。

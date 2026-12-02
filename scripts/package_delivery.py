@@ -30,10 +30,14 @@ REQUIRED_FILES = (
     "config/labs.json",
     "capabilities/api_catalog.json",
     "capabilities/command_policy.json",
+    "dsh/skill.mjs",
     "dsh/testcenter/SKILL.md",
     "dsh/testcenter/references/methods-and-report.md",
     "scripts/register_dsh.py",
     "src/spirent_mcp/server.py",
+    "src/spirent_mcp/report_docx.py",
+    "src/spirent_mcp/verdict.py",
+    "src/spirent_mcp/templates/testcase_template.docx",
 )
 
 

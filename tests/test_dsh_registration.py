@@ -63,6 +63,94 @@ def test_section_is_stable_between_builds() -> None:
     assert register_dsh.build_patch_section() == register_dsh.build_patch_section()
 
 
+def test_skill_content_and_docx_template_bump_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "project"
+    for relative in (
+        ".venv/Scripts/python.exe",
+        "dsh/skill.mjs",
+        "dsh/tool-scope.mjs",
+        "dsh/testcenter/SKILL.md",
+        "dsh/testcenter/references/methods-and-report.md",
+        "src/spirent_mcp/server.py",
+        "src/spirent_mcp/templates/testcase_template.docx",
+    ):
+        p = root / relative
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"initial")
+    monkeypatch.setattr(register_dsh, "ROOT", root)
+    monkeypatch.setitem(register_dsh.build_entries.__globals__, "ROOT", root)
+    monkeypatch.setitem(register_dsh.service_revision.__globals__, "ROOT", root)
+
+    before_entries = register_dsh.build_entries()
+    rev1 = before_entries[0]["config"]["env"]["STC_SERVICE_REVISION"]
+    cv1 = before_entries[1]["config"]["contentVersion"]
+
+    (root / "dsh/testcenter/references/methods-and-report.md").write_bytes(b"updated-ref")
+    after_skill = register_dsh.build_entries()
+    assert after_skill[1]["config"]["contentVersion"] != cv1
+
+    (root / "src/spirent_mcp/templates/testcase_template.docx").write_bytes(b"updated-docx")
+    after_docx = register_dsh.build_entries()
+    assert after_docx[0]["config"]["env"]["STC_SERVICE_REVISION"] != rev1
+
+
+def test_dsh_skill_and_tool_scope_plugins_execute_in_node() -> None:
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    assert node is not None, "node executable must be available for DSH JS plugin check"
+    script = f"""
+import * as skillMod from {(ROOT / 'dsh/skill.mjs').as_uri()!r};
+import * as scopeMod from {(ROOT / 'dsh/tool-scope.mjs').as_uri()!r};
+const registeredSkills = [];
+skillMod.apply({{ skills: {{ register: (s) => registeredSkills.push(s) }} }});
+const handlers = {{}};
+let restrictedAgent = null;
+const published = [
+  {{ name: 'mcp__stc__stc_api' }},
+  {{ name: 'ask_user_question' }},
+  {{ name: 'skill' }},
+  {{ name: 'shell' }},
+];
+const ctx = {{
+  tools: {{ schemas: () => published }},
+  agentPresets: {{ presetForSession: () => 'testcenter' }},
+  on: (evt, fn) => {{ handlers[evt] = fn; }},
+  logger: {{ warn: () => {{}} }},
+}};
+scopeMod.apply(ctx);
+handlers['agent/created']({{
+  agent: {{
+    id: 'a1',
+    session: 's1',
+    ctx: {{
+      tools: {{ restrict: (a) => {{ restrictedAgent = a; }} }},
+      effect: () => {{}},
+    }},
+  }},
+}});
+console.log(JSON.stringify({{
+  skillName: registeredSkills[0].name,
+  hasSkillMd: registeredSkills[0].content.includes('TestCenter'),
+  allow: restrictedAgent.allow,
+  inject: scopeMod.inject,
+}}));
+"""
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True, text=True, check=True,
+    )
+    out = json.loads(proc.stdout)
+    assert out["skillName"] == "testcenter"
+    assert out["hasSkillMd"] is True
+    assert out["allow"] == ["mcp__stc__stc_api", "ask_user_question", "skill"]
+    assert out["inject"] == ["tools", "agentPresets"]
+
+
 def test_section_omits_tool_scope_when_the_bundle_module_is_missing(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str]) -> None:

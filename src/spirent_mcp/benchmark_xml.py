@@ -61,6 +61,57 @@ def xml_root(xml_path: Path) -> ET.Element:
     return ET.fromstring(raw.decode(declaration[1].decode("ascii")) if declaration else raw)
 
 
+def _verify_recipe_endpoints(
+    root: ET.Element, project: ET.Element, params: dict, label: str,
+) -> tuple[dict[str, ET.Element], list[str], list[str], list[str], dict[str, ET.Element]]:
+    """Verify per-port EmulatedDevice -> EthIIIf/Ipv4If stack and endpoints for native recipes."""
+    objects = {node.attrib["id"]: node for node in root.iter() if "id" in node.attrib}
+    ports = {
+        "/".join(port.attrib["Location"].rsplit("/", 2)[-2:]): port
+        for port in project.findall("Port")
+    }
+    verify(set(ports), set(params["ports"]), f"{label} port locations")
+    port_ids: list[str] = []
+    endpoint_ids: list[str] = []
+    device_ids: list[str] = []
+    endpoint_config = params.get("endpoints")
+    macs: list[str] = []
+    addresses: list[IPv4Address] = []
+    if endpoint_config is not None:
+        verify(set(endpoint_config), set(params["ports"]), f"{label} endpoint locations")
+    for location in params["ports"]:
+        port = ports[location]
+        (affiliation,) = port.findall("Relation[@type='AffiliationPort']")
+        device_id = affiliation.attrib["source"]
+        device = objects[device_id]
+        verify(device.tag, "EmulatedDevice", f"{location} device")
+        (endpoint,) = device.findall("EthIIIf")
+        (ipv4,) = device.findall("Ipv4If")
+        mac = bytes.fromhex(re.sub(r"[:.-]", "", endpoint.attrib["SourceMac"]))
+        verify(len(mac), 6, f"{location} Ethernet MAC octets")
+        source_mac = mac.hex(":")
+        address = IPv4Address(ipv4.attrib["Address"])
+        port_ids.append(port.attrib["id"])
+        endpoint_ids.append(endpoint.attrib["id"])
+        device_ids.append(device_id)
+        macs.append(source_mac)
+        addresses.append(address)
+        verify(targets(ipv4, "StackedOnEndpoint"), [endpoint.attrib["id"]],
+               f"{location} IPv4 interface stack")
+        if endpoint_config is not None:
+            expected = endpoint_config[location]
+            verify(source_mac, expected["mac"].lower(), f"{location} Ethernet source MAC")
+            verify(address, IPv4Address(expected["ipv4"]), f"{location} IPv4 address")
+            number_fields(ipv4, {"PrefixLength": expected["prefix_length"]})
+            if "gateway" in expected:
+                verify(IPv4Address(ipv4.attrib["Gateway"]), IPv4Address(expected["gateway"]),
+                       f"{location} IPv4 gateway")
+    verify(len(set(endpoint_ids)), len(port_ids), f"distinct {label} Ethernet interfaces")
+    verify(len(set(macs)), len(port_ids), f"distinct {label} source MACs")
+    verify(len(set(addresses)), len(port_ids), f"distinct {label} IPv4 addresses")
+    return ports, port_ids, endpoint_ids, device_ids, objects
+
+
 def check_broadcast_export(xml_path: Path, params: dict) -> list[str]:
     """Verify the native broadcast benchmark's executable export and endpoint bindings."""
     root = xml_root(xml_path)
@@ -116,43 +167,13 @@ def check_broadcast_export(xml_path: Path, params: dict) -> list[str]:
     verify(duration.attrib["DurationMode"], "SECONDS", "sequencer duration mode")
     number_fields(duration, {"DurationSeconds": params["duration_sec"]})
 
-    objects = {node.attrib["id"]: node for node in root.iter() if "id" in node.attrib}
-    ports = {"/".join(port.attrib["Location"].rsplit("/", 2)[-2:]): port
-             for port in project.findall("Port")}
-    verify(set(ports), set(params["ports"]), "broadcast port locations")
-    port_ids = []
-    endpoint_ids = []
-    endpoint_config = params.get("endpoints")
-    macs = []
-    addresses = []
-    if endpoint_config is not None:
-        verify(set(endpoint_config), set(params["ports"]), "broadcast endpoint locations")
-    for location in params["ports"]:
-        port = ports[location]
-        (affiliation,) = port.findall("Relation[@type='AffiliationPort']")
-        device_id = affiliation.attrib["source"]
-        device = objects[device_id]
-        verify(device.tag, "EmulatedDevice", f"{location} device")
-        (endpoint,) = device.findall("EthIIIf")
-        (ipv4,) = device.findall("Ipv4If")
-        mac = bytes.fromhex(re.sub(r"[:.-]", "", endpoint.attrib["SourceMac"]))
-        verify(len(mac), 6, f"{location} Ethernet MAC octets")
-        source_mac = mac.hex(":")
-        address = IPv4Address(ipv4.attrib["Address"])
-        port_ids.append(port.attrib["id"])
-        endpoint_ids.append(endpoint.attrib["id"])
-        macs.append(source_mac)
-        addresses.append(address)
-        verify(targets(ipv4, "StackedOnEndpoint"), [endpoint.attrib["id"]],
-               f"{location} IPv4 interface stack")
-        if endpoint_config is not None:
-            expected = endpoint_config[location]
-            verify(source_mac, expected["mac"].lower(), f"{location} Ethernet source MAC")
-            verify(address, IPv4Address(expected["ipv4"]), f"{location} IPv4 address")
-            number_fields(ipv4, {"PrefixLength": expected["prefix_length"]})
-    verify(len(set(endpoint_ids)), len(port_ids), "distinct broadcast Ethernet interfaces")
-    verify(len(set(macs)), len(port_ids), "distinct broadcast source MACs")
-    verify(len(set(addresses)), len(port_ids), "distinct broadcast IPv4 addresses")
+    ports, port_ids, endpoint_ids, _, objects = _verify_recipe_endpoints(
+        root, project, params, "broadcast",
+    )
+    macs = [
+        bytes.fromhex(re.sub(r"[:.-]", "", objects[eid].attrib["SourceMac"])).hex(":")
+        for eid in endpoint_ids
+    ]
     (group_id,) = targets(config, "TrafficDescriptorGroupBinding")
     (descriptor,) = objects[group_id].findall("TrafficDescriptor")
     verify(descriptor.attrib["TrafficPattern"], "BROADCAST", "broadcast traffic pattern")
@@ -203,6 +224,177 @@ def broadcast_sanity(traffic_paths: list[str], params: dict) -> dict:
         "frame_layer": "ethernet_broadcast",
         "absent_layers": ["vlan", "l4_5tuple"],
         "verified_scope": verified_scope,
+    }
+
+
+def check_errored_filtering_export(xml_path: Path, params: dict) -> list[str]:
+    """Verify the RFC 2889 errored frames filtering export, sequencer, and endpoints."""
+    root = xml_root(xml_path)
+    name = "Rfc2889ErroredFramesFiltering"
+    project = root.find("Project")
+    sequencer = root.find("Sequencer")
+    if project is None or sequencer is None:
+        raise ValueError("Missing project or sequencer in errored filtering export")
+    config = project.find(name + "Config")
+    sequence = sequencer.find(name + "SequencerGroupCommand")
+    command = None if sequence is None else sequence.find(name + "Command")
+    clone = None if command is None else command.find(name + "Config")
+    if config is None or clone is None:
+        raise ValueError("Missing errored filtering configuration or sequencer command")
+    verify(sequencer.attrib["CommandList"].split(), [sequence.attrib["id"]],
+           "errored filtering sequence")
+
+    active = list(executable_steps(sequencer))
+    writer = one_step(active, "BenchmarkRfc2889ResultsWriteIterationCommand")
+    verify(writer.attrib["TestCaseType"], "EFF", "errored filtering results writer test case")
+    trial_step = one_step(active, "BenchmarkIterateTrialCommand")
+    number_fields(trial_step, {"NumTrials": params["trials"]})
+    err_step = one_step(active, "BenchmarkIterateErroredFrameSizeCommand")
+    load = one_step(active, "BenchmarkIterateLoadSizeCommand")
+    duration = one_step(active, "SetDurationCommand")
+    check_iteration_scope(sequence, writer, [duration], [trial_step, err_step, load])
+    verify(load.attrib["LoadType"], "CUSTOM", "errored filtering load mode")
+    verify(load.attrib["LoadUnits"], "PERCENT_LINE_RATE", "errored filtering load unit")
+    number_list(load, "CustomLoadList", params["loads_pct"])
+    verify(duration.attrib["DurationMode"], "SECONDS", "errored filtering duration mode")
+    number_fields(duration, {"DurationSeconds": params["duration_sec"]})
+
+    for node in (config, clone):
+        verify(node.attrib["DurationMode"], "SECONDS", "errored config duration mode")
+        verify(node.attrib["LoadType"], "CUSTOM", "errored config load mode")
+        verify(node.attrib["LoadUnits"], "PERCENT_LINE_RATE", "errored config load unit")
+        number_list(node, "CustomLoadList", params["loads_pct"])
+        verify(node.attrib["EnableCrc"], "TRUE" if params["enable_crc"] else "FALSE", "EnableCrc")
+        verify(node.attrib["EnableUndersize"], "TRUE" if params["enable_undersize"] else "FALSE",
+               "EnableUndersize")
+        verify(node.attrib["EnableOversize"], "TRUE" if params["enable_oversize"] else "FALSE",
+               "EnableOversize")
+        number_fields(node, {
+            "DurationSeconds": params["duration_sec"],
+            "NumOfTrials": params["trials"],
+            "Crc": params["crc_frame_size"],
+            "Undersize": params["undersize_frame_size"],
+            "Oversize": params["oversize_frame_size"],
+            "MaxLegalFrameSize": params["max_legal_frame_size"],
+        })
+
+    _, port_ids, endpoint_ids, _, objects = _verify_recipe_endpoints(
+        root, project, params, "errored filtering",
+    )
+    (group_id,) = targets(config, "TrafficDescriptorGroupBinding")
+    (descriptor,) = objects[group_id].findall("TrafficDescriptor")
+    pattern = params["traffic_pattern"]
+    verify(descriptor.attrib["TrafficPattern"], pattern, "errored filtering pattern")
+    (stream_id,) = command.attrib["StreamBlockList"].split()
+    verify(targets(descriptor, "StreamBlockBinding"), [stream_id],
+           "errored filtering stream binding")
+    verify(objects[stream_id].tag, "StreamBlock", "errored filtering stream object")
+    if pattern == "MESH":
+        expected_src, expected_dst = endpoint_ids, endpoint_ids
+        expected_tx_ports = set(port_ids)
+    elif pattern == "PAIR":
+        expected_src, expected_dst = endpoint_ids[:1], endpoint_ids[1:2]
+        expected_tx_ports = {port_ids[0]}
+    else:
+        expected_src, expected_dst = endpoint_ids[:1], endpoint_ids[1:]
+        expected_tx_ports = {port_ids[0]}
+    verify(sorted(targets(descriptor, "SrcBinding")), sorted(expected_src),
+           "errored filtering TX interfaces")
+    verify(sorted(targets(descriptor, "DstBinding")), sorted(expected_dst),
+           "errored filtering RX interfaces")
+    children = [
+        port for port in project.findall("Port")
+        for child in port.findall("StreamBlock")
+        if targets(child, "AffiliationStreamBlock") == [stream_id]
+    ]
+    verify({port.attrib["id"] for port in children}, expected_tx_ports,
+           "errored filtering executable stream source ports")
+
+    port_locs = params["ports"]
+    if pattern == "MESH":
+        return [f"{s} -> {d}" for s in port_locs for d in port_locs if s != d]
+    return [f"{port_locs[0]} -> {d}" for d in port_locs[1:]]
+
+
+def errored_filtering_sanity(traffic_paths: list[str], params: dict) -> dict:
+    """Return factual sanity metadata verified for errored frames filtering exports."""
+    return {
+        "topology": params["traffic_pattern"].lower(),
+        "traffic_paths": traffic_paths,
+        "verified_scope": [
+            "ports",
+            "endpoints_mac_ipv4",
+            "errored_frame_types",
+            "loads_pct",
+            "sequencer",
+        ],
+    }
+
+
+def check_igmpv2_join_leave_export(xml_path: Path, params: dict) -> list[str]:
+    """Verify the RFC 3918 IGMPv2 join/leave latency export, bindings, and IGMP host config."""
+    root = xml_root(xml_path)
+    project = root.find("Project")
+    sequencer = root.find("Sequencer")
+    if project is None or sequencer is None:
+        raise ValueError("Missing project or sequencer in RFC 3918 export")
+    config = project.find("Rfc3918Config")
+    case_cfg = None if config is None else config.find("Rfc3918JoinLeaveLatencyTestCaseConfig")
+    sequence = sequencer.find("Rfc3918SequencerGroupCommand")
+    if config is None or case_cfg is None or sequence is None:
+        raise ValueError("Missing RFC 3918 config, join/leave case, or sequencer group")
+    verify(sequencer.attrib["CommandList"].split(), [sequence.attrib["id"]], "RFC 3918 sequence")
+    verify(next(executable_steps(sequencer), None), sequence, "active RFC 3918 sequence")
+
+    verify(config.attrib["MulticastClientVersion"], "IGMP_V2", "RFC 3918 client version")
+    verify(config.attrib["LearningFreqMode"], "LEARN_EVERY_TOPOLOGY_CHANGE",
+           "RFC 3918 learning freq mode")
+    verify(config.attrib["MulticastFrameSizeMode"], "CUSTOM", "RFC 3918 frame size mode")
+    number_list(config, "CustomMulticastFrameSizeList", params["frame_sizes"])
+    verify(IPv4Address(config.attrib["MulticastGroupBaseIpAddr"]),
+           IPv4Address(params["group_ip_base"]), "RFC 3918 group IP base")
+    number_fields(config, {
+        "MulticastGroupIncrement": params["group_ip_step"],
+        "NumOfTrials": params["trials"],
+    })
+    verify(case_cfg.attrib["GroupCountType"], "CUSTOM", "RFC 3918 group count mode")
+    number_list(case_cfg, "CustomGroupCountList", params["group_counts"])
+    verify(case_cfg.attrib["LoadType"], "CUSTOM", "RFC 3918 load mode")
+    verify(case_cfg.attrib["LoadUnits"], "PERCENT_LINE_RATE", "RFC 3918 load unit")
+    number_list(case_cfg, "CustomLoadList", params["loads_pct"])
+
+    _, _, _, device_ids, objects = _verify_recipe_endpoints(
+        root, project, params, "igmpv2 join/leave",
+    )
+    verify(targets(config, "MulticastSrcBinding"), device_ids[:1], "RFC 3918 multicast source")
+    verify(sorted(targets(config, "MulticastDstBinding")), sorted(device_ids[1:]),
+           "RFC 3918 multicast hosts")
+    for dev_id in device_ids[1:]:
+        device = objects[dev_id]
+        (ipv4,) = device.findall("Ipv4If")
+        (igmp,) = device.findall("IgmpHostConfig")
+        verify(igmp.attrib["Version"], "IGMP_V2", f"{dev_id} IGMP version")
+        verify(targets(igmp, "UsesIf"), [ipv4.attrib["id"]], f"{dev_id} IGMP interface")
+
+    src = params["ports"][0]
+    return [f"{src} -> {dst}" for dst in params["ports"][1:]]
+
+
+def igmpv2_join_leave_sanity(traffic_paths: list[str], params: dict) -> dict:
+    """Return factual sanity metadata verified for RFC 3918 IGMPv2 join/leave exports."""
+    return {
+        "direction": "unidirectional",
+        "traffic_paths": traffic_paths,
+        "igmp_version": "IGMP_V2",
+        "verified_scope": [
+            "ports",
+            "endpoints_mac_ipv4",
+            "igmpv2_hosts",
+            "frame_sizes",
+            "group_counts",
+            "loads_pct",
+            "sequencer",
+        ],
     }
 
 

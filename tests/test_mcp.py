@@ -57,6 +57,13 @@ def test_real_stdio_surface_and_offline_guards():
 
             matches = await call("stc_api", request={"action": "search", "query": "broadcast"})
             assert "Rfc2889BroadcastFrameForwardingConfig" in matches["matches"]
+            described = await call(
+                "stc_api",
+                request={"action": "describe", "query": "Rfc3918SetupJoinLeaveLatencyTest"},
+            )
+            assert described["name"] == "Rfc3918SetupJoinLeaveLatencyTest"
+            assert described["performable_in_plan"] is True
+
             plan = await call("stc_api", request={
                 "action": "plan", "lab": "offline-demo", "plan": BROADCAST,
             })
@@ -78,13 +85,16 @@ def test_real_stdio_surface_and_offline_guards():
                 }})
                 assert denied.isError, confirmation
 
-            live = await client.call_tool("stc_rfc2544", {
-                "lab": "offline-demo", "mode": "live",
-                "params": {"ports": ["1/1", "1/2"], "test_type": "throughput"},
-            })
-            assert live.isError
+            for confirmed_flag in (False, True):
+                live = await client.call_tool("stc_rfc2544", {
+                    "lab": "offline-demo", "mode": "live", "confirmed_by_user": confirmed_flag,
+                    "params": {"ports": ["1/1", "1/2"], "test_type": "throughput"},
+                })
+                assert live.isError
             for name in BENCHMARK_TOOLS:
-                assert tools[name]["properties"]["mode"]["const"] == "offline"
+                assert tools[name]["properties"]["mode"]["enum"] == ["offline", "live"]
+                assert tools[name]["properties"]["mode"]["default"] == "offline"
+                assert "confirmed_by_user" in tools[name]["properties"]
             assert await call("stc_status") == {"active_in_this_service": []}
             assert await call("stc_panic") == {"mode": "offline", "runs": []}
             unknown = await client.call_tool("stc_stop", {"run_id": "not-a-run"})
