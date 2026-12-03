@@ -9,25 +9,43 @@
 - 自定义机箱真机测试必须先做只读盘点（`ChassisConnect`），严禁擅自占用 `in_use_or_connected_ports`（他人正在实验或已预约端口），且 `break_locks` 固定关闭。
 - `#27`（OSPF LSA 注入/动态撤路收敛与 FIB）和 `#29` 前半（RFC 3511 有状态 HTTP 压测）仍含能力缺口，开放台架也不能仅靠重跑补齐。通用化后的 `stc_api` 已允许规划 `Rfc2889SetupErroredFramesFilteringTest`（`#28`，但仍缺 8 端口台架）与 `Rfc3918SetupJoinLeaveLatencyTest`（`#29` 后半）。
 
-## 已完成的真机验证进展（2026-12-03，`10.132.238.189` Slot 1 `1/1`–`1/2` ↔ `SW2`）
+## 已完成的真机验证进展（2026-12-03，`10.132.238.189`）
 
-严格隔离 Slot 2 在用端口，仅使用开放的 Slot 1 `1/1`–`1/2`（现场实测 `SPEED_100M` = `100000000` bps）完成首轮 2 口真机适配与实测：
+### 首轮（Slot 1 `1/1`–`1/2` ↔ `SW2 Fa0/14`/`Fa0/16`，`100M`）
+严格隔离 Slot 2，完成 2 口基础验证：
+- **R1 / R2**：端口预约、上线、现场 `LineSpeedStatus` 速率读取与释放复核（`OWNERSHIP_STATE_AVAILABLE`）。
+- **R3 / R5 / R6（固定流）**：单向单播（`20261203T115531Z-b752fdbf9167`）、双向单播（`20261203T115833Z-b7fbc9ce6990`）均 `0%` 丢包、`~17.1 µs` 均延，`verdict=PASS`。
+- **R4（RFC 2544 吞吐量 64B, 3s）**：`20261203T124345Z-e34c54430ab8`，`100%`（`297,616.45 fps` / `200 Mbps`），`verdict=PASS`。
+- **R5（RFC 2544 时延 64B, 10%, 3s）**：`20261203T124628Z-2698ec778d95`，最大时延 `12.61 µs`，`verdict=PASS`。
+- **R6（RFC 2544 丢包 64B, 100%, 3s）**：`20261203T124751Z-3b56c6d21d94`，`892,858/892,858` 帧、`0%` 丢包，`verdict=PASS`。
+- **R7（RFC 2544 背靠背 64B, 2s）**：`20261203T124912Z-71c362c09ce2`，`burst_frames=297,620`，`verdict=PASS`。
+- **R10（二层广播固定流）**：`20261203T115955Z-6bfa8f014d6a`，`513/513` 帧转发、`0%` 丢包，`verdict=PASS`。
+- **R13（发流急停与释放）**：`20261203T115253Z-b63669592c8a`，`stc_stop` 后 `state=stopped`、`stopped_observed=true`、`ports_released=true`。
+- **`#23` 原生对象真机下发**：`20261203T115220Z-7de51d78af57`，`state=completed`、`verdict=OBSERVED`、`ports_released=true`。
 
-- **已实测通过**：
-  - **R1 / R2**：端口预约、上线、现场速率读取与释放复核（`OWNERSHIP_STATE_AVAILABLE`）。
-  - **R3 / R5 / R6（固定流）**：单向单播（`20261203T115531Z-b752fdbf9167`）、双向单播（`20261203T115833Z-b7fbc9ce6990`）均 `0%` 丢包、`~17.1 µs` 均延，`verdict=PASS`。
-  - **R4（RFC 2544 吞吐量 64B, 3s）**：`20261203T124345Z-e34c54430ab8`，`100%`（`297,616.45 fps` / `200 Mbps`），`verdict=PASS`。
-  - **R5（RFC 2544 时延 64B, 10%, 3s）**：`20261203T124628Z-2698ec778d95`，最大时延 `12.61 µs`，`verdict=PASS`。
-  - **R6（RFC 2544 丢包 64B, 100%, 3s）**：`20261203T124751Z-3b56c6d21d94`，`892,858/892,858` 帧、`0%` 丢包，`verdict=PASS`。
-  - **R7（RFC 2544 背靠背 64B, 2s）**：`20261203T124912Z-71c362c09ce2`，`burst_frames=297,620`，`verdict=PASS`。
-  - **R10（二层广播固定流）**：`20261203T115955Z-6bfa8f014d6a`，`513/513` 帧转发、`0%` 丢包，`verdict=PASS`。
-  - **R13（发流急停与释放）**：`20261203T115253Z-b63669592c8a`，`stc_stop` 后 `state=stopped`、`stopped_observed=true`、`ports_released=true`。
-  - **`#23` 原生对象真机下发**：`20261203T115220Z-7de51d78af57`，`state=completed`、`verdict=OBSERVED`、`ports_released=true`。
-- **剩余待测（下一轮推进）**：
-  - **R8（`rfc2889 forwarding`）**：首轮中途因 Slot 1 板卡周期性重启（`MODULE_STATUS_DOWN`）中止，待板卡上线后以宽松搜索步进重跑（约 30s）。
-  - **R9 / R11 / 原生配方结果库**：需在空闲口（如 `1/3`、`1/4`）接入拓扑后补跑三口监听（MAC 学习/容量）、`silent` 隔离口及 `broadcast_forwarding` 配方。
-  - **R12（协议仿真）**：待接通带 DHCP/OSPF/BGP 对端的测试设备后补跑 1 次短时建链。
-  - **8 口全规模项（如 `#28`）与 Slot 2 相关测试**：须待物理端口开放并获明确同意后放到最后执行。
+### 二轮（Slot 1 `1/1`–`1/3` ↔ `SW2` & 授权 Slot 2 `2/5`–`2/7` ↔ `Switch Gi1/0/10`–`1/0/12`，`100M`）
+Slot 1 板卡持续间歇性重启，但在在线窗口抢跑并结合授权的 Slot 2 三口（`2/5`–`2/7`，`2/8` 未连线未用，其余 Slot 2 端口严格未动）补齐以下真机实测：
+- **R8（`rfc2889` 全模式）**：
+  - `forwarding`（pair 双向 64B）：`20261203T132538Z-3198f999e674`（`1/1`↔`1/2`），`297,616.38 fps`、`0%` 丢包、`verdict=PASS`。
+  - `max_forwarding`（10%/50%/100%）：`20261203T135419Z-b96c4e9f9164`（`1/1`↔`1/2`），`29,762.24` / `148,809.84` / `297,617.12 fps`，均 `0%` 丢包、`verdict=PASS`。
+  - 3 口 `mesh`（`#07`）：`20261203T150612Z-138183673cb4`（`2/5`–`2/7`），`446,429.52 fps`、`0%` 丢包、`verdict=PASS`。
+  - 3 口 `backbone`（`#08`）：`20261203T150942Z-95f8f77c6126`（`2/5`–`2/7`），`223,214.5 fps`、`0%` 丢包、`verdict=PASS`。
+- **R9（3 口含监听口 MAC 学习与容量）**：
+  - `addr_learning`：`20261203T142102Z-cd87058c4b82`（`2/5`→`2/6`，`2/7` 监听），`learning_fps=14,880`、`flooded_frames=0`、`vendor_passed=true`、`verdict=PASS`。
+  - `addr_caching`（紧凑范围 16–256）：`20261203T151236Z-bfbad9c2842f`（`2/5`→`2/6`，`2/7` 监听），`address_count=256`、`flooded_frames=0`、`vendor_passed=true`、`verdict=PASS`。
+- **R10 / R11（3 口广播、`silent` 监测与 `#30` 半线速）**：
+  - 3 口广播转发：`20261203T134026Z-ba748de8d35f`（`1/1`→`1/2`,`1/3`，`312/312` 全收）与 `20261203T141723Z-947edebc130b`（`2/5`→`2/6`,`2/7`，`313/313` 全收），均 `verdict=PASS`。
+  - `#30` 半线速（50 Mbps 128B IPv4）：`20261203T135322Z-98bf58b09082`（`1/1`→`1/2`），`131,771/131,771` 帧、`0%` 丢包、`verdict=PASS`。
+  - `silent` 观察口泛洪检出：`20261203T134137Z-e11c24c67a12`（`1/3` 实测收到 `64` 帧学习前未知单播泛洪）与 `20261203T141951Z-444bdf7f05ca`（`2/7` 收到 `42` 帧），准确判 `FAIL`（注：新会话 `AttachPorts` 会触发接口重连清空交换机 MAC 表，故未配不同 VLAN 时会捕捉到初始泛洪）。
+- **R12（`stc_protocol` 多口协议建链）**：
+  - **eBGP**：`20261203T144231Z-ed971dc67724`（`2/5` AS 65001 ↔ `2/6` AS 65002 经 `Switch` 互通），双端 `ESTABLISHED`、`verdict=PASS`。
+  - **OSPFv2（`ptop`）**：`20261203T152205Z-f9ef0f0dcff2`（`2/5` ↔ `2/6` 经 `Switch` 互通），双端 `POINT_TO_POINT` / `FULL`、`verdict=PASS`。（注：`broadcast` 模式下 `sth::emulation_ospf_config` 默认 `RouterPriority=0` 以配合真实路由器选 DR，两台仿真口同为 `0` 时保持 `DR_OTHER`/`DOWN`。）
+- **原生配方真机执行与 SQLite 结果回读**：
+  - `broadcast_forwarding`（3 口 `2/5`–`2/7`）：`20261203T145040Z-3f9263f57f96`，`297,619.53 fps`、`595,240` 收帧、`0%` 丢包、`vendor_result="Passed"`、`verdict=PASS`。
+  - `errored_frames_filtering`（3 口 `MESH` `2/5`–`2/7`）：`20261203T145748Z-1a95bfa73e63`，CRC（89,286 帧）/超短帧 63B（90,363 帧）/超长帧 1523B（4,863 帧）全过滤（`rx_frames=0`、`vendor_passed=true`），`verdict=PASS`。
+- **剩余边界**：
+  - `igmpv2_join_leave`（`20261203T150439Z-254258dd68a6`）修复了 `MulticastHostGenProtocolParams` 悬空校验错误并可正常 `stc::apply`，但当前二层 `Switch` 拓扑无三层组播路由器/网关且在 `SequencerStart` 报错 `Failed to start Sequencer`，留待接入支持 IGMP 组播的 DUT 及确认对应 License 后补跑。
+  - **DHCPv4**、**跨 VLAN 隔离 `silent=0`** 及 **8 口全规模错帧过滤（`#28`）**：待接通带 DHCP Server / VLAN 隔离配置的三层设备或 8 口同组物理链路后补测。
 
 ## 开放台架的前置条件
 

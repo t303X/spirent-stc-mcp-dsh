@@ -1,5 +1,19 @@
 # 变更记录
 
+## 2026-12-03（晚）· 二轮 3 口真机推进（Slot 1 `1/1`–`1/3` 与授权 Slot 2 `2/5`–`2/7`）与四项联调修复
+
+- **二轮真机实测覆盖**（详见 [docs/real-device-checklist.md](docs/real-device-checklist.md)）：
+  - **R8 全拓扑**：`forwarding`（pair 双向 64B，`297,616.38 fps` `PASS`）、`max_forwarding`（10%/50%/100%，`29,762.24`/`148,809.84`/`297,617.12 fps` `PASS`）、3 口 `mesh`（`446,429.52 fps` `PASS`）、3 口 `backbone`（`223,214.5 fps` `PASS`）。
+  - **R9（含 `2/7` 监听口）**：`addr_learning`（`14,880 fps`、`flooded_frames=0` `PASS`）、`addr_caching`（`256`、`flooded_frames=0` `PASS`）。
+  - **R10 / R11 / `#30`**：3 口广播转发（`1/1`→`1/2`,`1/3` 与 `2/5`→`2/6`,`2/7` 均 `0%` 丢包 `PASS`）、`#30` 半线速 50 Mbps IPv4（`131,771/131,771` 帧 `PASS`）、`silent` 观察口如实捕获学习前初始泛洪（`FAIL`）。
+  - **R12 协议建链**：`2/5`↔`2/6` 经 `Switch` 实现 eBGP `ESTABLISHED`（`PASS`）与 OSPFv2 `ptop` `FULL`（`PASS`）。
+  - **原生配方真机与 SQLite 回读**：`broadcast_forwarding`（`297,619.53 fps` `PASS`）与 `errored_frames_filtering` 3 口 `MESH`（CRC/超短/超长全过滤 `PASS`）。
+- **联调缺陷修复**：
+  1. `live_results.py` 与 `vendor/bench.tcl`：将 RFC 2889 `forwarding`/`max_forwarding` SQLite `Throughput` 列由误映射的 `throughput_fps` 修正为 `throughput_pct`。
+  2. `vendor/session.tcl`：`stage2_emergency_release` 移除 `ReleasePort` 不支持的 `-RevokeOwner` 参数；仅当 `revoke_owner=1` 且直接 `ReleasePort` 失败时，先执行 `ReservePort -RevokeOwner TRUE` 再 `ReleasePort`。
+  3. `runs.py`：将 `LIVE_PROTOCOL_TIMEOUT_SECONDS` 从 `30.0` 调宽至 `60.0`（覆盖 RFC 2328 OSPF 广播网 40s Wait-Timer）。
+  4. `native_plan.py`：`igmpv2_join_leave_steps` 移除多余预建 `MulticastHostGenProtocolParams`（`Rfc3918SetupJoinLeaveLatencyTest` 自建 `IgmpHostConfig`/`IgmpGroupMembership`/`Ipv4Group`，预建会导致 `Device 2` 成员关系悬空而 `stc::apply` 报错）。
+
 ## 2026-12-03 · 自定义真机机箱盘点、现场线速读取、Python SQLite 结果回读与 2 口真机首轮验证
 
 - **通用真机机箱与现场线速读取**：`config/labs.json` 保持通用 `offline-demo`；`stc_labs(chassis=...)` 与 `runs.probe_chassis()` / `session.tcl` `stage2_probe_chassis` 支持对任意机箱 IP 做只读盘点（`ChassisConnect`，不预约端口），输出 `available_ports` 与 `in_use_or_connected_ports`；`runs.resolve_lab_profile()` 与 `server.py` 支持在 `mode="live"` 下直接把 `lab` 传入自定义机箱 IP（强制 `break_locks=false`，保留 `confirmed_by_user` 确认门控）；连接后 `_apply_detected_port_speeds()` 自动把 `UP` 端口的 `LineSpeedStatus` 换算为精确 bps，回填到 `sanity.detected_port_speed_bps`、`wiring` 与 `testcase.docx`（同步更新 `dsh/testcenter/SKILL.md`）。

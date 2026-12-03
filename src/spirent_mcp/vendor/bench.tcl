@@ -214,7 +214,7 @@ proc stage2_bench_live_collect {method params} {
             set query "SELECT IterationNum, FrameSize, OfferedPCTLoad, ForwardingRate, Throughput, TxFrameCount, RxFrameCount, FrameLoss, PercentLoss, FloodedFrameCount, MinLatency, AvgLatency, MaxLatency, Result FROM Rfc2889ForwardingPerFrameSizeResult"
             set cols {
                 IterationNum iteration num FrameSize frame_size num OfferedPCTLoad offered_pct num
-                ForwardingRate forwarding_fps num Throughput throughput_fps num
+                ForwardingRate forwarding_fps num Throughput throughput_pct num
                 TxFrameCount tx_frames num RxFrameCount rx_frames num
                 FrameLoss frame_lost num PercentLoss frame_loss_pct num
                 FloodedFrameCount flooded_frames num
@@ -226,7 +226,7 @@ proc stage2_bench_live_collect {method params} {
             set query "SELECT IterationNum, FrameSize, OfferedPCTLoad, ForwardingRate, Throughput, TxFrameCount, RxFrameCount, FrameLoss, PercentLoss, FloodedFrameCount, MinLatency, AvgLatency, MaxLatency, Result FROM Rfc2889MaxForwardingRatePerLoadResult"
             set cols {
                 IterationNum iteration num FrameSize frame_size num OfferedPCTLoad load_pct num
-                ForwardingRate forwarding_fps num Throughput throughput_fps num
+                ForwardingRate forwarding_fps num Throughput throughput_pct num
                 TxFrameCount tx_frames num RxFrameCount rx_frames num
                 FrameLoss frame_lost num PercentLoss frame_loss_pct num
                 FloodedFrameCount flooded_frames num

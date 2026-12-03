@@ -404,6 +404,10 @@ def test_errored_filtering_and_igmpv2_validation_and_xml(monkeypatch, tmp_path):
     })
     pv_i = native_plan.preview("offline-demo", igmp)
     _, claimed_i, _ = native_plan.claim_entry(pv_i["plan_id"], True)
+    assert not any(
+        step.get("object_type") == "MulticastHostGenProtocolParams"
+        for step in claimed_i["steps"]
+    )
     igmp_xml = _build_igmpv2_xml(tmp_path / "igmp.xml", claimed_i)
     assert benchmark_xml.check_igmpv2_join_leave_export(igmp_xml, claimed_i) == [
         "1/1 -> 1/2", "1/1 -> 1/3",
@@ -1224,6 +1228,47 @@ def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
         assert srow["rx_frames"] == 0
         assert srow["frame_lost"] == 512.0
         assert srow["frame_loss_pct"] == 100.0
+
+        # Regression: stage2_emergency_release must not pass -RevokeOwner to ReleasePort,
+        # and only falls back to ReservePort -RevokeOwner TRUE when revoke_owner=1.
+        emerg_stub = r"""
+        package provide SpirentTestCenter 5.18
+        namespace eval ::stc {
+            variable log {}
+            variable owned 1
+            proc connect {args} {return ""}
+            proc disconnect {args} {return ""}
+            proc perform {cmd args} {
+                variable log
+                variable owned
+                lappend log [list $cmd $args]
+                if {$cmd eq "ReleasePort"} {
+                    if {[lsearch -exact $args "-RevokeOwner"] >= 0} {
+                        error "invalid releaseportcommand attribute \"revokeowner\""
+                    }
+                    if {$owned} {error "port still owned by dead session"}
+                    return [dict create -State COMPLETED]
+                }
+                if {$cmd eq "ReservePort"} {
+                    if {[lsearch -exact $args "-RevokeOwner"] >= 0} {set owned 0}
+                    return [dict create -State COMPLETED]
+                }
+                return [dict create -State COMPLETED]
+            }
+        }
+        set no_rev [stage2_emergency_release "10.0.0.10" {1/1 1/2} 0]
+        set with_rev [stage2_emergency_release "10.0.0.10" {1/1 1/2} 1]
+        set calls {}
+        foreach item $::stc::log {
+            lappend calls [stage2_json_str [join $item " "]]
+        }
+        stage2_json_obj [list no_rev $no_rev with_rev $with_rev calls [stage2_json_arr $calls]]
+        """
+        emerg_res = json.loads(bridge.eval(emerg_stub, timeout_s=15, start_if_needed=False))
+        assert emerg_res["no_rev"]["ports_released"] is False
+        assert emerg_res["with_rev"]["ports_released"] is True
+        assert any("ReservePort" in c and "-RevokeOwner TRUE" in c for c in emerg_res["calls"])
+        assert not any("ReleasePort" in c and "-RevokeOwner" in c for c in emerg_res["calls"])
     finally:
         bridge.close()
 
@@ -1350,6 +1395,15 @@ def test_python_sqlite_live_results_reader_preserves_reals_and_nulls(tmp_path):
             "(1, 64, 100.0, 100.0, 100.0, 297619.04, 200.0, 0.0, 16.67, 17.05, NULL)"
         )
         con.execute(
+            "CREATE TABLE Rfc2889ForwardingPerFrameSizeResult ("
+            "IterationNum INT, FrameSize INT, OfferedPCTLoad REAL, ForwardingRate REAL, "
+            "Throughput REAL, TxFrameCount INT, RxFrameCount INT, Result TEXT)"
+        )
+        con.execute(
+            "INSERT INTO Rfc2889ForwardingPerFrameSizeResult VALUES "
+            "(1, 64, 100.0, 297616.38, 100.0, 892858, 892858, 'Passed')"
+        )
+        con.execute(
             "CREATE TABLE Rfc2889BroadcastFrameForwardingPerFrameSizeResult ("
             "IterationNum INT, FrameSize INT, OfferedPCTLoad REAL, ForwardingRate REAL, "
             "Throughput REAL, TxFrameCount INT, RxFrameCount INT, Result TEXT)"
@@ -1372,6 +1426,10 @@ def test_python_sqlite_live_results_reader_preserves_reals_and_nulls(tmp_path):
         "min_latency_us": 16.67,
         "avg_latency_us": 17.05,
     }]
+    fwd = live_results.collect_bench_rows(db, "rfc2889", {"test_type": "forwarding"})
+    assert fwd[0]["forwarding_fps"] == 297616.38
+    assert fwd[0]["throughput_pct"] == 100
     nat = live_results.collect_native_rows(db, {"kind": "broadcast_forwarding"})
     assert nat[0]["forwarding_fps"] == 148809.5
+    assert nat[0]["throughput_pct"] == 100
     assert nat[0]["vendor_result"] == "PASSED"

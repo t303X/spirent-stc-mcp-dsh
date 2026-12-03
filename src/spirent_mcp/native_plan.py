@@ -973,30 +973,11 @@ def igmpv2_join_leave_steps(
     plan: Igmpv2JoinLeave, endpoints: dict[str, dict],
 ) -> list[dict]:
     """Expand an RFC 3918 IGMPv2 join/leave latency recipe into verified native steps."""
-    src_port = plan.ports[0]
-    src_ip = endpoints[src_port]["ipv4"]
-    steps: list[dict] = _device_gen_steps(1, endpoints[src_port], stack_interfaces=True)
-    max_groups = max(plan.group_counts)
-    for index, port in enumerate(plan.ports[1:], 2):
-        igmp_step = {
-            "op": "create",
-            "name": f"hostIgmp{index}",
-            "object_type": "MulticastHostGenProtocolParams",
-            "parent": f"gen{index}",
-            "attributes": {
-                "McastGroupCount": max_groups,
-                "McastIpv4Addr": str(plan.group_ip_base),
-                "RouterAlert": True,
-                "SrcIpv4Addr": src_ip,
-                "SrcIpv4Prefix": 32,
-                "Version": "IGMP_V2",
-            },
-        }
-        steps.extend(
-            _device_gen_steps(
-                index, endpoints[port], stack_interfaces=True, extra_steps=[igmp_step],
-            )
-        )
+    # Rfc3918SetupJoinLeaveLatencyTest creates IgmpHostConfig, IgmpGroupMembership, and Ipv4Group
+    # on DstDeviceList; pre-creating MulticastHostGenProtocolParams leaves an unlinked membership.
+    steps: list[dict] = []
+    for index, port in enumerate(plan.ports, 1):
+        steps.extend(_device_gen_steps(index, endpoints[port], stack_interfaces=True))
     steps.append({
         "op": "perform",
         "command": "Rfc3918SetupJoinLeaveLatencyTest",

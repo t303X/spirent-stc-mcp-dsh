@@ -357,11 +357,22 @@ proc stage2_emergency_release {chassis locations {revoke_owner 1}} {
         set released 0
         lappend errors [stage2_json_str "connect: $err"]
     } else {
-        set relCmd [list stc::perform ReleasePort -Location $cspList]
-        if {$revoke_owner} {lappend relCmd -RevokeOwner TRUE}
-        if {[catch $relCmd err]} {
-            set released 0
-            lappend errors [stage2_json_str "ReleasePort: $err"]
+        # ReleasePortCommand has no -RevokeOwner attribute; if a dead session still holds
+        # ownership and revoke_owner is enabled, take ownership via ReservePort -RevokeOwner TRUE
+        # and immediately release.
+        if {[catch {stc::perform ReleasePort -Location $cspList} err]} {
+            if {$revoke_owner} {
+                if {[catch {
+                    stc::perform ReservePort -Location $cspList -RevokeOwner TRUE
+                    stc::perform ReleasePort -Location $cspList
+                } revErr]} {
+                    set released 0
+                    lappend errors [stage2_json_str "ReleasePort: $err; ReservePort+ReleasePort: $revErr"]
+                }
+            } else {
+                set released 0
+                lappend errors [stage2_json_str "ReleasePort: $err"]
+            }
         }
         catch {stc::disconnect $chassis}
     }

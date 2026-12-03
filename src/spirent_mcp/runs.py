@@ -37,7 +37,8 @@ SCRIPTS = {"rfc2544": "bench", "rfc2889": "bench", "traffic": "traffic",
 DUPLICATE_WAIT_SECONDS = 300.0
 SAVE_JSON_ATTEMPTS = 3
 LIVE_POLL_SECONDS = 1.0
-LIVE_PROTOCOL_TIMEOUT_SECONDS = 30.0
+# 60s covers RFC 2328 OSPF broadcast 40s Wait-Timer plus DBD/LSR/LSU convergence.
+LIVE_PROTOCOL_TIMEOUT_SECONDS = 60.0
 
 
 _SPEED_RE = re.compile(r"SPEED_(\d+(?:[._]\d+)?)\s*(K|M|G)", re.IGNORECASE)
