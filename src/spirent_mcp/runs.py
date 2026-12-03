@@ -1,6 +1,7 @@
 """One offline vendor session per export. Each run owns its Tcl process and files."""
 from __future__ import annotations
 
+import csv
 import ipaddress
 import json
 import os
@@ -23,7 +24,12 @@ from .core.safety import allowlisted, validate_chassis
 from .core.tcl import tcl_value
 from .native_xml import check_objects_export
 from .native_xml import verified_scope as native_verified_scope
-from .report_docx import build_case_record, sanitize_docx_filename, write_cases_docx
+from .report_docx import (
+    build_case_record,
+    render_results_png,
+    sanitize_docx_filename,
+    write_cases_docx,
+)
 from .traffic_xml import check_export as check_traffic_export
 from .traffic_xml import verified_scope as traffic_verified_scope
 from .vendor_runtime import discover_runtime
@@ -334,7 +340,67 @@ def _shared_receipt(job: Job, method: str) -> dict:
     return deepcopy(box["result"])
 
 
-def run(method: str, lab: str, params: dict, mode: str) -> dict:
+def _export_csv(path: Path, rows: list[dict]) -> Path | None:
+    """Persist measured ``rows`` as an Excel-friendly UTF-8 BOM CSV file."""
+    if not rows:
+        return None
+    columns: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for key in row:
+            if key not in seen:
+                seen.add(key)
+                columns.append(key)
+    if not columns:
+        return None
+    temp = path.with_suffix(".tmp.csv")
+    with temp.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            flat: dict[str, object] = {}
+            for col in columns:
+                val = row.get(col)
+                if isinstance(val, (dict, list)):
+                    flat[col] = json.dumps(val, ensure_ascii=False)
+                elif isinstance(val, str):
+                    flat[col] = f"'{val}" if val[:1] in {"=", "+", "@"} else val
+                elif val is not None:
+                    flat[col] = val
+                else:
+                    flat[col] = ""
+            writer.writerow(flat)
+    os.replace(temp, path)
+    return path
+
+
+def _preserve_raw_db(cwd: Path | None, folder: Path, result: dict, log: Path) -> None:
+    """Copy TestCenter's raw summary SQLite DB out of ``cwd`` before scratch cleanup."""
+    try:
+        db_path = live_results.find_summary_db(cwd)
+    except OSError as exc:
+        _append_log(log, f"could not search raw summary db: {exc}")
+        return
+    if db_path is None:
+        return
+    dest = folder / db_path.name
+    try:
+        shutil.copy2(db_path, dest)
+    except OSError as exc:
+        _append_log(log, f"could not copy raw summary db {db_path.name}: {exc}")
+        return
+    result["raw_db"] = str(dest)
+
+
+def run(
+    method: str,
+    lab: str,
+    params: dict,
+    mode: str,
+    *,
+    include_charts: bool = True,
+    save_raw_results: bool = True,
+) -> dict:
     if mode not in {"offline", "live"}:
         raise ValueError(f"Unsupported mode {mode!r}. Expected 'offline' or 'live'.")
     profile, chassis = _validate_lab_profile(lab, params["ports"], mode)
@@ -345,7 +411,10 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
             raise ValueError("Live protocol run with streams requires duration_sec.")
     params = deepcopy(params)
     manifest = dict(method=method, lab=lab, mode=mode, params=params)
-    key = json.dumps([chassis, manifest], sort_keys=True)
+    key_payload: list[object] = [chassis, manifest]
+    if not (include_charts and save_raw_results):
+        key_payload.extend([bool(include_charts), bool(save_raw_results)])
+    key = json.dumps(key_payload, sort_keys=True)
     with _changed:
         job = _inflight.get(key)
         owner = job is None or job.cancelled
@@ -362,7 +431,19 @@ def run(method: str, lab: str, params: dict, mode: str) -> dict:
 
     error = None
     try:
-        result = _execute(run_id, folder, job, method, chassis, params, mode, profile, lab)
+        result = _execute(
+            run_id,
+            folder,
+            job,
+            method,
+            chassis,
+            params,
+            mode,
+            profile,
+            lab,
+            include_charts=include_charts,
+            save_raw_results=save_raw_results,
+        )
         shared_result = deepcopy(result)
     except BaseException as exc:
         error = exc
@@ -716,8 +797,20 @@ def _release_live_session(
     return None
 
 
-def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
-             params: dict, mode: str, profile: dict | None = None, lab: str = "") -> dict:
+def _execute(
+    run_id: str,
+    folder: Path,
+    job: Job,
+    method: str,
+    chassis: str,
+    params: dict,
+    mode: str,
+    profile: dict | None = None,
+    lab: str = "",
+    *,
+    include_charts: bool = True,
+    save_raw_results: bool = True,
+) -> dict:
     effective_profile = deepcopy(profile) if profile is not None else None
     log = folder / "run.log"
     xml = folder / "config.xml"
@@ -832,6 +925,8 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
         except Exception as exc:
             if failure is None:
                 failure = exc
+        if mode == "live" and save_raw_results and cwd is not None and not job.cancelled:
+            _preserve_raw_db(cwd, folder, result, log)
         if scratch is not None:
             _clean_scratch(scratch, log)
         with _lock:
@@ -876,11 +971,29 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
         if failure is not None:
             _append_log(log, _failure_text(failure))
         _settle_pending(pending, result, job, log)
+        if mode == "live" and save_raw_results and rows and not job.cancelled:
+            try:
+                csv_path = _export_csv(folder / "results.csv", rows)
+                if csv_path is not None:
+                    result["csv"] = str(csv_path)
+            except Exception as exc:
+                _append_log(log, f"could not write results.csv: {exc}")
         if result.get("state") in {"exported", "completed", "stopped"} and result.get("xml"):
             try:
+                case_rec = build_case_record(result, lab_profile=effective_profile, lab=lab)
+                if include_charts and rows:
+                    try:
+                        chart_bytes = render_results_png(case_rec)
+                        if chart_bytes:
+                            chart_path = folder / "result_chart.png"
+                            chart_path.write_bytes(chart_bytes)
+                            result["result_chart"] = str(chart_path)
+                    except Exception as exc:
+                        _append_log(log, f"could not write result_chart.png: {exc}")
                 docx_path = write_cases_docx(
                     folder / "testcase.docx",
-                    [build_case_record(result, lab_profile=effective_profile, lab=lab)],
+                    [case_rec],
+                    include_charts=include_charts,
                 )
                 result["docx"] = str(docx_path)
             except Exception as exc:
@@ -890,7 +1003,11 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
 
 
 def export_docx_bundle(
-    cases: list[dict], title: str | None = None, filename: str | None = None,
+    cases: list[dict],
+    title: str | None = None,
+    filename: str | None = None,
+    *,
+    include_charts: bool = True,
 ) -> dict:
     """Merge 1..N verified run receipts into one Word .docx test case / report file."""
     if not cases:
@@ -951,7 +1068,7 @@ def export_docx_bundle(
     out_path = (reports_dir / out_name).resolve()
     if out_path.parent != reports_dir:
         raise ValueError("filename must resolve inside output/reports")
-    write_cases_docx(out_path, records, title=title)
+    write_cases_docx(out_path, records, title=title, include_charts=include_charts)
     return {
         "action": "export_docx",
         "state": "exported",

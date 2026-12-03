@@ -1,6 +1,6 @@
 # 参数、配方与测试报告口径
 
-四个配置工具的外层参数为 `lab, params, mode="offline", confirmed_by_user=false`（`mode="live"` 时必须经用户确认接线/方案后传 `confirmed_by_user=true`）。台架、端口、速率等明确需求优先。下表默认值**仅适用于 stc_rfc2544、stc_rfc2889、stc_traffic、stc_protocol 四个配置工具**；stc_api 的通用 `objects` 计划与各配方**必填项**没有服务默认值（配方可省参数见“原生计划”）。
+四个配置工具的外层参数为 `lab, params, mode="offline", confirmed_by_user=false, include_charts=true, save_raw_results=true`（`mode="live"` 时必须经用户确认接线/方案后传 `confirmed_by_user=true`；`include_charts` 默认 `true` 在 `.docx` 内嵌实测数据表与结果图表截图并产出 `result_chart.png`，`save_raw_results` 默认 `true` 在真机运行后留存原厂 `.db` 与 `results.csv`，用户明确要求关闭时才传 `false`）。台架、端口、速率等明确需求优先。下表默认值**仅适用于 stc_rfc2544、stc_rfc2889、stc_traffic、stc_protocol 四个配置工具**；stc_api 的通用 `objects` 计划与各配方**必填项**没有服务默认值（配方可省参数见“原生计划”）。
 
 | 方法 test_type | 特有默认参数 | threshold.metric |
 |---|---|---|

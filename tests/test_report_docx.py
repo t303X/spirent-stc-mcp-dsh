@@ -150,8 +150,19 @@ def test_write_cases_docx_single_and_multi_case(tmp_path):
     assert "PASS" in t2.rows[9].cells[1].text
     assert "ports_released=true" in t2.rows[9].cells[1].text
     assert "xml_fields_verified=true" in t1.rows[9].cells[1].text
-    # Topology diagram PNG embedded in row 4
-    assert len(doc.inline_shapes) == 2
+    # Topology diagram PNGs (2) + live result chart PNG for rec2 (1)
+    assert len(doc.inline_shapes) == 3
+    # Nested result table inside row 9 must not inflate top-level doc.tables
+    assert len(t2.rows[9].cells[1].tables) == 1
+    assert t2.rows[9].cells[1].tables[0].rows[0].cells[0].text == "端口"
+
+    # include_charts=False disables nested result tables and result chart screenshots
+    out_no_charts = report_docx.write_cases_docx(
+        tmp_path / "no_charts.docx", [rec1, rec2], include_charts=False,
+    )
+    doc_no_charts = Document(str(out_no_charts))
+    assert len(doc_no_charts.inline_shapes) == 2
+    assert len(doc_no_charts.tables[1].rows[9].cells[1].tables) == 0
 
     # Combined multi-role TX+RX and PROTO+TX badges/arrows must render cleanly
     txrx_png = report_docx.render_topology_png({
@@ -427,4 +438,207 @@ def test_docx_handles_ipv6_ether_type_directed_bcast_b2b_and_protocol_details(tm
     assert out.is_file()
     doc = Document(str(out))
     assert len(doc.tables) == 4
+
+
+def test_render_results_png_variants_and_raw_csv_db_switches(monkeypatch, tmp_path):
+    import sqlite3
+
+    assert report_docx.render_results_png({"rows": []}) is None
+
+    bench_png = report_docx.render_results_png({
+        "case_name": "RFC 2544 吞吐量",
+        "method": "rfc2544",
+        "test_type": "throughput",
+        "verdict": "PASS",
+        "threshold": {"metric": "throughput_pct", "comparison": "at_least", "value": 95},
+        "rows": [
+            {"frame_size": 64, "throughput_pct": 100, "frame_loss_pct": 0, "avg_latency_us": 12.4},
+            {"frame_size": 512, "throughput_pct": 100, "frame_loss_pct": 0, "avg_latency_us": 15.1},
+        ],
+    })
+    assert bench_png is not None and bench_png.startswith(b"\x89PNG\r\n\x1a\n")
+
+    traffic_png = report_docx.render_results_png({
+        "case_name": "三口隔离流",
+        "method": "traffic",
+        "verdict": "FAIL",
+        "expect": {"1/2": "receive", "1/3": "silent"},
+        "rows": [
+            {"row_type": "port", "port": "1/2", "tx_total_frames": 0, "rx_sig_frames": 500},
+            {"row_type": "port", "port": "1/3", "tx_total_frames": 0, "rx_sig_frames": 12},
+            {"row_type": "stream", "name": "s1", "tx_port": "1/1", "rx_ports": ["1/2"],
+             "tx_frames": 500, "rx_frames": 500, "frame_loss_pct": 0.0},
+        ],
+    })
+    assert traffic_png is not None and traffic_png.startswith(b"\x89PNG\r\n\x1a\n")
+
+    err_png = report_docx.render_results_png({
+        "case_name": "错帧过滤",
+        "method": "native",
+        "kind": "errored_frames_filtering",
+        "verdict": "PASS",
+        "rows": [
+            {"error_type": "0", "frame_size": 64, "tx_frames": 1000, "rx_frames": 0},
+            {"error_type": "1", "frame_size": 63, "tx_frames": 1000, "rx_frames": 0},
+            {"error_type": "2", "frame_size": 1523, "tx_frames": 500, "rx_frames": 0},
+        ],
+    })
+    assert err_png is not None and err_png.startswith(b"\x89PNG\r\n\x1a\n")
+
+    igmp_png = report_docx.render_results_png({
+        "case_name": "IGMPv2 入离组",
+        "method": "native",
+        "kind": "igmpv2_join_leave",
+        "verdict": "OBSERVED",
+        "rows": [{
+            "group_count": 2, "load_pct": 10,
+            "max_join_latency_us": 120.5, "max_leave_latency_us": 85.2, "failed_joins": 0,
+        }],
+    })
+    assert igmp_png is not None and igmp_png.startswith(b"\x89PNG\r\n\x1a\n")
+
+    edge_png = report_docx.render_results_png({
+        "case_name": "异常值边界",
+        "method": "rfc2544",
+        "test_type": "throughput",
+        "verdict": "OBSERVED",
+        "threshold": {"metric": "throughput_pct", "comparison": "at_least", "value": float("inf")},
+        "rows": [
+            {"frame_size": 64, "throughput_pct": float("nan"), "frame_loss_pct": "bad"},
+            {"frame_size": 128, "throughput_pct": -5.0, "avg_latency_us": float("inf")},
+        ],
+    })
+    assert edge_png is not None and edge_png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert report_docx._fmt_metric_num(float("nan")) == "-"
+    assert report_docx._fmt_metric_num(float("inf")) == "-"
+
+    # Verify live run defaults: save_raw_results=True preserves Summary.db & results.csv,
+    # include_charts=True writes result_chart.png & embeds screenshot in testcase.docx.
+    monkeypatch.setattr(runs, "RUNS", tmp_path / "runs")
+    with runs._lock:
+        runs._jobs.clear()
+        runs._inflight.clear()
+    (tmp_path / "runs").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(runs, "resolve_lab_profile", lambda lab, ports, mode="offline": (
+        {"chassis": "10.0.0.10", "ports": list(ports), "mode": "live", "break_locks": False,
+         "port_speed_bps": dict.fromkeys(ports)},
+        "10.0.0.10",
+    ))
+    monkeypatch.setattr(runs, "_verify_export", Mock(return_value={
+        "traffic_sent": False, "xml_fields_verified": True,
+        "traffic_paths": ["1/1 -> 1/2"], "verified_scope": ["ports", "sequencer"],
+    }))
+
+    def make_bridge():
+        bridge = Mock(spec=TclBridge)
+
+        def eval_live(cmd: str, **_kwargs):
+            if "stage2_save" in cmd:
+                manifest = max(runs.RUNS.glob("*/params.json"), key=lambda p: p.stat().st_mtime_ns)
+                manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+                return "SaveAsXml COMPLETED"
+            if "stage2_live_attach_and_status" in cmd:
+                return json.dumps([
+                    {"port": "1/1", "online": "true", "link_status": "UP",
+                     "line_speed_status": "SPEED_100M"},
+                    {"port": "1/2", "online": "true", "link_status": "UP",
+                     "line_speed_status": "SPEED_100M"},
+                ])
+            if "stage2_sequencer_live_poll" in cmd:
+                return json.dumps({"running": False, "state": "IDLE"})
+            if "stage2_live_release" in cmd:
+                return json.dumps({
+                    "stop": {"stopped_observed": True, "errors": []},
+                    "release": {"ports_released": True, "errors": []},
+                })
+            return "OK"
+
+        bridge.eval.side_effect = eval_live
+        return bridge
+
+    import json
+    import tempfile
+
+    scratch_dirs: list[Path] = []
+    real_tempdir = tempfile.TemporaryDirectory
+
+    class SpyTempDir(real_tempdir):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            db = Path(self.name) / "Result_Summary.db"
+            with sqlite3.connect(db) as con:
+                con.execute(
+                    "CREATE TABLE Rfc2544ThroughputPerFrameSizeResult ("
+                    "TrialNum INT, FrameSize INT, IntendedLoad REAL, OfferedLoad REAL, "
+                    "ThroughputRate REAL, ForwardingRate REAL, MbpsLineRate REAL, "
+                    "PercentLoss REAL, MinLatency REAL, AvgLatency REAL, MaxLatency REAL)"
+                )
+                con.execute(
+                    "INSERT INTO Rfc2544ThroughputPerFrameSizeResult VALUES "
+                    "(1, 64, 100.0, 100.0, 100.0, 297619.0, 200.0, 0.0, 11.2, 12.5, 14.0)"
+                )
+            scratch_dirs.append(Path(self.name))
+
+    runtime = Mock(lib_paths=(), environment=lambda _: {})
+    monkeypatch.setattr(runs, "discover_runtime", lambda: runtime)
+    monkeypatch.setattr(runs, "TclBridge", lambda *_a, **_kw: make_bridge())
+    monkeypatch.setattr(runs.tempfile, "TemporaryDirectory", SpyTempDir)
+
+    bench_params = {
+        "test_type": "throughput",
+        "ports": ["1/1", "1/2"],
+        "frame_sizes": [64],
+        "duration_sec": 3,
+        "trials": 1,
+        "direction": "bidirectional",
+        "threshold": {"metric": "throughput_pct", "comparison": "at_least", "value": 95},
+    }
+    res_on = runs.run("rfc2544", "10.0.0.10", bench_params, "live")
+    assert res_on["verdict"] == "PASS"
+    assert Path(res_on["raw_db"]).is_file() and Path(res_on["raw_db"]).name == "Result_Summary.db"
+    assert Path(res_on["csv"]).is_file() and Path(res_on["csv"]).name == "results.csv"
+    assert Path(res_on["result_chart"]).is_file()
+    csv_text = Path(res_on["csv"]).read_text(encoding="utf-8-sig")
+    assert "throughput_pct" in csv_text and "297619" in csv_text
+    doc_on = Document(res_on["docx"])
+    assert len(doc_on.inline_shapes) == 2
+    assert len(doc_on.tables[0].rows[9].cells[1].tables) == 1
+
+    # Opt-out switches: include_charts=False and save_raw_results=False
+    res_off = runs.run(
+        "rfc2544", "10.0.0.10", bench_params, "live",
+        include_charts=False, save_raw_results=False,
+    )
+    assert "raw_db" not in res_off
+    assert "csv" not in res_off
+    assert "result_chart" not in res_off
+    doc_off = Document(res_off["docx"])
+    assert len(doc_off.inline_shapes) == 1
+    assert len(doc_off.tables[0].rows[9].cells[1].tables) == 0
+
+
+@pytest.mark.anyio
+async def test_mcp_export_docx_include_charts_false_forwarded(monkeypatch, tmp_path):
+    fake_bundle = {
+        "action": "export_docx",
+        "state": "exported",
+        "docx": str(tmp_path / "reports" / "plain.docx"),
+        "case_count": 1,
+        "run_ids": ["20261201T131457Z-86cca119d3ff"],
+    }
+    mock_export = Mock(return_value=fake_bundle)
+    monkeypatch.setattr(runs, "export_docx_bundle", mock_export)
+
+    async with create_connected_server_and_client_session(server.mcp) as client:
+        resp = await client.call_tool("stc_api", {
+            "request": {
+                "action": "export_docx",
+                "cases": [{"run_id": "20261201T131457Z-86cca119d3ff"}],
+                "filename": "plain.docx",
+                "include_charts": False,
+            },
+        })
+        assert not resp.isError
+        assert mock_export.call_args.kwargs == {"include_charts": False}
+
 

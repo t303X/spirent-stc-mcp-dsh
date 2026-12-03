@@ -74,11 +74,21 @@ async def stc_methods() -> dict[str, Any]:
             "docx_report": {
                 "per_run_field": "docx",
                 "multi_case_tool": "stc_api(request={'action': 'export_docx', ...})",
+                "include_charts_default": True,
+                "save_raw_results_default": True,
             },
             "available_modes": _available_modes()}
 
 
-async def export(method, lab, params, mode, confirmed_by_user: bool = False):
+async def export(
+    method,
+    lab,
+    params,
+    mode,
+    confirmed_by_user: bool = False,
+    include_charts: bool = True,
+    save_raw_results: bool = True,
+):
     data = params.model_dump(mode="json", exclude_none=True)
     profile, _ = runs.resolve_lab_profile(lab, data["ports"], mode)
     if mode == "live" and not confirmed_by_user:
@@ -88,7 +98,17 @@ async def export(method, lab, params, mode, confirmed_by_user: bool = False):
             "wiring topology, test parameters, and pass criteria to the user. "
             f"Wiring summary: {json.dumps(wiring, ensure_ascii=False)}"
         )
-    return await asyncio.to_thread(runs.run, method, lab, data, mode)
+    if include_charts and save_raw_results:
+        return await asyncio.to_thread(runs.run, method, lab, data, mode)
+    return await asyncio.to_thread(
+        runs.run,
+        method,
+        lab,
+        data,
+        mode,
+        include_charts=include_charts,
+        save_raw_results=save_raw_results,
+    )
 
 
 @mcp.tool()
@@ -100,9 +120,19 @@ async def stc_rfc2544(
         StrictBool,
         Field(description="Must be true for mode='live' after user confirms wiring and criteria."),
     ] = False,
+    include_charts: Annotated[
+        StrictBool,
+        Field(description="Embed result table & chart PNG in testcase.docx (default true)."),
+    ] = True,
+    save_raw_results: Annotated[
+        StrictBool,
+        Field(description="Save raw .db (if any) and results.csv in live runs (default true)."),
+    ] = True,
 ) -> dict[str, Any]:
     """Run or export RFC 2544 for lab and port pair (custom stream: L2/VLAN or IPv4 only)."""
-    return await export("rfc2544", lab, params, mode, confirmed_by_user)
+    return await export(
+        "rfc2544", lab, params, mode, confirmed_by_user, include_charts, save_raw_results,
+    )
 
 
 @mcp.tool()
@@ -114,9 +144,19 @@ async def stc_rfc2889(
         StrictBool,
         Field(description="Must be true for mode='live' after user confirms wiring and criteria."),
     ] = False,
+    include_charts: Annotated[
+        StrictBool,
+        Field(description="Embed result table & chart PNG in testcase.docx (default true)."),
+    ] = True,
+    save_raw_results: Annotated[
+        StrictBool,
+        Field(description="Save raw .db (if any) and results.csv in live runs (default true)."),
+    ] = True,
 ) -> dict[str, Any]:
     """Run or export RFC 2889 for lab, test_type and ports in params."""
-    return await export("rfc2889", lab, params, mode, confirmed_by_user)
+    return await export(
+        "rfc2889", lab, params, mode, confirmed_by_user, include_charts, save_raw_results,
+    )
 
 
 @mcp.tool()
@@ -128,9 +168,19 @@ async def stc_traffic(
         StrictBool,
         Field(description="Must be true for mode='live' after user confirms wiring and criteria."),
     ] = False,
+    include_charts: Annotated[
+        StrictBool,
+        Field(description="Embed result table & chart PNG in testcase.docx (default true)."),
+    ] = True,
+    save_raw_results: Annotated[
+        StrictBool,
+        Field(description="Save results.csv in live runs (default true)."),
+    ] = True,
 ) -> dict[str, Any]:
     """Run or export fixed streams for lab; rx_ports lists receivers, omit TX-only from expect."""
-    return await export("traffic", lab, params, mode, confirmed_by_user)
+    return await export(
+        "traffic", lab, params, mode, confirmed_by_user, include_charts, save_raw_results,
+    )
 
 
 @mcp.tool()
@@ -142,9 +192,19 @@ async def stc_protocol(
         StrictBool,
         Field(description="Must be true for mode='live' after user confirms wiring and criteria."),
     ] = False,
+    include_charts: Annotated[
+        StrictBool,
+        Field(description="Embed result table & chart PNG in testcase.docx (default true)."),
+    ] = True,
+    save_raw_results: Annotated[
+        StrictBool,
+        Field(description="Save results.csv in live runs (default true)."),
+    ] = True,
 ) -> dict[str, Any]:
     """Run or export single/multi-port BGP, OSPFv2, or DHCPv4 emulation and optional streams."""
-    return await export("protocol", lab, params, mode, confirmed_by_user)
+    return await export(
+        "protocol", lab, params, mode, confirmed_by_user, include_charts, save_raw_results,
+    )
 
 
 @mcp.tool()
@@ -192,6 +252,14 @@ class Confirm(native_plan.StrictModel):
         description="True only after the user explicitly approves this exact plan_id; "
         "approval does not carry over to revised plans.",
     )
+    include_charts: StrictBool = Field(
+        default=True,
+        description="Embed result table & chart PNG in testcase.docx (default true).",
+    )
+    save_raw_results: StrictBool = Field(
+        default=True,
+        description="Save raw .db (if any) and results.csv in live runs (default true).",
+    )
 
 
 class DocxCaseItem(native_plan.StrictModel):
@@ -214,6 +282,10 @@ class ExportDocx(native_plan.StrictModel):
             description="Single output filename ending in .docx (saved under output/reports/).",
         ),
     ] = None
+    include_charts: StrictBool = Field(
+        default=True,
+        description="Embed result tables & chart PNGs in exported .docx (default true).",
+    )
 
     @native_plan.field_validator("filename")
     @classmethod
@@ -231,11 +303,19 @@ async def stc_api(
     if isinstance(request, Lookup):
         return native_plan.lookup(request.query, request.action == "describe")
     if isinstance(request, ExportDocx):
+        if request.include_charts:
+            return await asyncio.to_thread(
+                runs.export_docx_bundle,
+                [item.model_dump(exclude_none=True) for item in request.cases],
+                request.title,
+                request.filename,
+            )
         return await asyncio.to_thread(
             runs.export_docx_bundle,
             [item.model_dump(exclude_none=True) for item in request.cases],
             request.title,
             request.filename,
+            include_charts=False,
         )
     if isinstance(request, Preview):
         receipt = native_plan.preview(request.lab, request.plan, mode=request.mode)
@@ -250,7 +330,18 @@ async def stc_api(
         f"This plan ID has been consumed. {native_plan.CONFIRMATION_FAILURE_GUIDANCE}"
     )
     try:
-        result = await asyncio.to_thread(runs.run, "native", lab, params, mode)
+        if request.include_charts and request.save_raw_results:
+            result = await asyncio.to_thread(runs.run, "native", lab, params, mode)
+        else:
+            result = await asyncio.to_thread(
+                runs.run,
+                "native",
+                lab,
+                params,
+                mode,
+                include_charts=request.include_charts,
+                save_raw_results=request.save_raw_results,
+            )
     except Exception as error:
         raise RuntimeError(f"{error}\n{failure_guidance}") from error
     if result["state"] in {"error", "stopped"}:

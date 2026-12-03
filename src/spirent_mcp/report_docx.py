@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import math
 import os
 import re
 import tempfile
@@ -333,6 +334,397 @@ def render_topology_png(
     if len(arcs) > 6:
         legend += f"（全网格共 {len(raw_pairs)} 条路径）"
     draw.text((box_x0 + 14, height - 38), legend, fill=(71, 85, 105), font=font_small)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+_ERROR_TYPE_LABELS = {"0": "CRC", "1": "Undersize", "2": "Oversize"}
+
+_VERDICT_BADGE = {
+    "PASS": ((220, 252, 231), (21, 128, 61)),
+    "FAIL": ((254, 226, 226), (185, 28, 28)),
+    "OBSERVED": ((219, 234, 254), (29, 78, 216)),
+    "NOT_EVALUATED": ((241, 245, 249), (71, 85, 105)),
+}
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _fmt_metric_num(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return "-"
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(num):
+        return "-"
+    if num.is_integer():
+        return f"{int(num):,}"
+    if abs(num) >= 100:
+        return f"{num:,.2f}"
+    return f"{num:.3g}"
+
+
+def _draw_result_chart_bars(
+    draw: ImageDraw.ImageDraw,
+    *,
+    plot_box: tuple[int, int, int, int],
+    labels: list[str],
+    series: list[tuple[str, list[float], tuple[int, int, int]]],
+    unit: str,
+    y_max_override: float | None = None,
+    threshold_val: float | None = None,
+    threshold_label: str | None = None,
+    font_small: ImageFont.ImageFont,
+    font_bold: ImageFont.ImageFont,
+) -> None:
+    x0, y0, x1, y1 = plot_box
+    all_vals = [
+        max(0.0, v)
+        for _, vals, _ in series
+        for raw in vals
+        if (v := _finite_float(raw)) is not None
+    ]
+    t_num = _finite_float(threshold_val)
+    if t_num is not None and t_num >= 0:
+        all_vals.append(t_num)
+    raw_max = max(all_vals) if all_vals else 1.0
+    y_ov = _finite_float(y_max_override) or 0.0
+    y_max = max(y_ov, raw_max * 1.18, 1.0)
+
+    draw.rectangle([x0, y0, x1, y1], fill=(248, 250, 252), outline=(203, 213, 225), width=1)
+    for step in range(5):
+        frac = step / 4.0
+        gy = int(y1 - frac * (y1 - y0))
+        draw.line([(x0, gy), (x1, gy)], fill=(226, 232, 240), width=1)
+        tick_val = y_max * frac
+        tick_txt = _fmt_metric_num(int(round(tick_val)) if tick_val >= 10 else round(tick_val, 2))
+        tw = draw.textlength(tick_txt, font=font_small)
+        draw.text((x0 - tw - 8, gy - 8), tick_txt, fill=(100, 116, 139), font=font_small)
+
+    n_groups = max(len(labels), 1)
+    n_series = max(len(series), 1)
+    group_w = (x1 - x0 - 24) / n_groups
+    bar_w = max(12, min(48, int((group_w * 0.68) / n_series)))
+    gap = 4 if n_series > 1 else 0
+
+    for g_idx, label in enumerate(labels):
+        gx_center = int(x0 + 12 + group_w * (g_idx + 0.5))
+        total_w = n_series * bar_w + (n_series - 1) * gap
+        start_x = gx_center - total_w // 2
+        for s_idx, (_, vals, color) in enumerate(series):
+            raw_val = _finite_float(vals[g_idx]) if g_idx < len(vals) else 0.0
+            bar_val = max(0.0, raw_val) if raw_val is not None else 0.0
+            bx0 = start_x + s_idx * (bar_w + gap)
+            bx1 = bx0 + bar_w
+            bh = int((bar_val / y_max) * (y1 - y0 - 8))
+            by0 = max(y0 + 4, y1 - bh)
+            draw.rectangle([bx0, by0, bx1, y1], fill=color)
+            val_txt = _fmt_metric_num(raw_val)
+            vw = draw.textlength(val_txt, font=font_small)
+            draw.text(
+                (bx0 + (bar_w - vw) / 2, max(y0 + 2, by0 - 16)),
+                val_txt, fill=(15, 23, 42), font=font_small,
+            )
+        lbl = _fit_text(draw, label, font_small, max(int(group_w) - 6, 40))
+        lw = draw.textlength(lbl, font=font_small)
+        draw.text((gx_center - lw / 2, y1 + 8), lbl, fill=(51, 65, 85), font=font_small)
+
+    if t_num is not None and 0 <= t_num <= y_max:
+        ty = int(y1 - (t_num / y_max) * (y1 - y0 - 8))
+        _draw_dashed_line(draw, x0, ty, x1, ty, (220, 38, 38), width=2, dash=8, gap=5)
+        t_txt = threshold_label or f"门槛 {_fmt_metric_num(t_num)} {unit}".strip()
+        draw.text((x0 + 8, max(y0 + 2, ty - 16)), t_txt, fill=(185, 28, 28), font=font_small)
+
+    # Legend at top right of plot area: measure with font_bold to match rendering font.
+    lx = x1 - 10
+    for name, _, color in reversed(series):
+        nw = draw.textlength(name, font=font_bold)
+        lx -= nw + 28
+        draw.rectangle([lx, y0 - 22, lx + 12, y0 - 10], fill=color)
+        draw.text((lx + 16, y0 - 24), name, fill=(30, 41, 59), font=font_bold)
+
+
+def render_results_png(case_record: dict[str, Any]) -> bytes | None:
+    """Render measured live test rows & verdict into an embeddable PNG chart screenshot."""
+    rows = list(case_record.get("rows") or [])
+    if not rows:
+        return None
+
+    method = str(case_record.get("method") or "")
+    test_type = str(case_record.get("test_type") or "")
+    kind = str(case_record.get("kind") or "")
+    verdict = str(case_record.get("verdict") or "OBSERVED")
+    case_name = str(case_record.get("case_name") or "TestCenter 实测结果")
+    threshold = case_record.get("threshold")
+    expect = case_record.get("expect") or {}
+
+    width, height = 960, 500
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    font_title = _load_font(19)
+    font_bold = _load_font(14)
+    font_small = _load_font(12)
+
+    draw.rounded_rectangle(
+        [18, 14, width - 18, height - 14], radius=10,
+        fill=(255, 255, 255), outline=(203, 213, 225), width=2,
+    )
+    draw.rounded_rectangle(
+        [20, 16, width - 20, 58], radius=8,
+        corners=(True, True, False, False), fill=(30, 41, 59),
+    )
+    title_txt = _fit_text(draw, f"实测结果图表  |  {case_name}", font_title, width - 220)
+    draw.text((34, 24), title_txt, fill=(255, 255, 255), font=font_title)
+
+    badge_bg, badge_fg = _VERDICT_BADGE.get(verdict, ((241, 245, 249), (51, 65, 85)))
+    draw.rounded_rectangle([width - 170, 22, width - 32, 52], radius=6, fill=badge_bg)
+    vw = draw.textlength(verdict, font=font_bold)
+    draw.text((width - 101 - vw / 2, 28), verdict, fill=badge_fg, font=font_bold)
+
+    protocol_rows = [r for r in rows if r.get("row_type") == "protocol"]
+    stream_rows = [r for r in rows if r.get("row_type") == "stream"]
+    port_rows = [r for r in rows if r.get("row_type") == "port"]
+
+    footer_text = f"共 {len(rows)} 条实测记录"
+    if method == "protocol" and protocol_rows:
+        y_cur = 78
+        draw.text((36, y_cur), "协议会话状态与报文计数：", fill=(15, 23, 42), font=font_bold)
+        y_cur += 26
+        for prow in protocol_rows[:6]:
+            proto = str(prow.get("protocol", "")).upper()
+            port = str(prow.get("port", ""))
+            if proto == "BGP":
+                st = str(prow.get("router_state") or "UNKNOWN")
+                ok = st.upper() == "ESTABLISHED"
+                detail = (
+                    f"AS {prow.get('local_as', '')}->{prow.get('remote_as', '')} | "
+                    f"Open {prow.get('tx_open', 0)}/{prow.get('rx_open', 0)} | "
+                    f"KA {prow.get('tx_keepalive', 0)}/{prow.get('rx_keepalive', 0)}"
+                )
+            elif proto == "OSPF":
+                st = str(prow.get("adjacency_status") or prow.get("router_state") or "UNKNOWN")
+                ok = st.upper() == "FULL"
+                detail = (
+                    f"State {prow.get('router_state', '')} | "
+                    f"Hello TX/RX {prow.get('tx_hello', 0)}/{prow.get('rx_hello', 0)}"
+                )
+            else:
+                bound = int(prow.get("currently_bound", 0) or 0)
+                target = int(prow.get("num_sessions", 0) or 0)
+                st = f"{bound}/{target} BOUND"
+                ok = target > 0 and bound == target
+                detail = (
+                    f"Attempted {prow.get('total_attempted', 0)} | "
+                    f"Failed {prow.get('total_failed', 0)}"
+                )
+            c_bg = (220, 252, 231) if ok else (254, 226, 226)
+            c_fg = (21, 128, 61) if ok else (185, 28, 28)
+            draw.rounded_rectangle(
+                [36, y_cur, width - 36, y_cur + 36], radius=6,
+                fill=(248, 250, 252), outline=(203, 213, 225),
+            )
+            draw.text((50, y_cur + 9), f"{port}  {proto}", fill=(15, 23, 42), font=font_bold)
+            draw.rounded_rectangle([180, y_cur + 6, 330, y_cur + 30], radius=4, fill=c_bg)
+            draw.text(
+                (190, y_cur + 10), _fit_text(draw, st, font_small, 130),
+                fill=c_fg, font=font_bold,
+            )
+            draw.text(
+                (346, y_cur + 10), _fit_text(draw, detail, font_small, width - 400),
+                fill=(51, 65, 85), font=font_small,
+            )
+            y_cur += 44
+        if stream_rows and y_cur < 260:
+            labels = [
+                f"{r.get('tx_port', '?')}->{','.join(r.get('rx_ports') or []) or '丢弃'}"
+                for r in stream_rows[:6]
+            ]
+            tx_vals = [float(r.get("tx_frames", 0) or 0) for r in stream_rows[:6]]
+            rx_vals = [float(r.get("rx_frames", 0) or 0) for r in stream_rows[:6]]
+            _draw_result_chart_bars(
+                draw, plot_box=(110, y_cur + 28, width - 42, height - 66),
+                labels=labels,
+                series=[
+                    ("TX 发送帧", tx_vals, (37, 99, 235)),
+                    ("RX 接收帧", rx_vals, (22, 163, 74)),
+                ],
+                unit="frames", font_small=font_small, font_bold=font_bold,
+            )
+        footer_text = f"协议会话 {len(protocol_rows)} 条 | 伴随流 {len(stream_rows)} 条"
+
+    elif method == "traffic" or stream_rows or port_rows:
+        target_rows = stream_rows[:8] if stream_rows else port_rows[:8]
+        if stream_rows:
+            labels = [
+                f"{r.get('tx_port', '?')}->{','.join(r.get('rx_ports') or []) or '无收口'}"
+                for r in target_rows
+            ]
+            tx_vals = [float(r.get("tx_frames", 0) or 0) for r in target_rows]
+            rx_vals = [float(r.get("rx_frames", 0) or 0) for r in target_rows]
+            chart_title = "固定流收发帧数对比（TX vs RX）"
+        else:
+            labels = [str(r.get("port", "?")) for r in target_rows]
+            tx_vals = [float(r.get("tx_total_frames", 0) or 0) for r in target_rows]
+            rx_vals = [float(r.get("rx_sig_frames", 0) or 0) for r in target_rows]
+            chart_title = "端口收发统计（TX 总帧 vs RX 签名帧）"
+        draw.text((38, 72), chart_title, fill=(15, 23, 42), font=font_bold)
+        _draw_result_chart_bars(
+            draw, plot_box=(110, 108, width - 42, height - 76),
+            labels=labels,
+            series=[("TX 发送帧", tx_vals, (37, 99, 235)), ("RX 接收帧", rx_vals, (22, 163, 74))],
+            unit="frames", font_small=font_small, font_bold=font_bold,
+        )
+        silent_notes = [
+            f"静默口 {r['port']} RX签名={r.get('rx_sig_frames', 0)}"
+            for r in port_rows if expect.get(r.get("port")) == "silent"
+        ]
+        loss_notes = [
+            f"丢包 {r.get('frame_loss_pct', 0)}%"
+            for r in stream_rows[:2] if r.get("frame_loss_pct") is not None
+        ]
+        footer_text = " | ".join([*(loss_notes or []), *(silent_notes or [])]) or footer_text
+
+    elif kind == "errored_frames_filtering":
+        labels = [
+            f"{_ERROR_TYPE_LABELS.get(str(r.get('error_type', '')), r.get('error_type', '?'))}"
+            f" ({r.get('frame_size', '?')}B)"
+            for r in rows[:8]
+        ]
+        tx_vals = [float(r.get("tx_frames", 0) or 0) for r in rows[:8]]
+        rx_vals = [float(r.get("rx_frames", 0) or 0) for r in rows[:8]]
+        draw.text(
+            (38, 72), "错帧过滤实测（发送错帧 vs 接收漏过帧，理想 RX=0）",
+            fill=(15, 23, 42), font=font_bold,
+        )
+        _draw_result_chart_bars(
+            draw, plot_box=(110, 108, width - 42, height - 76),
+            labels=labels,
+            series=[("TX 错帧数", tx_vals, (234, 88, 12)), ("RX 漏过帧", rx_vals, (220, 38, 38))],
+            unit="frames", font_small=font_small, font_bold=font_bold,
+        )
+        footer_text = "全部错帧类型均已按发送与接收计数对比展示"
+
+    elif kind == "igmpv2_join_leave":
+        labels = [
+            f"{r.get('group_count', '?')}组@{_fmt_metric_num(r.get('load_pct'))}%"
+            for r in rows[:8]
+        ]
+        join_vals = [
+            float(r.get("max_join_latency_us", r.get("avg_join_latency_us", 0)) or 0)
+            for r in rows[:8]
+        ]
+        leave_vals = [
+            float(r.get("max_leave_latency_us", r.get("avg_leave_latency_us", 0)) or 0)
+            for r in rows[:8]
+        ]
+        draw.text((38, 72), "IGMPv2 入组 / 离组最大时延 (µs)", fill=(15, 23, 42), font=font_bold)
+        _draw_result_chart_bars(
+            draw, plot_box=(110, 108, width - 42, height - 76),
+            labels=labels,
+            series=[
+                ("入组时延 (µs)", join_vals, (37, 99, 235)),
+                ("离组时延 (µs)", leave_vals, (124, 58, 237)),
+            ],
+            unit="µs", font_small=font_small, font_bold=font_bold,
+        )
+        total_failed = sum(int(r.get("failed_joins", 0) or 0) for r in rows)
+        footer_text = f"失败入组 total failed_joins={total_failed}"
+
+    else:
+        metric_spec = {
+            "throughput": ("throughput_pct", "吞吐率 (%)", "%", 100.0),
+            "latency": ("max_latency_us", "最大转发时延 (µs)", "µs", None),
+            "frame_loss": ("frame_loss_pct", "丢包率 (%)", "%", 100.0),
+            "back_to_back": ("burst_frames", "无丢包突发帧数", "frames", None),
+            "forwarding": ("forwarding_fps", "转发速率 (fps)", "fps", None),
+            "max_forwarding": ("forwarding_fps", "转发速率 (fps)", "fps", None),
+            "addr_caching": ("address_count", "MAC 地址缓存容量 (条)", "条", None),
+            "addr_learning": ("learning_fps", "MAC 学习速率 (fps)", "fps", None),
+        }.get(test_type)
+        if kind == "broadcast_forwarding":
+            metric_spec = ("forwarding_fps", "广播转发速率 (fps)", "fps", None)
+        if metric_spec is not None:
+            key, title_label, unit, y_ov = metric_spec
+            sub_rows = rows[:10]
+            labels = []
+            for idx, r in enumerate(sub_rows):
+                fs = r.get("frame_size")
+                load = r.get("load_pct", r.get("offered_pct"))
+                if (
+                    fs is not None
+                    and load is not None
+                    and test_type in {"latency", "frame_loss", "max_forwarding"}
+                ):
+                    labels.append(f"{fs}B@{_fmt_metric_num(load)}%")
+                elif fs is not None:
+                    labels.append(f"{fs}B")
+                else:
+                    labels.append(f"#{idx + 1}")
+            vals = [float(r.get(key, 0) or 0) for r in sub_rows]
+            t_val = (
+                float(threshold["value"])
+                if threshold and threshold.get("metric") == key
+                else None
+            )
+            draw.text((38, 72), title_label, fill=(15, 23, 42), font=font_bold)
+            _draw_result_chart_bars(
+                draw, plot_box=(110, 108, width - 42, height - 76),
+                labels=labels,
+                series=[(title_label, vals, (29, 78, 216))],
+                unit=unit, y_max_override=y_ov, threshold_val=t_val,
+                font_small=font_small, font_bold=font_bold,
+            )
+            losses = [
+                v for r in sub_rows
+                if (v := _finite_float(r.get("frame_loss_pct"))) is not None
+            ]
+            lats = [
+                v for r in sub_rows
+                if (v := _finite_float(r.get("avg_latency_us"))) is not None
+            ]
+            parts = []
+            if losses:
+                loss_rng = f"{_fmt_metric_num(min(losses))}%~{_fmt_metric_num(max(losses))}%"
+                parts.append(f"丢包率范围 {loss_rng}")
+            if lats:
+                parts.append(f"平均时延 {_fmt_metric_num(sum(lats) / len(lats))} µs")
+            footer_text = " | ".join(parts) or footer_text
+        else:
+            y_cur = 82
+            draw.text((36, y_cur), "实测对象/原生结果明细：", fill=(15, 23, 42), font=font_bold)
+            y_cur += 28
+            for r in rows[:8]:
+                txt = ", ".join(f"{k}={v}" for k, v in r.items() if v is not None)
+                draw.rounded_rectangle(
+                    [36, y_cur, width - 36, y_cur + 34], radius=6,
+                    fill=(248, 250, 252), outline=(203, 213, 225),
+                )
+                draw.text(
+                    (48, y_cur + 9), _fit_text(draw, txt, font_small, width - 96),
+                    fill=(30, 41, 59), font=font_small,
+                )
+                y_cur += 42
+
+    draw.rectangle(
+        [32, height - 48, width - 32, height - 20],
+        fill=(248, 250, 252), outline=(226, 232, 240),
+    )
+    draw.text(
+        (44, height - 41), _fit_text(draw, footer_text, font_small, width - 88),
+        fill=(71, 85, 105), font=font_small,
+    )
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -705,6 +1097,10 @@ def _build_actual(result: dict[str, Any]) -> str:
     else:
         rows = result.get("rows") or []
         lines.append(f"实测数据条数：{len(rows)} 行；明细：{_summarize_rows(rows)}")
+        if result.get("csv"):
+            lines.append(f"CSV 实测明细：{result['csv']}")
+        if result.get("raw_db"):
+            lines.append(f"TestCenter 原始库：{result['raw_db']}")
         if result.get("verdict_details"):
             lines.append(f"判定明细：{result['verdict_details']}")
         lines.append(
@@ -714,6 +1110,158 @@ def _build_actual(result: dict[str, Any]) -> str:
     if result.get("error"):
         lines.append(f"错误信息：{result['error']}")
     return "\n".join(lines)
+
+
+def _set_table_borders(table) -> None:
+    tbl_pr = table._tbl.tblPr
+    borders = OxmlElement("w:tblBorders")
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = OxmlElement(f"w:{side}")
+        el.set(qn("w:val"), "single")
+        el.set(qn("w:sz"), "4")
+        el.set(qn("w:space"), "0")
+        el.set(qn("w:color"), "CBD5E1")
+        borders.append(el)
+    tbl_pr.append(borders)
+
+
+def _build_result_table_data(rec: dict[str, Any]) -> tuple[list[str], list[list[str]]] | None:
+    rows = list(rec.get("rows") or [])
+    if not rows:
+        return None
+    method = str(rec.get("method") or "")
+    test_type = str(rec.get("test_type") or "")
+    kind = str(rec.get("kind") or "")
+    protocol_rows = [r for r in rows if r.get("row_type") == "protocol"]
+    stream_rows = [r for r in rows if r.get("row_type") == "stream"]
+    port_rows = [r for r in rows if r.get("row_type") == "port"]
+
+    if method == "protocol" and protocol_rows:
+        headers = ["端口", "协议", "状态", "关键计数"]
+        body = []
+        for r in protocol_rows[:10]:
+            proto = str(r.get("protocol", "")).upper()
+            if proto == "BGP":
+                st = str(r.get("router_state") or "-")
+                cnt = f"Open {r.get('tx_open', 0)}/{r.get('rx_open', 0)}"
+            elif proto == "OSPF":
+                st = f"{r.get('router_state', '-')}/{r.get('adjacency_status', '-')}"
+                cnt = f"Hello {r.get('tx_hello', 0)}/{r.get('rx_hello', 0)}"
+            else:
+                st = f"{r.get('currently_bound', 0)}/{r.get('num_sessions', 0)}"
+                cnt = f"Failed {r.get('total_failed', 0)}"
+            body.append([str(r.get("port", "")), proto, st, cnt])
+        return headers, body
+
+    if method == "traffic" or stream_rows or port_rows:
+        if stream_rows:
+            headers = ["流名称", "路径", "TX 帧", "RX 帧", "丢包%", "均延(µs)"]
+            body = [
+                [
+                    str(r.get("name") or r.get("stream_id") or "-"),
+                    f"{r.get('tx_port', '?')}->{','.join(r.get('rx_ports') or []) or '[]'}",
+                    _fmt_metric_num(r.get("tx_frames")),
+                    _fmt_metric_num(r.get("rx_frames")),
+                    _fmt_metric_num(r.get("frame_loss_pct")),
+                    _fmt_metric_num(r.get("avg_latency_us")),
+                ]
+                for r in stream_rows[:10]
+            ]
+            return headers, body
+        headers = ["端口", "TX 总帧", "RX 签名帧", "RX 总帧"]
+        body = [
+            [
+                str(r.get("port", "")),
+                _fmt_metric_num(r.get("tx_total_frames")),
+                _fmt_metric_num(r.get("rx_sig_frames")),
+                _fmt_metric_num(r.get("rx_total_frames")),
+            ]
+            for r in port_rows[:10]
+        ]
+        return headers, body
+
+    if kind == "errored_frames_filtering":
+        headers = ["错帧类型", "帧长", "负载%", "TX 错帧", "RX 帧", "厂商判定"]
+        body = [
+            [
+                _ERROR_TYPE_LABELS.get(str(r.get("error_type", "")), str(r.get("error_type", "-"))),
+                _fmt_metric_num(r.get("frame_size")),
+                _fmt_metric_num(r.get("load_pct")),
+                _fmt_metric_num(r.get("tx_frames")),
+                _fmt_metric_num(r.get("rx_frames")),
+                str(r.get("vendor_passed", "-")),
+            ]
+            for r in rows[:10]
+        ]
+        return headers, body
+
+    if kind == "igmpv2_join_leave":
+        headers = ["组数", "帧长", "入组最大(µs)", "离组最大(µs)", "丢包%", "失败入组"]
+        body = [
+            [
+                _fmt_metric_num(r.get("group_count")),
+                _fmt_metric_num(r.get("frame_size")),
+                _fmt_metric_num(r.get("max_join_latency_us")),
+                _fmt_metric_num(r.get("max_leave_latency_us")),
+                _fmt_metric_num(r.get("frame_loss_pct")),
+                _fmt_metric_num(r.get("failed_joins")),
+            ]
+            for r in rows[:10]
+        ]
+        return headers, body
+
+    if method in {"rfc2544", "rfc2889"} or kind == "broadcast_forwarding":
+        primary_map = {
+            "throughput": ("throughput_pct", "吞吐%"),
+            "latency": ("max_latency_us", "最大时延(µs)"),
+            "frame_loss": ("frame_loss_pct", "丢包%"),
+            "back_to_back": ("burst_frames", "突发帧数"),
+            "forwarding": ("forwarding_fps", "转发(fps)"),
+            "max_forwarding": ("forwarding_fps", "转发(fps)"),
+            "addr_caching": ("address_count", "容量(条)"),
+            "addr_learning": ("learning_fps", "学习(fps)"),
+        }
+        pkey, plabel = (
+            ("forwarding_fps", "转发(fps)")
+            if kind == "broadcast_forwarding"
+            else primary_map.get(test_type, ("forwarding_fps", "关键指标"))
+        )
+        headers = ["帧长", "负载%", plabel, "TX/RX 帧", "丢包%", "均延(µs)"]
+        body = []
+        for r in rows[:12]:
+            load_val = r.get("load_pct", r.get("offered_pct", r.get("offered_load")))
+            tx = r.get("tx_frames")
+            rx = r.get("rx_frames")
+            txrx = (
+                f"{_fmt_metric_num(tx)}/{_fmt_metric_num(rx)}"
+                if tx is not None or rx is not None
+                else "-"
+            )
+            body.append([
+                _fmt_metric_num(r.get("frame_size")),
+                _fmt_metric_num(load_val),
+                _fmt_metric_num(r.get(pkey)),
+                txrx,
+                _fmt_metric_num(r.get("frame_loss_pct")),
+                _fmt_metric_num(r.get("avg_latency_us")),
+            ])
+        return headers, body
+
+    cols = list(dict.fromkeys(k for r in rows[:10] for k in r))[:5]
+    return cols, [[str(r.get(c, "")) for c in cols] for r in rows[:10]]
+
+
+def _append_nested_result_table(cell, headers: list[str], body: list[list[str]]) -> None:
+    tbl = cell.add_table(rows=len(body) + 1, cols=len(headers))
+    _set_table_borders(tbl)
+    for col_idx, h_txt in enumerate(headers):
+        c = tbl.rows[0].cells[col_idx]
+        _set_cell_shading(c, "E2E8F0")
+        _write_cell_lines(c, h_txt, bold=True)
+    for r_idx, row_vals in enumerate(body, 1):
+        for col_idx, val in enumerate(row_vals):
+            _write_cell_lines(tbl.rows[r_idx].cells[col_idx], val)
+    cell.add_paragraph("")
 
 
 def _set_cell_shading(cell, fill_hex: str) -> None:
@@ -784,6 +1332,12 @@ def build_case_record(
         "expected": _build_expected(method, params),
         "actual": _build_actual(result),
         "verdict": result.get("verdict", "NOT_EVALUATED"),
+        "method": method,
+        "test_type": params.get("test_type"),
+        "kind": params.get("kind"),
+        "threshold": params.get("threshold"),
+        "expect": params.get("expect"),
+        "rows": list(result.get("rows") or []),
     }
 
 
@@ -791,6 +1345,8 @@ def write_cases_docx(
     output_path: Path,
     case_records: list[dict[str, Any]],
     title: str | None = None,
+    *,
+    include_charts: bool = True,
 ) -> Path:
     """Render 1..N TestCenter cases into a Word .docx matching the course case-table template."""
     if not case_records:
@@ -878,6 +1434,23 @@ def write_cases_docx(
                     elif rec["verdict"] == "FAIL":
                         verdict_color = RGBColor(185, 28, 28)
                 _write_cell_lines(value_cell, values[row_idx] or "", color=verdict_color)
+                if row_idx == 9 and include_charts and rec.get("rows"):
+                    table_data = _build_result_table_data(rec)
+                    if table_data is not None:
+                        headers, body_rows = table_data
+                        _append_nested_result_table(value_cell, headers, body_rows)
+                    chart_bytes = render_results_png(rec)
+                    if chart_bytes:
+                        pic_p = value_cell.add_paragraph()
+                        pic_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        pic_p.paragraph_format.space_before = Pt(4)
+                        pic_p.paragraph_format.space_after = Pt(2)
+                        pic_p.add_run().add_picture(io.BytesIO(chart_bytes), width=Cm(11.0))
+                        cap_p = value_cell.add_paragraph()
+                        cap_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        cap_r = cap_p.add_run("实测结果图表（自动生成，含实测数值与判定门槛）")
+                        cap_r.font.size = Pt(9.0)
+                        cap_r.font.name = "微软雅黑"
 
         doc.add_paragraph("")
 

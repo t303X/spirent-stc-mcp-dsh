@@ -96,6 +96,8 @@ def test_real_stdio_surface_and_offline_guards():
                 assert tools[name]["properties"]["mode"]["enum"] == ["offline", "live"]
                 assert tools[name]["properties"]["mode"]["default"] == "offline"
                 assert "confirmed_by_user" in tools[name]["properties"]
+                assert tools[name]["properties"]["include_charts"]["default"] is True
+                assert tools[name]["properties"]["save_raw_results"]["default"] is True
             assert await call("stc_status") == {"active_in_this_service": []}
             assert await call("stc_panic") == {"mode": "offline", "runs": []}
             unknown = await client.call_tool("stc_stop", {"run_id": "not-a-run"})
