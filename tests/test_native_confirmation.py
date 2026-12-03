@@ -174,3 +174,21 @@ def test_native_confirm_raised_error_preserves_cause_and_stop_guidance(monkeypat
     assert "subsequent turn" in str(raised.value)
     with pytest.raises(ValueError, match="already used.*Stop immediately"):
         asyncio.run(server.stc_api(confirm))
+
+
+def test_native_plan_allows_primary_if_to_interface_and_rejects_noninterface():
+    plan = object_stack()
+    plan.steps.append(native_plan.Config(
+        op="config",
+        ref="device",
+        targets={"TopLevelIf": ["ip"], "PrimaryIf": ["ip"]},
+    ))
+    preview = native_plan.preview("offline-demo", plan)
+    assert preview["state"] == "awaiting_user_confirmation"
+
+    bad = object_stack()
+    bad.steps.append(native_plan.Config(
+        op="config", ref="device", targets={"PrimaryIf": ["port1"]},
+    ))
+    with pytest.raises(ValueError, match=r"port1 \(Port\) for device\.PrimaryIf"):
+        native_plan.preview("offline-demo", bad)

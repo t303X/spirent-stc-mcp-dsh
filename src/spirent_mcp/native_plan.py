@@ -344,6 +344,7 @@ def _relation_target_types() -> dict[str, frozenset[str]]:
         "StackedOnEndpoint": ifaces,
         "OptionallyStackedOnEndpoint": ifaces,
         "TopLevelIf": ifaces,
+        "PrimaryIf": ifaces,
     }
 
 

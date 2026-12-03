@@ -36,7 +36,7 @@ py -3.10 -m venv .venv
 | 查询、停止单次任务、停止本服务所有活动任务 | `stc_status`、`stc_stop`、`stc_panic` |
 | 查询原生 API、预览或确认原生计划/配方，以及多用例 `.docx` 汇总 | `stc_api`（`broadcast_forwarding`、`errored_frames_filtering`、`igmpv2_join_leave`、通用 `objects` 与 `export_docx`） |
 
-台架及允许使用的端口见 [labs.json](config/labs.json)。演示台架的端口角色由需求指定，每口的物理速率均未知。百分比折算为精确 bps 需要实际端口速率。离线会话通过 `sth::connect -offline 1` 建立；真机台架 `mode="live"` 需先向用户完整确认物理接线、参数与通过门槛后再传入 `confirmed_by_user=true`。每次成功运行在 `output/runs/<run_id>/` 保存请求参数、日志、原厂 XML、结果回执与课程模板 `testcase.docx`（含动态拓扑图）；多用例汇总报告保存于 `output/reports/`。普通广播验证逐口核对预期；需要 RFC 2889 广播转发速率、错帧过滤、IGMPv2 入离组或目录支持的原生对象/向导步骤时，助手先通过 `stc_api` 展示完整原生计划，确认后才生成配置。
+台架及允许使用的端口见 [labs.json](config/labs.json)（默认仅含离线演示台架 `offline-demo`）。同时也支持在 `mode="live"` 下由用户提供任意真机机箱 IP：先通过 `stc_labs(chassis="<ip>")` 只读盘点空闲端口与在用/连线端口（不预约端口），确认后直接以 `lab="<ip>"` 发起真机测试（强制 `break_locks=false`），并在连接后由服务现场读取 `LineSpeedStatus` 自动换算实际 `bps` 写入回执与 `testcase.docx`。演示台架的端口角色由需求指定，每口的物理速率均未知。百分比折算为精确 bps 需要实际端口速率。离线会话通过 `sth::connect -offline 1` 建立；真机台架 `mode="live"` 需先向用户完整确认物理接线、参数与通过门槛后再传入 `confirmed_by_user=true`。每次成功运行在 `output/runs/<run_id>/` 保存请求参数、日志、原厂 XML、结果回执与课程模板 `testcase.docx`（含动态拓扑图）；多用例汇总报告保存于 `output/reports/`。普通广播验证逐口核对预期；需要 RFC 2889 广播转发速率、错帧过滤、IGMPv2 入离组或目录支持的原生对象/向导步骤时，助手先通过 `stc_api` 展示完整原生计划，确认后才生成配置。
 
 `state=exported` 表示配置已被 TestCenter 接受。离线的 `rows` 为空，`verdict=NOT_EVALUATED`。核对字段、端口绑定和报文头可以发现配置错误；设备的吞吐、收发、丢包及通过条件留待仪表实测。
 
@@ -46,9 +46,9 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 ## 真机边界
 
-当前离线交付只验证配置是否被 TestCenter 接受：`state=exported`、`verdict=NOT_EVALUATED`、`rows` 为空、`traffic_sent=false`。端口预约与释放、实际发流、吞吐/时延/抖动/丢包、协议收敛与状态、以及停流确认，都必须在开放真机台架后另行验证；演示台架的每口物理速率未知，百分比折算和线速结论同样待实测。
+离线交付只验证配置是否被 TestCenter 接受：`state=exported`、`verdict=NOT_EVALUATED`、`rows` 为空、`traffic_sent=false`。真机模式下需先对机箱做只读盘点并由用户确认物理接线与门槛；端口速率由现场 `LineSpeedStatus` 实测换算（不再依赖静态写死速率）。
 
-真机项清单、通过标准与当前禁止事项见[真机测试清单](docs/real-device-checklist.md)。
+目前（2026-12-03）已在开放的 2 口真机链路（`10.132.238.189` Slot 1 `1/1`–`1/2` 接 `SW2`，`100M`）上实测通过 R1–R7、R10、R13 及 `#23` 原生对象；R8（`rfc2889`）、R9/R11（需 3–4 口接线）、R12（需协议对端）及 8 口错帧等其余项的进展与待测边界见[真机测试清单](docs/real-device-checklist.md)。
 
 ## 开发与核实
 

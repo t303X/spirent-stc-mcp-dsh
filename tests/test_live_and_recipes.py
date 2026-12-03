@@ -1106,3 +1106,272 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert out_cf["state"] == "stopped"
     assert "Failed to release" in out_cf["error"]
     assert out_cf["sanity"]["ports_released"] is False
+
+
+def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
+    """Regression: live generator_states / analyzer_states / rx_by_port keys must be '1/1', not '\"1/1\"'."""  # noqa: E501
+    from spirent_mcp.vendor_runtime import discover_runtime
+
+    runtime = discover_runtime()
+    cwd = tmp_path / "tcl"
+    cwd.mkdir()
+    env = runtime.environment(cwd)
+    env["STC_DEFER_PACKAGE_LOAD"] = "1"
+    bridge = TclBridge(str(runtime.tclsh), str(runtime.app), env=env, cwd=cwd, boot_timeout=30)
+    try:
+        bridge.start()
+        session_tcl = (runs.VENDOR / "session.tcl").read_text(encoding="utf-8")
+        traffic_tcl = (runs.VENDOR / "traffic.tcl").read_text(encoding="utf-8")
+        bridge.eval(session_tcl + "\n" + traffic_tcl, timeout_s=30, start_if_needed=False)
+        stub = r"""
+        namespace eval ::stc {
+            proc get {h attr} {
+                switch -- "$h:$attr" {
+                    "system1:-children-Sequencer" {return ""}
+                    "system1:-children-Project" {return "project1"}
+                    "project1:-children-Port" {return "port1"}
+                    "port1:-Location" {return "//10.0.0.1/1/1"}
+                    "port1:-children-Generator" {return "gen1"}
+                    "gen1:-State" {return "STOPPED"}
+                    "port1:-children-Analyzer" {return "ana1"}
+                    "ana1:-State" {return "STOPPED"}
+                    default {return ""}
+                }
+            }
+        }
+        set stop_out [stage2_live_stop]
+        set poll_out [stage2_traffic_live_poll {port1}]
+        stage2_json_obj [list stop $stop_out poll $poll_out]
+        """
+        parsed = json.loads(bridge.eval(stub, timeout_s=15, start_if_needed=False))
+        assert parsed["stop"]["generator_states"] == {"1/1": "STOPPED"}
+        assert parsed["stop"]["analyzer_states"] == {"1/1": "STOPPED"}
+        assert parsed["poll"]["generator_states"] == {"1/1": "STOPPED"}
+
+        # Sequencer -State WAIT must be treated as running and stopped by stage2_live_stop.
+        wait_stub = r"""
+        namespace eval ::stc {
+            variable seq_state "WAIT"
+            proc get {h attr} {
+                variable seq_state
+                switch -- "$h:$attr" {
+                    "system1:-children-Sequencer" {return "seq1"}
+                    "seq1:-State" {return $seq_state}
+                    "seq1:-TestState" {return "NONE"}
+                    "seq1:-CurrentCommand" {return "cmd1"}
+                    "system1:-children-Project" {return "project1"}
+                    "project1:-children-Port" {return ""}
+                    default {return ""}
+                }
+            }
+            proc perform {cmd args} {
+                variable seq_state
+                if {$cmd eq "SequencerStop"} {set seq_state "IDLE"}
+                return [dict create -State COMPLETED]
+            }
+        }
+        set poll_wait [stage2_sequencer_live_poll]
+        set stop_wait [stage2_live_stop]
+        set poll_idle [stage2_sequencer_live_poll]
+        stage2_json_obj [list poll_wait $poll_wait stop_wait $stop_wait poll_idle $poll_idle]
+        """
+        seq_res = json.loads(bridge.eval(wait_stub, timeout_s=15, start_if_needed=False))
+        assert seq_res["poll_wait"]["running"] is True
+        assert seq_res["poll_wait"]["state"] == "WAIT"
+        assert seq_res["stop_wait"]["stopped_observed"] is True
+        assert seq_res["stop_wait"]["sequencer_state"] == "IDLE"
+        assert seq_res["poll_idle"]["running"] is False
+
+        # Regression: 100% loss (rx_frames=0) must not be masked by DroppedFrameCount=0.
+        loss_stub = r"""
+        namespace eval ::stc {
+            proc get {h attr} {
+                switch -- "$h:$attr" {
+                    "port1:-Location" {return "//10.0.0.1/1/1"}
+                    "port2:-Location" {return "//10.0.0.1/1/2"}
+                    "port1:-children-Generator" {return ""}
+                    "port1:-children-Analyzer" {return ""}
+                    "port2:-children-Generator" {return ""}
+                    "port2:-children-Analyzer" {return ""}
+                    "port1:-children-StreamBlock" {return "sb1"}
+                    "port2:-children-StreamBlock" {return ""}
+                    "sb1:-Name" {return "StreamBlock 1"}
+                    "sb1:-ExpectedRx-targets" {return "port2"}
+                    "sb1:-children-TxStreamResults" {return "txr1"}
+                    "txr1:-FrameCount" {return "512"}
+                    "txr1:-ExpectedRxFrameCount" {return "512"}
+                    "sb1:-children-RxStreamSummaryResults" {return "rxr1"}
+                    "rxr1:-FrameCount" {return "0"}
+                    "rxr1:-DroppedFrameCount" {return "0"}
+                    "rxr1:-DroppedFramePercent" {return "0"}
+                    "rxr1:-summaryresultchild-Targets" {return ""}
+                    default {return ""}
+                }
+            }
+        }
+        namespace eval ::sth {
+            proc traffic_stats {args} {
+                set tx [list tx [list total_pkts 1024]]
+                set rx [list rx [list total_pkts 0]]
+                return [list [list status 1] [list port1 [list stream [list sb1 $tx $rx]]]]
+            }
+        }
+        stage2_traffic_live_collect {port1 port2}
+        """
+        rows = json.loads(bridge.eval(loss_stub, timeout_s=15, start_if_needed=False))
+        srow = [r for r in rows if r.get("row_type") == "stream"][0]
+        assert srow["tx_frames"] == 512
+        assert srow["rx_frames"] == 0
+        assert srow["frame_lost"] == 512.0
+        assert srow["frame_loss_pct"] == 100.0
+    finally:
+        bridge.close()
+
+
+def test_custom_chassis_resolution_probe_and_live_speed_detection(monkeypatch, tmp_path):
+    import asyncio
+
+    assert runs.parse_line_speed_bps("SPEED_100M") == 100_000_000
+    assert runs.parse_line_speed_bps("SPEED_1G") == 1_000_000_000
+    assert runs.parse_line_speed_bps("SPEED_2_5G") == 2_500_000_000
+    assert runs.parse_line_speed_bps("SPEED_10G") == 10_000_000_000
+    assert runs.parse_line_speed_bps("None") is None
+
+    profile, chassis = runs.resolve_lab_profile("10.132.238.189", ["1/1", "1/2"], mode="live")
+    assert chassis == "10.132.238.189"
+    assert profile["break_locks"] is False
+    assert profile["dynamic_chassis"] is True
+    assert profile["port_speed_bps"] == {"1/1": None, "1/2": None}
+
+    with pytest.raises(ValueError, match="requires mode='live'"):
+        runs.resolve_lab_profile("10.132.238.189", ["1/1"], mode="offline")
+    with pytest.raises(ValueError, match="Unknown lab"):
+        runs.resolve_lab_profile("nonexistent-lab", ["1/1"], mode="live")
+
+    async def exercise_server():
+        monkeypatch.setattr(
+            runs,
+            "probe_chassis",
+            lambda ip: {"chassis": [{"hostname": ip}], "available_ports": ["1/1", "1/2"]},
+        )
+        labs_res = await server.stc_labs(chassis="10.132.238.189")
+        assert labs_res["supports_custom_chassis_in_live"] is True
+        assert labs_res["chassis_inventory"]["available_ports"] == ["1/1", "1/2"]
+
+        with pytest.raises(ValueError, match="confirmed_by_user=True"):
+            await server.stc_rfc2544(
+                lab="10.132.238.189",
+                params=RFC2544(ports=["1/1", "1/2"], test_type="throughput"),
+                mode="live",
+                confirmed_by_user=False,
+            )
+
+        pv = await server.stc_api(server.Preview(
+            action="plan",
+            lab="10.132.238.189",
+            mode="live",
+            plan={
+                "kind": "broadcast_forwarding",
+                "ports": ["1/1", "1/2", "1/3"],
+                "frame_sizes": [128],
+                "duration_sec": 5,
+                "min_pct": 10,
+                "initial_pct": 50,
+                "max_pct": 90,
+            },
+        ))
+        assert pv["wiring"]["chassis"] == "10.132.238.189"
+        assert pv["wiring"]["ports"][0]["chassis_location"] == "10.132.238.189/1/1"
+
+    asyncio.run(exercise_server())
+
+    # Live link speed updates sanity.detected_port_speed_bps & wiring only when UP
+    bridge = Mock(spec=TclBridge)
+
+    def eval_speed(cmd: str, **_kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+            return "SaveAsXml COMPLETED"
+        if "stage2_live_attach_and_status" in cmd:
+            return json.dumps([
+                {"port": "1/1", "online": "true", "link_status": "UP",
+                 "line_speed_status": "SPEED_100M"},
+                {"port": "1/2", "online": "true", "link_status": "ERROR",
+                 "line_speed_status": "SPEED_10M"},
+            ])
+        if "stage2_traffic_live_collect" in cmd:
+            return json.dumps([
+                {"row_type": "port", "port": "1/1", "tx_total_frames": 10, "rx_sig_frames": 0},
+                {"row_type": "port", "port": "1/2", "tx_total_frames": 0, "rx_sig_frames": 10},
+            ])
+        if "stage2_live_release" in cmd:
+            return json.dumps({
+                "stop": {"stopped_observed": True, "errors": []},
+                "release": {"ports_released": True, "errors": []},
+            })
+        return "OK"
+
+    bridge.eval.side_effect = eval_speed
+    _live_mock_runtime(monkeypatch, tmp_path / "spd", bridge)
+    monkeypatch.setattr(runs, "check_traffic_export", lambda _p, _q: ["1/1 -> 1/2"])
+    monkeypatch.setattr(runs, "traffic_verified_scope", lambda _q: ["ports"])
+    monkeypatch.setattr(runs, "LIVE_POLL_SECONDS", 0.01)
+    res = runs.run("traffic", "10.132.238.189", {
+        "ports": ["1/1", "1/2"],
+        "duration_sec": 0.02,
+        "streams": [{
+            "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_pps": 10,
+            "mac_src": "00:10:94:00:01:01", "mac_dst": "00:10:94:00:02:01",
+        }],
+        "expect": {"1/2": "receive"},
+    }, "live")
+    assert res["state"] == "completed"
+    assert res["sanity"]["detected_port_speed_bps"] == {"1/1": 100_000_000, "1/2": None}
+    wiring_ports = {p["port"]: p["port_speed_bps"] for p in res["sanity"]["wiring"]["ports"]}
+    assert wiring_ports == {"1/1": 100_000_000, "1/2": None}
+
+
+def test_python_sqlite_live_results_reader_preserves_reals_and_nulls(tmp_path):
+    import sqlite3
+
+    from spirent_mcp import live_results
+
+    db = tmp_path / "Result_Summary.db"
+    with sqlite3.connect(db) as con:
+        con.execute(
+            "CREATE TABLE Rfc2544ThroughputPerFrameSizeResult ("
+            "TrialNum INT, FrameSize INT, IntendedLoad REAL, OfferedLoad REAL, "
+            "ThroughputRate REAL, ForwardingRate REAL, MbpsLineRate REAL, "
+            "PercentLoss REAL, MinLatency REAL, AvgLatency REAL, MaxLatency REAL)"
+        )
+        con.execute(
+            "INSERT INTO Rfc2544ThroughputPerFrameSizeResult VALUES "
+            "(1, 64, 100.0, 100.0, 100.0, 297619.04, 200.0, 0.0, 16.67, 17.05, NULL)"
+        )
+        con.execute(
+            "CREATE TABLE Rfc2889BroadcastFrameForwardingPerFrameSizeResult ("
+            "IterationNum INT, FrameSize INT, OfferedPCTLoad REAL, ForwardingRate REAL, "
+            "Throughput REAL, TxFrameCount INT, RxFrameCount INT, Result TEXT)"
+        )
+        con.execute(
+            "INSERT INTO Rfc2889BroadcastFrameForwardingPerFrameSizeResult VALUES "
+            "(1, 128, 50.0, 148809.5, 100.0, 5000, 5000, 'PASSED')"
+        )
+    assert live_results.find_summary_db(tmp_path) == db
+    bench = live_results.collect_bench_rows(db, "rfc2544", {"test_type": "throughput"})
+    assert bench == [{
+        "trial": 1,
+        "frame_size": 64,
+        "intended_load": 100,
+        "offered_load": 100,
+        "throughput_pct": 100,
+        "throughput_fps": 297619.04,
+        "throughput_mbps": 200,
+        "frame_loss_pct": 0,
+        "min_latency_us": 16.67,
+        "avg_latency_us": 17.05,
+    }]
+    nat = live_results.collect_native_rows(db, {"kind": "broadcast_forwarding"})
+    assert nat[0]["forwarding_fps"] == 148809.5
+    assert nat[0]["vendor_result"] == "PASSED"

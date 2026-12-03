@@ -18,9 +18,9 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 
 即使用户说“先导出”，也按所选方法用日常中文一次问齐决定配置结构的缺项，最多三问，得到回答后再调用。吞吐类合并问：① 端口及单向或双向；② 学习模式（`none`/`l2`/`l3`）及所需 IPv4、VLAN、MAC；③ 是否附加合格门槛或自定义帧长（可选）。**RFC 2889 `forwarding`/`max_forwarding` 没有学习模式参数，不要问 `learning`，也不要承诺关闭厂商默认的二层学习；用户明确要求不学习时先说明该工具无法关闭并询问是否接受默认。** 其他测试把端口及收发/监听角色、学习模式或协议/流字段及地址、固定速率或线速依据、MAC 学习范围、DSCP 或 802.1p 优先级及字段归并提问。可用服务默认值的帧长、时长、搜索方式直接采用并在回复中列明，不单独问。离线信息齐全时，**首次调用配置工具就必须一次传齐用户给出的全部参数**（帧长、时长、方向、学习模式、VLAN/PCP、MAC/IP、搜索范围等），严禁先传极简残缺参数生成默认废导出再补齐重导；全文（含调用工具前的过渡说明）统一使用中文。真机必须先确认接线与方案；用户只要预览时展示方案并等确认；用户取消、未作答或需求超出台架/工具能力时停止执行。关键值不猜，不拆分导出，不以简化配置或替代预览交差。用 stc_labs 查未知的台架和端口，普通查询保留 check_runtime=false；方法字段有疑问才用 stc_methods。选型顺序：厂商 RFC → HLTAPI → 确认后的原生计划。
 
-## 真机执行前置确认（仅当所选台架 `mode="live"` 时适用）
+## 真机执行前置确认（仅当所选台架 `mode="live"` 或用户显式提供真机机箱 IP 时适用）
 
-用 `stc_labs` 检查台架的 `mode`：未配置 `live` 台架时严禁尝试真机执行或猜测机箱地址。当台架为 `mode="live"` 且用户要求真机测试时，缺项问齐后**严禁直接调用 `mode="live"` 执行测试**（`stc_api` 的 `action="plan", mode="live"` 为不发流的方案预览，可提前生成 `plan_id` 与 `wiring` 以便同轮一起确认），必须先向用户展示三项内容并等待明确确认：
+用 `stc_labs` 检查台架的 `mode`：未配置 `live` 台架且用户未提供真机机箱 IP 时，严禁尝试真机执行或猜测机箱地址。若用户直接提供了真机机箱 IP，先调用 `stc_labs(chassis="<ip>")` 做只读端口盘点（不预约端口），仅从空闲端口 `available_ports` 中选用，严禁擅自使用已被占用或对端活跃（`in_use_or_connected_ports`）的端口，并在 `mode="live"` 下把 `lab` 直接填为该机箱 IP（连接后由服务现场读取 `LineSpeedStatus` 并写入 `sanity.detected_port_speed_bps`）。当处于真机 `mode="live"` 且用户要求真机测试时，缺项问齐后**严禁直接调用 `mode="live"` 执行测试**（`stc_api` 的 `action="plan", mode="live"` 为不发流的方案预览，可提前生成 `plan_id` 与 `wiring` 以便同轮一起确认），必须先向用户展示三项内容并等待明确确认：
 1. **物理接线拓扑**：逐口列出仪表口（`1/1`, `1/2`, ...）、角色（TX/RX/Monitor/Protocol/IGMPv2 Host/Silent）、台架速率/介质及与 DUT 的连线建议；
 2. **测试用例参数**：方法、帧长、负载/速率、时长（真机固定流必有 `duration_sec`）及实际采用的服务默认值；
 3. **通过条件（Pass Criteria）**：`threshold` / `expect` / `max_loss_pct` 或协议建链判定（`stc_traffic` 的 `expect`/`max_loss_pct` 以及 `stc_protocol` 默认的 `require_protocol_up=true` 本身即为 `PASS`/`FAIL` 门槛；协议仅观测须显式设 `require_protocol_up=false`），未提供任何门槛时才明示“只输出实测观测值（`OBSERVED`），不作 PASS/FAIL 判定”。

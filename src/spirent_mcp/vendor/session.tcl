@@ -161,7 +161,7 @@ proc stage2_live_stop {} {
     set seqState "IDLE"
     if {[llength $seq] == 1} {
         catch {set seqState [stc::get $seq -State]}
-        if {$seqState eq "RUNNING"} {
+        if {$seqState in {RUNNING WAIT}} {
             if {[catch {stc::perform SequencerStop} err]} {
                 lappend errors [stage2_json_str "SequencerStop: $err"]
             }
@@ -215,7 +215,7 @@ proc stage2_live_stop {} {
     # Observe states up to 2s after issuing stop commands.
     for {set attempt 0} {$attempt < 10} {incr attempt} {
         if {[llength $seq] == 1} {catch {set seqState [stc::get $seq -State]}}
-        set allStopped [expr {$seqState ne "RUNNING"}]
+        set allStopped [expr {$seqState ni {RUNNING WAIT}}]
         foreach p $ports {
             set gen [stc::get $p -children-Generator]
             if {$gen ne ""} {
@@ -236,13 +236,13 @@ proc stage2_live_stop {} {
         if {$gen ne ""} {
             set gs ""
             catch {set gs [stc::get $gen -State]}
-            lappend genItems [stage2_json_str $loc] [stage2_json_str $gs]
+            lappend genItems $loc [stage2_json_str $gs]
         }
         set ana [stc::get $p -children-Analyzer]
         if {$ana ne ""} {
             set as ""
             catch {set as [stc::get $ana -State]}
-            lappend anaItems [stage2_json_str $loc] [stage2_json_str $as]
+            lappend anaItems $loc [stage2_json_str $as]
         }
     }
     return [stage2_json_obj [list \
@@ -293,21 +293,22 @@ proc stage2_sequencer_live_poll {} {
     set testState [stc::get $seq -TestState]
     set currentCmd ""
     catch {set currentCmd [stc::get $seq -CurrentCommand]}
-    if {[string match -nocase "*FAILED*" $testState]} {
+    if {[string match -nocase "*FAILED*" $testState] || $state eq "PAUSE"} {
         set stoppedCmd ""
         set stoppedReason ""
         set stopName ""
         catch {set stoppedCmd [stc::get $seq -StoppedCommand]}
+        if {$stoppedCmd eq ""} {catch {set stoppedCmd [stc::get $seq -PausedCommand]}}
         if {$stoppedCmd ne ""} {
             catch {set stopName [stc::get $stoppedCmd -Name]}
             if {[catch {set stoppedReason [stc::get $stoppedCmd -StoppedReason]}] || $stoppedReason eq ""} {
                 catch {set stoppedReason [stc::get $stoppedCmd -Status]}
             }
         }
-        error "Sequencer FAILED ($testState) at \"$stopName\" ($stoppedCmd): $stoppedReason"
+        error "Sequencer halted ($state / $testState) at \"$stopName\" ($stoppedCmd): $stoppedReason"
     }
     return [stage2_json_obj [list \
-        running [stage2_json_bool [expr {$state eq "RUNNING"}]] \
+        running [stage2_json_bool [expr {$state in {RUNNING WAIT}}]] \
         state [stage2_json_str $state] \
         test_state [stage2_json_str $testState] \
         current_command [stage2_json_str $currentCmd] \
@@ -325,12 +326,12 @@ proc stage2_sqlite_query {dbFile query colMap} {
                 if {[info exists row($col)]} {
                     set v $row($col)
                     if {$kind eq "num"} {
-                        lappend kv [stage2_json_str $outKey] [stage2_json_num $v]
+                        lappend kv $outKey [stage2_json_num $v]
                     } elseif {$kind eq "bool"} {
                         set b [expr {$v eq "1" || [string equal -nocase $v "TRUE"] || [string equal -nocase $v "PASSED"]}]
-                        lappend kv [stage2_json_str $outKey] [stage2_json_bool $b]
+                        lappend kv $outKey [stage2_json_bool $b]
                     } else {
-                        lappend kv [stage2_json_str $outKey] [stage2_json_str $v]
+                        lappend kv $outKey [stage2_json_str $v]
                     }
                 }
             }
@@ -363,5 +364,87 @@ proc stage2_emergency_release {chassis locations {revoke_owner 1}} {
     return [stage2_json_obj [list \
         ports_released [stage2_json_bool $released] \
         errors [stage2_json_arr $errors] \
+    ]]
+}
+
+proc stage2_probe_chassis {chassis} {
+    package require -exact SpirentTestCenter 5.18
+    stc::perform ChassisConnect -Hostname $chassis -TimeoutInSec 15
+    set chassisInfo {}
+    set modules {}
+    set ports {}
+    try {
+        set pcm [lindex [stc::get system1 -children-PhysicalChassisManager] 0]
+        foreach ch [stc::get $pcm -children-PhysicalChassis] {
+            set chHost ""; set chModel ""; set chSerial ""; set chFw ""; set chSlots ""; set chStatus ""
+            catch {set chHost [stc::get $ch -Hostname]}
+            catch {set chModel [stc::get $ch -Model]}
+            catch {set chSerial [stc::get $ch -SerialNum]}
+            catch {set chFw [stc::get $ch -FirmwareVersion]}
+            catch {set chSlots [stc::get $ch -SlotCount]}
+            catch {set chStatus [stc::get $ch -Status]}
+            lappend chassisInfo [stage2_json_obj [list \
+                hostname [stage2_json_str $chHost] \
+                model [stage2_json_str $chModel] \
+                serial [stage2_json_str $chSerial] \
+                firmware [stage2_json_str $chFw] \
+                slot_count [stage2_json_str $chSlots] \
+                status [stage2_json_str $chStatus] \
+            ]]
+            foreach mod [stc::get $ch -children-PhysicalTestModule] {
+                set mIdx ""; set mModel ""; set mDesc ""; set mPorts ""; set mLicSpeeds ""; set mStatus ""
+                catch {set mIdx [stc::get $mod -Index]}
+                catch {set mModel [stc::get $mod -Model]}
+                catch {set mDesc [stc::get $mod -Description]}
+                catch {set mPorts [stc::get $mod -PortCount]}
+                catch {set mLicSpeeds [stc::get $mod -LicensedSpeeds]}
+                catch {set mStatus [stc::get $mod -Status]}
+                lappend modules [stage2_json_obj [list \
+                    slot [stage2_json_str $mIdx] \
+                    model [stage2_json_str $mModel] \
+                    description [stage2_json_str $mDesc] \
+                    port_count [stage2_json_str $mPorts] \
+                    licensed_speeds [stage2_json_str $mLicSpeeds] \
+                    status [stage2_json_str $mStatus] \
+                ]]
+                foreach pg [stc::get $mod -children-PhysicalPortGroup] {
+                    set pgOwnState ""; set pgResBy ""; set pgOwnUser ""; set pgOwnHost ""; set pgStatus ""
+                    catch {set pgOwnState [stc::get $pg -OwnershipState]}
+                    catch {set pgResBy [stc::get $pg -ReservedByUser]}
+                    catch {set pgOwnUser [stc::get $pg -OwnerUserId]}
+                    catch {set pgOwnHost [stc::get $pg -OwnerHostname]}
+                    catch {set pgStatus [stc::get $pg -Status]}
+                    foreach pp [stc::get $pg -children-PhysicalPort] {
+                        set pIdx ""; set loc ""; set pPeerCh ""; set pPeerPt ""; set pPeerAlive ""
+                        catch {set pIdx [stc::get $pp -Index]}
+                        catch {set loc [stc::get $pp -Location]}
+                        catch {set pPeerCh [stc::get $pp -PeerChassisId]}
+                        catch {set pPeerPt [stc::get $pp -PeerPortId]}
+                        catch {set pPeerAlive [stc::get $pp -PeerIsAlive]}
+                        set portId "$mIdx/$pIdx"
+                        lappend ports [stage2_json_obj [list \
+                            port [stage2_json_str $portId] \
+                            slot [stage2_json_str $mIdx] \
+                            location [stage2_json_str $loc] \
+                            pg_status [stage2_json_str $pgStatus] \
+                            ownership_state [stage2_json_str $pgOwnState] \
+                            reserved_by_user [stage2_json_str $pgResBy] \
+                            owner_user [stage2_json_str $pgOwnUser] \
+                            owner_host [stage2_json_str $pgOwnHost] \
+                            peer_chassis [stage2_json_str $pPeerCh] \
+                            peer_port [stage2_json_str $pPeerPt] \
+                            peer_alive [stage2_json_str $pPeerAlive] \
+                        ]]
+                    }
+                }
+            }
+        }
+    } finally {
+        catch {stc::perform ChassisDisconnect -Hostname $chassis}
+    }
+    return [stage2_json_obj [list \
+        chassis [stage2_json_arr $chassisInfo] \
+        modules [stage2_json_arr $modules] \
+        ports [stage2_json_arr $ports] \
     ]]
 }

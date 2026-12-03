@@ -1,6 +1,7 @@
 """One offline vendor session per export. Each run owns its Tcl process and files."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -15,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from . import benchmark_xml
+from . import benchmark_xml, live_results
 from .bridge.tcl_bridge import TclBridge
 from .core.errors import MCPError
 from .core.safety import allowlisted, validate_chassis
@@ -39,28 +40,146 @@ LIVE_POLL_SECONDS = 1.0
 LIVE_PROTOCOL_TIMEOUT_SECONDS = 30.0
 
 
+_SPEED_RE = re.compile(r"SPEED_(\d+(?:[._]\d+)?)\s*(K|M|G)", re.IGNORECASE)
+_PORT_RE = re.compile(r"^[1-9][0-9]*/[1-9][0-9]*$")
+_SPEED_MULTIPLIERS = {"K": 1_000, "M": 1_000_000, "G": 1_000_000_000}
+
+
+def parse_line_speed_bps(status: str | None) -> int | None:
+    """Convert a TestCenter LineSpeedStatus string (e.g. SPEED_100M) into bps."""
+    if not isinstance(status, str):
+        return None
+    match = _SPEED_RE.search(status.strip())
+    if not match:
+        return None
+    number = float(match.group(1).replace("_", "."))
+    unit = match.group(2).upper()
+    return int(round(number * _SPEED_MULTIPLIERS[unit]))
+
+
+def _is_custom_chassis(lab: str) -> bool:
+    target = lab.strip() if isinstance(lab, str) else ""
+    if not target:
+        return False
+    try:
+        ipaddress.ip_address(target)
+        return True
+    except ValueError:
+        return "." in target and not target.startswith(".") and not target.endswith(".")
+
+
 def labs() -> dict:
     return json.loads((ROOT / "config" / "labs.json").read_text(encoding="utf-8"))
+
+
+def resolve_lab_profile(
+    lab: str, ports: list[str], mode: str = "offline",
+) -> tuple[dict, str]:
+    """Resolve either a configured lab profile or a live user-supplied chassis IP."""
+    profile = labs().get(lab)
+    if profile:
+        if profile.get("mode", "offline") != mode:
+            raise ValueError(
+                f"Lab {lab!r} is configured for mode={profile.get('mode')!r}, not {mode!r}."
+            )
+        if not ports or len(set(ports)) != len(ports) or not profile["ports"]:
+            raise ValueError("Supply distinct ports from the lab profile.")
+        allowlisted(ports, profile["ports"])
+        return deepcopy(profile), validate_chassis(profile["chassis"])
+
+    if mode == "live" and _is_custom_chassis(lab):
+        chassis = validate_chassis(lab)
+        if not ports or len(set(ports)) != len(ports):
+            raise ValueError("Supply distinct ports for live chassis execution.")
+        bad = [port for port in ports if not _PORT_RE.fullmatch(port)]
+        if bad:
+            raise ValueError(f"Invalid port identifiers: {bad}")
+        dynamic = {
+            "description": f"Dynamic live chassis {chassis} (port speed measured on attach).",
+            "chassis": chassis,
+            "ports": list(ports),
+            "port_speed_bps": dict.fromkeys(ports),
+            "mode": "live",
+            "break_locks": False,
+            "dynamic_chassis": True,
+        }
+        return dynamic, chassis
+
+    if _is_custom_chassis(lab) and mode != "live":
+        raise ValueError(
+            f"Lab {lab!r} is a custom chassis target and requires mode='live'."
+        )
+    raise ValueError(
+        f"Unknown lab {lab!r}. See stc_labs, or supply a chassis IP with mode='live'."
+    )
 
 
 def _validate_lab_profile(
     lab: str, ports: list[str], mode: str = "offline",
 ) -> tuple[dict, str]:
-    profile = labs().get(lab)
-    if not profile:
-        raise ValueError(f"Unknown lab {lab!r}. See stc_labs.")
-    if profile.get("mode", "offline") != mode:
-        raise ValueError(
-            f"Lab {lab!r} is configured for mode={profile.get('mode')!r}, not {mode!r}."
-        )
-    if not ports or len(set(ports)) != len(ports) or not profile["ports"]:
-        raise ValueError("Supply distinct ports from the lab profile.")
-    allowlisted(ports, profile["ports"])
-    return profile, validate_chassis(profile["chassis"])
+    return resolve_lab_profile(lab, ports, mode)
 
 
 def validate_lab(lab: str, ports: list[str], mode: str = "offline") -> str:
-    return _validate_lab_profile(lab, ports, mode)[1]
+    return resolve_lab_profile(lab, ports, mode)[1]
+
+
+def probe_chassis(chassis: str) -> dict:
+    """Read-only chassis & port ownership inventory via ChassisConnect (never reserves ports)."""
+    target = validate_chassis(chassis)
+    runtime = discover_runtime()
+    with tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="tc-probe-") as tmp:
+        cwd = Path(tmp)
+        env = runtime.environment(cwd)
+        env["STC_DEFER_PACKAGE_LOAD"] = "1"
+        bridge = TclBridge(
+            str(runtime.tclsh), str(runtime.app), env=env, cwd=cwd, boot_timeout=30,
+        )
+        try:
+            bridge.start()
+            script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
+            script.append(f"source {literal((VENDOR / 'session.tcl').as_posix())}")
+            script.append(f"stage2_probe_chassis {literal(target)}")
+            raw = bridge.eval("\n".join(script), timeout_s=45, start_if_needed=False)
+        finally:
+            bridge.close()
+
+    data = json.loads(raw)
+    ports = data.get("ports") or []
+    available_ports: list[str] = []
+    in_use_or_connected: list[dict] = []
+    for item in ports:
+        is_avail = (
+            item.get("pg_status") == "MODULE_STATUS_UP"
+            and item.get("ownership_state") == "OWNERSHIP_STATE_AVAILABLE"
+            and item.get("reserved_by_user") != "true"
+            and item.get("peer_alive") != "true"
+        )
+        item["available_for_live"] = is_avail
+        if is_avail:
+            available_ports.append(item["port"])
+        elif item.get("ownership_state") != "OWNERSHIP_STATE_AVAILABLE" or item.get("peer_alive") == "true":  # noqa: E501
+            in_use_or_connected.append({
+                "port": item.get("port"),
+                "ownership_state": item.get("ownership_state"),
+                "owner_user": item.get("owner_user") or "",
+                "owner_host": item.get("owner_host") or "",
+                "peer_chassis": item.get("peer_chassis") or "",
+                "peer_port": item.get("peer_port") or "",
+                "peer_alive": item.get("peer_alive"),
+            })
+    return {
+        "chassis": data.get("chassis") or [],
+        "modules": data.get("modules") or [],
+        "ports": ports,
+        "available_ports": available_ports,
+        "in_use_or_connected_ports": in_use_or_connected,
+        "note": (
+            "Read-only inventory via ChassisConnect (no ports were reserved). "
+            "Pass lab='<chassis_ip>' with mode='live' and only select from available_ports "
+            "unless the user explicitly confirms otherwise."
+        ),
+    }
 
 
 def save_json(path: Path, data: dict) -> None:
@@ -391,8 +510,33 @@ def _poll_sequencer_until_done(job: Job, bridge: TclBridge) -> None:
         _wait_poll_slice(job, LIVE_POLL_SECONDS)
 
 
+def _apply_detected_port_speeds(
+    profile: dict | None, method: str, params: dict, sanity: dict,
+) -> None:
+    """Populate detected bps on UP live links and refresh wiring/profile speeds."""
+    links = sanity.get("port_links") or []
+    detected: dict[str, int | None] = {}
+    for link in links:
+        port = link.get("port")
+        if not port:
+            continue
+        link_up = str(link.get("link_status", "")).strip().upper() == "UP"
+        bps = parse_line_speed_bps(link.get("line_speed_status")) if link_up else None
+        link["port_speed_bps"] = bps
+        detected[port] = bps
+    sanity["detected_port_speed_bps"] = detected
+    if profile is not None:
+        speeds = dict(profile.get("port_speed_bps") or {})
+        for port, bps in detected.items():
+            if bps is not None:
+                speeds[port] = bps
+        profile["port_speed_bps"] = speeds
+        sanity["wiring"] = build_wiring_summary(profile, method, params)
+
+
 def _run_live_execution(
     bridge: TclBridge, job: Job, method: str, params: dict, sanity: dict, log: Path,
+    profile: dict | None = None, cwd: Path | None = None,
 ) -> list[dict]:
     """Attach live ports, execute the configured test, poll until done/cancelled, and read rows."""
     links_json = bridge.eval(
@@ -400,6 +544,7 @@ def _run_live_execution(
         timeout_s=60, start_if_needed=False,
     )
     sanity["port_links"] = json.loads(links_json)
+    _apply_detected_port_speeds(profile, method, params, sanity)
 
     if method in {"rfc2544", "rfc2889"}:
         bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
@@ -407,6 +552,9 @@ def _run_live_execution(
         _poll_sequencer_until_done(job, bridge)
         if job.cancelled:
             return []
+        db_path = live_results.find_summary_db(cwd)
+        if db_path is not None:
+            return live_results.collect_bench_rows(db_path, method, params)
         rows_json = bridge.eval(
             f"stage2_bench_live_collect {literal(method)} {literal(params)}",
             timeout_s=60, start_if_needed=False,
@@ -474,6 +622,10 @@ def _run_live_execution(
             _sleep_duration_cancellable(job, bridge, duration)
         if job.cancelled:
             return []
+        if exec_kind == "sequencer":
+            db_path = live_results.find_summary_db(cwd)
+            if db_path is not None:
+                return live_results.collect_native_rows(db_path, params)
         rows_json = bridge.eval(
             f"stage2_native_live_collect {literal(params)} $::stage2_ports",
             timeout_s=60, start_if_needed=False,
@@ -562,6 +714,7 @@ def _release_live_session(
 
 def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
              params: dict, mode: str, profile: dict | None = None, lab: str = "") -> dict:
+    effective_profile = deepcopy(profile) if profile is not None else None
     log = folder / "run.log"
     xml = folder / "config.xml"
     # Only publish the final XML after native SaveAsXml reports completion.
@@ -635,13 +788,16 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
             _append_log(log, receipt)
             result["sanity"] = _verify_export(method, pending, params, cwd)
             verified = True
-            if profile is not None:
-                result["sanity"]["wiring"] = build_wiring_summary(profile, method, params)
+            if effective_profile is not None:
+                result["sanity"]["wiring"] = build_wiring_summary(effective_profile, method, params)
             if job.cancelled:
                 raise InterruptedError()
             pending.replace(xml)
             result["xml"] = str(xml)
-            rows = _run_live_execution(bridge, job, method, params, result["sanity"], log)
+            rows = _run_live_execution(
+                bridge, job, method, params, result["sanity"], log,
+                profile=effective_profile, cwd=cwd,
+            )
     except Exception as exc:
         failure = exc
     finally:
@@ -720,7 +876,7 @@ def _execute(run_id: str, folder: Path, job: Job, method: str, chassis: str,
             try:
                 docx_path = write_cases_docx(
                     folder / "testcase.docx",
-                    [build_case_record(result, lab_profile=profile, lab=lab)],
+                    [build_case_record(result, lab_profile=effective_profile, lab=lab)],
                 )
                 result["docx"] = str(docx_path)
             except Exception as exc:
@@ -755,14 +911,31 @@ def export_docx_bundle(
             raise ValueError(f"Run {run_id!r} is missing params.json metadata.")
         manifest = json.loads(params_path.read_text(encoding="utf-8"))
         lab_name = manifest.get("lab") or "offline-demo"
+        case_params = receipt.get("params") or manifest.get("params") or {}
+        case_mode = receipt.get("mode") or manifest.get("mode") or "offline"
+        case_profile = deepcopy(all_labs.get(lab_name)) if lab_name in all_labs else None
+        if case_profile is None and _is_custom_chassis(lab_name):
+            case_profile = {
+                "chassis": lab_name,
+                "ports": list(case_params.get("ports") or []),
+                "port_speed_bps": dict.fromkeys(case_params.get("ports") or []),
+                "mode": case_mode,
+            }
+        detected = (receipt.get("sanity") or {}).get("detected_port_speed_bps") or {}
+        if case_profile is not None and detected:
+            speeds = dict(case_profile.get("port_speed_bps") or {})
+            for port, bps in detected.items():
+                if bps is not None:
+                    speeds[port] = bps
+            case_profile["port_speed_bps"] = speeds
         enriched = {
             **receipt,
             "method": receipt.get("method") or manifest.get("method"),
-            "params": receipt.get("params") or manifest.get("params") or {},
+            "params": case_params,
             "lab": lab_name,
         }
         records.append(build_case_record(
-            enriched, lab_profile=all_labs.get(lab_name), override=item, lab=lab_name,
+            enriched, lab_profile=case_profile, override=item, lab=lab_name,
         ))
         run_ids.append(run_id)
 

@@ -169,7 +169,7 @@ proc stage2_traffic_live_poll {ports} {
             set gs ""
             catch {set gs [stc::get $gen -State]}
             if {$gs eq "RUNNING"} {set running 1}
-            lappend genItems [stage2_json_str [dict get $locMap $p]] [stage2_json_str $gs]
+            lappend genItems [dict get $locMap $p] [stage2_json_str $gs]
         }
     }
     return [stage2_json_obj [list \
@@ -276,16 +276,20 @@ proc stage2_traffic_live_rows {ports} {
                 set txResList [stc::get $sb -children-TxStreamResults]
                 if {[llength $txResList]} {
                     set tr0 [lindex $txResList 0]
-                    if {![stage2_is_json_num $txFrames]} {
-                        catch {set txFrames [stc::get $tr0 -FrameCount]}
+                    set nativeTx ""
+                    catch {set nativeTx [stc::get $tr0 -FrameCount]}
+                    if {[stage2_is_json_num $nativeTx]} {
+                        set txFrames $nativeTx
                     }
                     catch {set expectedRxFrames [stc::get $tr0 -ExpectedRxFrameCount]}
                 }
                 set rxSumList [stc::get $sb -children-RxStreamSummaryResults]
                 if {[llength $rxSumList]} {
                     set rs0 [lindex $rxSumList 0]
-                    if {![stage2_is_json_num $rxFrames]} {
-                        catch {set rxFrames [stc::get $rs0 -FrameCount]}
+                    set nativeRx ""
+                    catch {set nativeRx [stc::get $rs0 -FrameCount]}
+                    if {[stage2_is_json_num $nativeRx]} {
+                        set rxFrames $nativeRx
                     }
                     catch {set nativeLost [stc::get $rs0 -DroppedFrameCount]}
                     catch {set nativeLossPct [stc::get $rs0 -DroppedFramePercent]}
@@ -309,7 +313,7 @@ proc stage2_traffic_live_rows {ports} {
             }
             set rxByPortPairs {}
             dict for {rLoc rTotal} $rxByPortDict {
-                lappend rxByPortPairs [stage2_json_str $rLoc] [stage2_json_num $rTotal 0]
+                lappend rxByPortPairs $rLoc [stage2_json_num $rTotal 0]
             }
             set txNum [expr {[stage2_is_json_num $txFrames] ? double($txFrames) : 0.0}]
             set rxNum [expr {[stage2_is_json_num $rxFrames] ? double($rxFrames) : 0.0}]
@@ -321,12 +325,20 @@ proc stage2_traffic_live_rows {ports} {
             if {$expectedTotal <= 0} {
                 set lost 0.0
                 set lossPct 0.0
-            } elseif {[stage2_is_json_num $nativeLost] && [stage2_is_json_num $nativeLossPct]} {
-                set lost [expr {double($nativeLost) >= 0 ? double($nativeLost) : 0.0}]
-                set lossPct [expr {double($nativeLossPct) >= 0 ? double($nativeLossPct) : 0.0}]
             } else {
-                set lost [expr {$expectedTotal > $rxNum ? ($expectedTotal - $rxNum) : 0.0}]
-                set lossPct [expr {$expectedTotal > 0 ? ($lost * 100.0 / $expectedTotal) : 0.0}]
+                set computedLost [expr {$expectedTotal > $rxNum ? ($expectedTotal - $rxNum) : 0.0}]
+                set computedPct [expr {$computedLost * 100.0 / $expectedTotal}]
+                if {[stage2_is_json_num $nativeLost] && double($nativeLost) > $computedLost} {
+                    set lost [expr {double($nativeLost)}]
+                    if {[stage2_is_json_num $nativeLossPct] && double($nativeLossPct) >= 0} {
+                        set lossPct [expr {double($nativeLossPct)}]
+                    } else {
+                        set lossPct [expr {$lost * 100.0 / $expectedTotal}]
+                    }
+                } else {
+                    set lost $computedLost
+                    set lossPct $computedPct
+                }
             }
             lappend rows [stage2_json_obj [list \
                 row_type [stage2_json_str "stream"] \

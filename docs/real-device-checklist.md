@@ -1,16 +1,33 @@
 # 真机测试清单与边界
 
-`config/labs.json` 当前仅配置了 `offline-demo` 离线演示台架（`sth::connect -offline 1` 生成并回读原厂 XML）。代码库已具备 `mode="live"` 真机确认门控、预约、发停流及指标判定能力，但开放真机台架前禁止连接真实机箱；本文列开放真机台架后需要补做的测试、通过标准和禁止事项，不是当前已经完成的真机验收记录。
+`config/labs.json` 保持通用，仅预置 `offline-demo` 离线演示台架（`sth::connect -offline 1` 生成并回读原厂 XML）。代码库现已支持通过 `stc_labs(chassis="<ip>")` 只读盘点任意真机机箱端口，并在用户确认后以 `lab="<ip>"`、`mode="live"`（强制 `break_locks=false`）执行真机测试、现场读取 `LineSpeedStatus` 速率、实时停流及指标判定。本文记录真机验证边界、已完成实测项及剩余待测项目。
 
 ## 当前边界
 
 - `offline-demo` 离线回执只证明配置被 TestCenter 接受：`state=exported`、
-  `verdict=NOT_EVALUATED`、`rows` 为空、`traffic_sent=false`。
-- 演示台架 `config/labs.json` 的每口物理速率未知，百分比无法折算为精确
-  bps，线速和吞吐结论均未产生。
-- 仓库不访问未开放机箱或现场网络；真实硬件的端口预约、实际发流和停流确认都
-  尚未发生。
-- `#17` 离线导出已通过，真机实测待开放台架；`#27`（OSPF LSA 注入/动态撤路收敛与 FIB）和 `#29` 前半（RFC 3511 有状态 HTTP 压测）仍含能力缺口，开放台架也不能仅靠重跑补齐。通用化后的 `stc_api` 已允许规划 `Rfc2889SetupErroredFramesFilteringTest`（`#28`，但仍缺 8 端口台架）与 `Rfc3918SetupJoinLeaveLatencyTest`（`#29` 后半）。
+  `verdict=NOT_EVALUATED`、`rows` 为空、`traffic_sent=false`，物理速率未知。
+- 自定义机箱真机测试必须先做只读盘点（`ChassisConnect`），严禁擅自占用 `in_use_or_connected_ports`（他人正在实验或已预约端口），且 `break_locks` 固定关闭。
+- `#27`（OSPF LSA 注入/动态撤路收敛与 FIB）和 `#29` 前半（RFC 3511 有状态 HTTP 压测）仍含能力缺口，开放台架也不能仅靠重跑补齐。通用化后的 `stc_api` 已允许规划 `Rfc2889SetupErroredFramesFilteringTest`（`#28`，但仍缺 8 端口台架）与 `Rfc3918SetupJoinLeaveLatencyTest`（`#29` 后半）。
+
+## 已完成的真机验证进展（2026-12-03，`10.132.238.189` Slot 1 `1/1`–`1/2` ↔ `SW2`）
+
+严格隔离 Slot 2 在用端口，仅使用开放的 Slot 1 `1/1`–`1/2`（现场实测 `SPEED_100M` = `100000000` bps）完成首轮 2 口真机适配与实测：
+
+- **已实测通过**：
+  - **R1 / R2**：端口预约、上线、现场速率读取与释放复核（`OWNERSHIP_STATE_AVAILABLE`）。
+  - **R3 / R5 / R6（固定流）**：单向单播（`20261203T115531Z-b752fdbf9167`）、双向单播（`20261203T115833Z-b7fbc9ce6990`）均 `0%` 丢包、`~17.1 µs` 均延，`verdict=PASS`。
+  - **R4（RFC 2544 吞吐量 64B, 3s）**：`20261203T124345Z-e34c54430ab8`，`100%`（`297,616.45 fps` / `200 Mbps`），`verdict=PASS`。
+  - **R5（RFC 2544 时延 64B, 10%, 3s）**：`20261203T124628Z-2698ec778d95`，最大时延 `12.61 µs`，`verdict=PASS`。
+  - **R6（RFC 2544 丢包 64B, 100%, 3s）**：`20261203T124751Z-3b56c6d21d94`，`892,858/892,858` 帧、`0%` 丢包，`verdict=PASS`。
+  - **R7（RFC 2544 背靠背 64B, 2s）**：`20261203T124912Z-71c362c09ce2`，`burst_frames=297,620`，`verdict=PASS`。
+  - **R10（二层广播固定流）**：`20261203T115955Z-6bfa8f014d6a`，`513/513` 帧转发、`0%` 丢包，`verdict=PASS`。
+  - **R13（发流急停与释放）**：`20261203T115253Z-b63669592c8a`，`stc_stop` 后 `state=stopped`、`stopped_observed=true`、`ports_released=true`。
+  - **`#23` 原生对象真机下发**：`20261203T115220Z-7de51d78af57`，`state=completed`、`verdict=OBSERVED`、`ports_released=true`。
+- **剩余待测（下一轮推进）**：
+  - **R8（`rfc2889 forwarding`）**：首轮中途因 Slot 1 板卡周期性重启（`MODULE_STATUS_DOWN`）中止，待板卡上线后以宽松搜索步进重跑（约 30s）。
+  - **R9 / R11 / 原生配方结果库**：需在空闲口（如 `1/3`、`1/4`）接入拓扑后补跑三口监听（MAC 学习/容量）、`silent` 隔离口及 `broadcast_forwarding` 配方。
+  - **R12（协议仿真）**：待接通带 DHCP/OSPF/BGP 对端的测试设备后补跑 1 次短时建链。
+  - **8 口全规模项（如 `#28`）与 Slot 2 相关测试**：须待物理端口开放并获明确同意后放到最后执行。
 
 ## 开放台架的前置条件
 

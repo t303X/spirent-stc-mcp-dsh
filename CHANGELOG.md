@@ -1,5 +1,16 @@
 # 变更记录
 
+## 2026-12-03 · 自定义真机机箱盘点、现场线速读取、Python SQLite 结果回读与 2 口真机首轮验证
+
+- **通用真机机箱与现场线速读取**：`config/labs.json` 保持通用 `offline-demo`；`stc_labs(chassis=...)` 与 `runs.probe_chassis()` / `session.tcl` `stage2_probe_chassis` 支持对任意机箱 IP 做只读盘点（`ChassisConnect`，不预约端口），输出 `available_ports` 与 `in_use_or_connected_ports`；`runs.resolve_lab_profile()` 与 `server.py` 支持在 `mode="live"` 下直接把 `lab` 传入自定义机箱 IP（强制 `break_locks=false`，保留 `confirmed_by_user` 确认门控）；连接后 `_apply_detected_port_speeds()` 自动把 `UP` 端口的 `LineSpeedStatus` 换算为精确 bps，回填到 `sanity.detected_port_speed_bps`、`wiring` 与 `testcase.docx`（同步更新 `dsh/testcenter/SKILL.md`）。
+- **真机联调修补四项真实缺陷**：
+  1. **绕开 `tclsqlite3_64.dll` 浮点列损坏**：真机实测与独立复现确认 TestCenter 5.18 自带 `tclsqlite3_64.dll` 在 64 位 Tcl 下读取 SQLite `REAL` 列（及 `CAST(... AS TEXT)`）存在 ABI 损坏（如 `12.34` 读成 `0.0`、吞吐帧率/时延读成 `7.0597e+274`）。新增 `src/spirent_mcp/live_results.py` 改由 Python 原生 `sqlite3` 只读解析基准与原生 SQLite 结果库。
+  2. **序列器 `"WAIT"` 状态与暂停异常**：`session.tcl` `stage2_sequencer_live_poll` 与 `stage2_live_stop` 补充将 TestCenter 5.18 序列器 `"WAIT"` 状态视为运行中，并在 `"PAUSE"` 时捕获 `PausedCommand` 原因报错。
+  3. **全丢包误判与键名重复加引号**：`traffic.tcl` 优先采用原厂 `TxStreamResults -FrameCount`（修正 `512` 报成 `1024`），并修正 100% 丢包（`rx_frames=0`）时 `DroppedFrameCount=0` 把 `frame_loss_pct` 误算为 `0.0%` 的缺陷；同步修复 `session.tcl`、`traffic.tcl`、`native.tcl` 中 `stage2_json_obj` 键名重复加引号的问题。
+  4. **原生设备真机 `apply` 校验**：`native_plan.py` 补充 `EmulatedDevice.PrimaryIf` 接口关系校验。
+- **首轮 2 口真机实测通过项**（`10.132.238.189` Slot 1 `1/1`–`1/2` 接 `SW2 Fa0/14`/`Fa0/16`，现场读得 `SPEED_100M`，严格隔离 Slot 2）：R1/R2 预约释放与 `100M` 链路核对、`#23` 原生对象下发、R13 `stc_stop` 急停释放、R3/R5/R6 单/双向固定流（`0%` 丢包、`17.07 µs` 均延）、R10 普通广播转发（`513/513` `PASS`），以及 R4/R5/R6/R7 RFC 2544 吞吐（`100%` / `297,616.45 fps`）、时延（最大 `12.61 µs`）、丢包（`0%`）、背靠背（`297,620` 帧）四项全部 `PASS`。
+- **单测与回归**：新增真机回归单元测试（`PrimaryIf`、`stage2_json_obj` 键名、序列器 `WAIT`、零收包 `100%` 丢包、自定义机箱盘点与线速解析、`live_results.py` 原生 `sqlite3` 读库），`ruff check .` 与全量 `pytest` 通过。
+
 ## 2026-12-02 · 真机执行链路、`stc_api` 配方扩展、课程模板 DOCX 与 30 题修补
 
 - **真机执行闭环与安全拦截**：`stc_rfc2544`/`stc_rfc2889`/`stc_traffic`/`stc_protocol` 与 `stc_api` 新增 `mode="live"` 及 `confirmed_by_user` 确认门控（`live` 须先向用户展示物理拓扑、参数与通过门槛后再确认执行）；新增 `src/spirent_mcp/verdict.py` 实现实测指标/端口预期判定与接线摘要生成，`vendor/{session,bench,traffic,native}.tcl` 支持真机端口预约、发停流及计数采集；`config/labs.json` 仍保持仅 `offline-demo` 禁用真机。

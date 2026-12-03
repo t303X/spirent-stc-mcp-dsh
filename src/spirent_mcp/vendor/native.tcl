@@ -240,9 +240,9 @@ proc stage2_native_live_collect {params ports} {
                             set val $row($col)
                             set trimmed [string trim $val]
                             if {[stage2_is_json_num $trimmed]} {
-                                lappend kv [stage2_json_str $col] $trimmed
+                                lappend kv $col $trimmed
                             } else {
-                                lappend kv [stage2_json_str $col] [stage2_json_str $val]
+                                lappend kv $col [stage2_json_str $val]
                             }
                         }
                         lappend rows [stage2_json_obj $kv]

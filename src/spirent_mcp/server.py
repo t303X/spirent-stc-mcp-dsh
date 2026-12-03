@@ -29,13 +29,28 @@ def _available_modes() -> list[str]:
 @mcp.tool()
 async def stc_labs(
     check_runtime: Annotated[bool, Field(description="Diagnose local Tcl packages")] = False,
+    chassis: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Optional chassis IP/hostname to inspect read-only via ChassisConnect "
+                "(lists available vs reserved/active ports without reserving any port)."
+            ),
+        ),
+    ] = None,
 ) -> dict[str, Any]:
-    """Return lab IDs and ports. Set check_runtime only when diagnosing local startup errors."""
-    result = {"labs": runs.labs(), "available_modes": _available_modes()}
+    """Return configured labs, modes, and optional read-only inventory for a custom chassis IP."""
+    result: dict[str, Any] = {
+        "labs": runs.labs(),
+        "available_modes": _available_modes(),
+        "supports_custom_chassis_in_live": True,
+    }
     if check_runtime:
         result["runtime"] = await asyncio.to_thread(
             discover_runtime().check, verify_application=False)
         result["runtime"]["registered_revision"] = os.environ.get("STC_SERVICE_REVISION")
+    if chassis is not None:
+        result["chassis_inventory"] = await asyncio.to_thread(runs.probe_chassis, chassis)
     return result
 
 
@@ -55,6 +70,7 @@ async def stc_methods() -> dict[str, Any]:
                 "requires_user_confirmed_plan": True,
             },
             "live_requires_confirmed_wiring": True,
+            "supports_custom_chassis_in_live": True,
             "docx_report": {
                 "per_run_field": "docx",
                 "multi_case_tool": "stc_api(request={'action': 'export_docx', ...})",
@@ -64,17 +80,14 @@ async def stc_methods() -> dict[str, Any]:
 
 async def export(method, lab, params, mode, confirmed_by_user: bool = False):
     data = params.model_dump(mode="json", exclude_none=True)
+    profile, _ = runs.resolve_lab_profile(lab, data["ports"], mode)
     if mode == "live" and not confirmed_by_user:
-        profile = runs.labs().get(lab)
-        if profile and profile.get("mode") == "live":
-            runs.validate_lab(lab, data["ports"], mode)
-            wiring = build_wiring_summary(profile, method, data)
-            raise ValueError(
-                "Live execution requires confirmed_by_user=True after presenting the physical "
-                "wiring topology, test parameters, and pass criteria to the user. "
-                f"Wiring summary: {json.dumps(wiring, ensure_ascii=False)}"
-            )
-        runs.validate_lab(lab, data["ports"], mode)
+        wiring = build_wiring_summary(profile, method, data)
+        raise ValueError(
+            "Live execution requires confirmed_by_user=True after presenting the physical "
+            "wiring topology, test parameters, and pass criteria to the user. "
+            f"Wiring summary: {json.dumps(wiring, ensure_ascii=False)}"
+        )
     return await asyncio.to_thread(runs.run, method, lab, data, mode)
 
 
@@ -227,7 +240,9 @@ async def stc_api(
     if isinstance(request, Preview):
         receipt = native_plan.preview(request.lab, request.plan, mode=request.mode)
         if request.mode == "live":
-            profile = runs.labs()[request.lab]
+            profile, _ = runs.resolve_lab_profile(
+                request.lab, receipt["parameters"]["ports"], request.mode,
+            )
             receipt["wiring"] = build_wiring_summary(profile, "native", receipt["parameters"])
         return receipt
     lab, params, mode = native_plan.claim_entry(request.plan_id, request.confirmed_by_user)
