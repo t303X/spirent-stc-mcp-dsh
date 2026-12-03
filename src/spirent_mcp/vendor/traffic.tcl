@@ -273,6 +273,8 @@ proc stage2_traffic_live_rows {ports} {
                 catch {set maxLat [keylget stats $p.stream.$sb.rx.max_delay]}
             }
             catch {
+                # Prefer native TxStreamResults/RxStreamSummaryResults counts over
+                # sth::traffic_stats, which can double-count tx_frames on live runs.
                 set txResList [stc::get $sb -children-TxStreamResults]
                 if {[llength $txResList]} {
                     set tr0 [lindex $txResList 0]
@@ -326,6 +328,8 @@ proc stage2_traffic_live_rows {ports} {
                 set lost 0.0
                 set lossPct 0.0
             } else {
+                # Do not trust DroppedFrameCount=0 on total/tail loss: RxStreamSummaryResults
+                # reports 0 dropped when 0 frames arrive (no sequence gap is observed).
                 set computedLost [expr {$expectedTotal > $rxNum ? ($expectedTotal - $rxNum) : 0.0}]
                 set computedPct [expr {$computedLost * 100.0 / $expectedTotal}]
                 if {[stage2_is_json_num $nativeLost] && double($nativeLost) > $computedLost} {

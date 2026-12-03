@@ -1,4 +1,11 @@
-"""Read live TestCenter benchmark/native SQLite result databases via Python sqlite3."""
+"""Read live TestCenter benchmark/native SQLite result databases via Python sqlite3.
+
+WHY Python sqlite3 instead of Tcl:
+TestCenter 5.18's bundled 64-bit ``tclsqlite3_64.dll`` has a 64-bit ABI defect under
+``tclsh86.exe`` that corrupts SQLite REAL columns (returning ``0.0`` or garbage floats
+such as ``7.0597e+274``, and turning ``CAST(col AS TEXT)`` into an empty string).
+Keep live result database parsing in Python and do not revert to Tcl ``sqlite3``.
+"""
 from __future__ import annotations
 
 import math

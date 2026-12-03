@@ -307,6 +307,8 @@ proc stage2_sequencer_live_poll {} {
         }
         error "Sequencer halted ($state / $testState) at \"$stopName\" ($stoppedCmd): $stoppedReason"
     }
+    # STC 5.18 Sequencer enters WAIT while executing sub-commands (e.g. WaitCommand),
+    # so only IDLE/PAUSE/FINALIZE mean execution has ended.
     return [stage2_json_obj [list \
         running [stage2_json_bool [expr {$state in {RUNNING WAIT}}]] \
         state [stage2_json_str $state] \
@@ -315,6 +317,8 @@ proc stage2_sequencer_live_poll {} {
     ]]
 }
 
+# Fallback/stub helper only: live runs read .db files via Python live_results.py
+# because TestCenter 5.18's tclsqlite3_64.dll corrupts SQLite REAL columns on 64-bit Tcl.
 proc stage2_sqlite_query {dbFile query colMap} {
     package require sqlite3
     set rows {}

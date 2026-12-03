@@ -552,6 +552,8 @@ def _run_live_execution(
         _poll_sequencer_until_done(job, bridge)
         if job.cancelled:
             return []
+        # Prefer Python sqlite3 on the real .db file: TestCenter 5.18's tclsqlite3_64.dll
+        # corrupts REAL columns under 64-bit tclsh86. Fall back to Tcl only in mocked tests.
         db_path = live_results.find_summary_db(cwd)
         if db_path is not None:
             return live_results.collect_bench_rows(db_path, method, params)
@@ -623,6 +625,7 @@ def _run_live_execution(
         if job.cancelled:
             return []
         if exec_kind == "sequencer":
+            # Same reason as benchmarks above: avoid tclsqlite3_64.dll REAL corruption.
             db_path = live_results.find_summary_db(cwd)
             if db_path is not None:
                 return live_results.collect_native_rows(db_path, params)
