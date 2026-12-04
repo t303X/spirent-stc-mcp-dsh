@@ -12,7 +12,7 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 | 零丢包能跑多快、时延、丢帧率、背靠背突发 | stc_rfc2544 的 throughput、latency、frame_loss、back_to_back（自定义 `stream` 仅支持 L2/VLAN 或 IPv4，不支持 IPv6 或 L4 端口） |
 | 转发能力 | 分清零丢包吞吐、给定负载的转发率、多个负载的峰值。后两者分别用 stc_rfc2889 的 forwarding、max_forwarding |
 | MAC 学习 | 先分清学会后转发是否正确、能记多少地址、每秒能学多少地址。分别用 stc_traffic 功能验证、stc_rfc2889 的 addr_caching、addr_learning。功能验证要有学习和验证两个环节 |
-| 广播会不会串 VLAN、固定负载收发 | stc_traffic。发送口和全部观测口列入 ports，流的 rx_ports 只列应收口；`expect` 仅列 `receive` 或明确验证无收包/隔离/丢弃的 `silent` 口，TX-only 发送口必须从 `expect` 省略 |
+| 广播会不会串 VLAN、固定负载收发、三层跨网段 QoS | stc_traffic。发送口和全部观测口列入 ports，流的 rx_ports 只列应收口；`expect` 仅列 `receive` 或明确验证无收包/隔离/丢弃的 `silent` 口，TX-only 发送口必须从 `expect` 省略。三层转发可配 `hosts`（端口 IP/网关/MAC）与流内 `gateway`（`mac_dst` 可省），真机发流前自动 ARP 解析 |
 | 原生配置 / RFC 2889 广播转发与错帧过滤 / RFC 3918 IGMPv2 | 高层接口缺此基准时用 `stc_api`：支持 `broadcast_forwarding`、`errored_frames_filtering`、`igmpv2_join_leave` 配方与 `objects`（`create`/`config`/`perform`）通用计划；向用户展示完整计划并取得确认后再提交 |
 | BGP、OSPF、DHCP | stc_protocol，支持单口（`port`）或多口多会话（`sessions`）；同时需要业务流时，在同一次调用中填 streams |
 

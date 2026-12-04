@@ -60,7 +60,10 @@ class Stream(BaseModel):
     rate_percent: float | None = Field(default=None, strict=True, gt=0, le=100)
     rate_bps: PositiveInteger | None = None
     mac_src: Mac
-    mac_dst: Mac
+    mac_dst: Mac | None = Field(
+        default=None,
+        description="Destination MAC; optional when gateway is set for ARP MAC resolution.",
+    )
     vlan_id: int | None = Field(default=None, strict=True, ge=0, le=4094)
     vlan_user_priority: int | None = Field(default=None, strict=True, ge=0, le=7)
     ether_type: str | None = Field(default=None, pattern=r"^(?:0[xX])?[0-9A-Fa-f]{4}$")
@@ -70,6 +73,10 @@ class Stream(BaseModel):
     ip_dst_prefix_length: int | None = Field(
         default=None, strict=True, ge=1, le=30,
         description="Destination subnet prefix length for IPv4 directed broadcast.",
+    )
+    gateway: IPv4Address | None = Field(
+        default=None,
+        description="IPv4 next-hop gateway for ARP destination MAC resolution.",
     )
     ipv6_src_addr: IPv6Address | None = None
     ipv6_dst_addr: IPv6Address | None = None
@@ -97,9 +104,13 @@ class Stream(BaseModel):
             raise ValueError("provide exactly one of rate_pps, rate_percent, rate_bps")
         if self.tx_port in self.rx_ports or len(self.rx_ports) != len(set(self.rx_ports)):
             raise ValueError("rx_ports must be distinct and exclude tx_port")
-        if not _unicast_mac(self.mac_src) or self.mac_dst == "00:00:00:00:00:00":
+        if self.mac_dst is None and self.gateway is None:
+            raise ValueError("mac_dst is required unless gateway is provided")
+        if not _unicast_mac(self.mac_src) or (
+            self.mac_dst is not None and self.mac_dst == "00:00:00:00:00:00"
+        ):
             raise ValueError("require a nonzero unicast source MAC and nonzero destination MAC")
-        if len(self.rx_ports) > 1 and _unicast_mac(self.mac_dst):
+        if len(self.rx_ports) > 1 and (self.mac_dst is None or _unicast_mac(self.mac_dst)):
             raise ValueError("multiple RX ports require a broadcast or multicast destination")
         if self.vlan_user_priority is not None and self.vlan_id is None:
             raise ValueError("vlan_user_priority requires vlan_id")
@@ -120,6 +131,15 @@ class Stream(BaseModel):
             raise ValueError("IP streams require automatic EtherType")
         if self.ip_dst_prefix_length is not None and self.l3_protocol != "ipv4":
             raise ValueError("ip_dst_prefix_length requires l3_protocol=ipv4")
+        if self.gateway is not None:
+            if self.l3_protocol != "ipv4":
+                raise ValueError("gateway requires l3_protocol=ipv4")
+            if not _unicast_ip(self.gateway):
+                raise ValueError("gateway requires a unicast IPv4 address")
+            if self.ip_dst_prefix_length is not None or (
+                self.ip_dst_addr is not None and not _unicast_ip(self.ip_dst_addr)
+            ):
+                raise ValueError("gateway requires a unicast ip_dst_addr")
         if self.ip_dscp is not None and self.l3_protocol != "ipv4":
             raise ValueError("ip_dscp requires l3_protocol=ipv4")
 
@@ -138,7 +158,7 @@ class Stream(BaseModel):
         return self
 
     def _validate_ip_destination(self, address: IPv4Address | IPv6Address) -> None:
-        mac = self.mac_dst.lower()
+        mac = (self.mac_dst or "00:00:01:00:00:01").lower()
         prefix = self.ip_dst_prefix_length
         if prefix is not None:
             if not isinstance(address, IPv4Address) or not _unicast_ip(address):
@@ -156,9 +176,44 @@ class Stream(BaseModel):
             raise ValueError("unicast destinations require a unicast destination IP and MAC")
 
 
+class TrafficHost(BaseModel):
+    """One simulated IPv4 host with gateway on a logical port for L3 ARP/ping."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    port: Port
+    ip_addr: IPv4Address
+    prefix_length: int = Field(default=24, strict=True, ge=1, le=32)
+    gateway: IPv4Address
+    mac_addr: Mac
+    vlan_id: int | None = Field(default=None, strict=True, ge=0, le=4094)
+    vlan_user_priority: int | None = Field(default=None, strict=True, ge=0, le=7)
+    enable_ping_response: StrictBool | None = None
+
+    @field_validator("ip_addr", "gateway")
+    @classmethod
+    def unicast_address(cls, address: IPv4Address) -> IPv4Address:
+        """Require unicast IPv4 addresses for host interface and gateway."""
+        if not _unicast_ip(address):
+            raise ValueError("requires a unicast IPv4 address")
+        return address
+
+    @model_validator(mode="after")
+    def validate_host(self) -> TrafficHost:
+        """Ensure unicast MAC, distinct gateway, and consistent VLAN priority."""
+        if not _unicast_mac(self.mac_addr):
+            raise ValueError("host mac_addr must be a nonzero unicast MAC")
+        if self.ip_addr == self.gateway:
+            raise ValueError("host ip_addr and gateway must differ")
+        if self.vlan_user_priority is not None and self.vlan_id is None:
+            raise ValueError("vlan_user_priority requires vlan_id")
+        return self
+
+
 def _validate_ports(
     ports: list[Port], streams: list[Stream], expect: Expectation | None,
     protocol_ports: set[Port] | None = None,
+    host_ports: set[Port] | None = None,
 ) -> None:
     rx_ports = {port for stream in streams for port in stream.rx_ports}
     tx_ports = {stream.tx_port for stream in streams}
@@ -168,6 +223,12 @@ def _validate_ports(
         if (expect or {}).get(protocol_port) == "silent":
             raise ValueError(
                 f"expect[{protocol_port}] is a protocol emulation port, not a silent observation "
+                "port; omit it from expect"
+            )
+    for host_port in host_ports or ():
+        if (expect or {}).get(host_port) == "silent":
+            raise ValueError(
+                f"expect[{host_port}] has a configured L3 host, not a silent observation "
                 "port; omit it from expect"
             )
     for port, expected in (expect or {}).items():
@@ -180,6 +241,7 @@ def _validate_ports(
             raise ValueError(f"expect[{port}] conflicts with the stream receiving ports")
         used.add(port)
     used.update(protocol_ports or ())
+    used.update(host_ports or ())
     if set(ports) != used or len(ports) != len(used):
         raise ValueError("ports must list each referenced slot/port exactly once")
 
@@ -216,11 +278,34 @@ class Traffic(_TrafficObservation):
 
     ports: list[Port] = Field(min_length=2)
     streams: list[Stream] = Field(min_length=1)
+    hosts: list[TrafficHost] | None = Field(
+        default=None, max_length=64,
+        description="Optional L3 IPv4 hosts on ports for gateway ARP/ping response.",
+    )
+    arp_resolve: StrictBool | None = Field(
+        default=None,
+        description=(
+            "Live mode: resolve ARP for hosts and gateway streams before traffic starts "
+            "(defaults to true when hosts or stream.gateway are configured)."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_ports(self) -> Traffic:
-        """Bind every stream to exactly the requested connection scope."""
-        _validate_ports(self.ports, self.streams, self.expect)
+        """Bind every stream, host, and ARP flag to the requested connection scope."""
+        seen_hosts: set[tuple[str, IPv4Address]] = set()
+        for host in self.hosts or ():
+            key = (host.port, host.ip_addr)
+            if key in seen_hosts:
+                raise ValueError(f"duplicate host IP {host.ip_addr} on port {host.port}")
+            seen_hosts.add(key)
+        has_arp = bool(self.hosts) or any(stream.gateway is not None for stream in self.streams)
+        if self.arp_resolve is True and not has_arp:
+            raise ValueError("arp_resolve=true requires hosts or at least one stream with gateway")
+        _validate_ports(
+            self.ports, self.streams, self.expect,
+            host_ports={host.port for host in self.hosts or ()},
+        )
         return self
 
 

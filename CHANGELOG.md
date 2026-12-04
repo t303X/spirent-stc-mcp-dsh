@@ -1,5 +1,14 @@
 # 变更记录
 
+## 2026-12-04 · `stc_traffic` 三层 hosts/网关 ARP 解析、多流 QoS 图表与交付安装说明
+
+- **三层主机与网关 ARP 解析**：`stc_traffic` 新增 `TrafficHost` 模型（`port`/`ip_addr`/`prefix_length`/`gateway`/`mac_addr`/`vlan_id`/`enable_ping_response`）、顶层 `hosts` 与流级 `stream.gateway`，`arp_resolve` 在配置了 hosts 或 gateway 时默认启用。真机由 `vendor/traffic.tcl` 执行 ARP 解析并把结果回填 `sanity.arp`；离线 XML 回填 `gateway_mac_resolution` 与 `l3_hosts` 供回读核验；回执与 `testcase.docx` 展示 stream 名称与解析到的目的 MAC。
+- **多流 QoS 图表**：按流 `name` 标注，丢包与时延/抖动面板分开绘制，避免多条流图例重名；同步 `report_docx.py`、`runs.py`、`traffic_models.py`、`traffic_xml.py`、`verdict.py`。
+- **Skill 与参数表**：`dsh/testcenter/SKILL.md` 与 `references/methods-and-report.md` 补充 `hosts`/`gateway`/`arp_resolve` 用法与三层用例的预期口径。
+- **交付与安装说明**：新增 `INSTALL.md`（前置条件、包结构、解压与 venv、Tcl 运行时、profile 备份与 `register_dsh.py`、重启与首次验收、维护/更新、卸载回滚、故障排查、能力边界与 SHA256 校验）；`README.md` 桌面接入处链接安装说明；`scripts/package_delivery.py` 将 `INSTALL.md` 列入必含文件。
+- **导出加固**：`runs.export_docx_bundle()` 先校验目标文件名（含 Windows 保留名）再解析运行记录，使非法文件名在无既有 `output/runs` 残留时也按预期报错。
+- **验证**：新增 `test_traffic_xml_verifies_l3_hosts_and_stream_gateway`、`test_traffic_l3_hosts_gateway_and_arp_resolve_validation`、`test_qos_multi_stream_chart_uses_stream_names_and_loss_latency_panels` 等回归；`ruff check .` 与全量 `pytest`（265 项）通过。
+
 ## 2026-12-03（晚）· 二轮 3 口真机推进（Slot 1 `1/1`–`1/3` 与授权 Slot 2 `2/5`–`2/7`）与四项联调修复
 
 - **二轮真机实测覆盖**（详见 [docs/real-device-checklist.md](docs/real-device-checklist.md)）：

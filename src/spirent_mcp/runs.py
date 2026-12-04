@@ -616,6 +616,17 @@ def _apply_detected_port_speeds(
         sanity["wiring"] = build_wiring_summary(profile, method, params)
 
 
+def _record_live_start_info(start_raw: str, sanity: dict) -> None:
+    text = start_raw.strip() if isinstance(start_raw, str) else ""
+    if text.startswith("{"):
+        try:
+            info = json.loads(text)
+        except json.JSONDecodeError:
+            return
+        if isinstance(info, dict) and "arp" in info:
+            sanity["arp"] = info["arp"]
+
+
 def _run_live_execution(
     bridge: TclBridge, job: Job, method: str, params: dict, sanity: dict, log: Path,
     profile: dict | None = None, cwd: Path | None = None,
@@ -646,10 +657,11 @@ def _run_live_execution(
         return json.loads(rows_json)
 
     if method == "traffic":
-        bridge.eval(
+        start_raw = bridge.eval(
             "stage2_traffic_live_start $::stage2_ports",
             timeout_s=60, start_if_needed=False,
         )
+        _record_live_start_info(start_raw, sanity)
         sanity["traffic_sent"] = True
         _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]))
         if job.cancelled:
@@ -673,10 +685,11 @@ def _run_live_execution(
         if job.cancelled:
             return []
         if params.get("streams"):
-            bridge.eval(
+            start_raw = bridge.eval(
                 "stage2_traffic_live_start $::stage2_ports",
                 timeout_s=60, start_if_needed=False,
             )
+            _record_live_start_info(start_raw, sanity)
             sanity["traffic_sent"] = True
             _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]))
             if job.cancelled:
@@ -1012,6 +1025,14 @@ def export_docx_bundle(
     """Merge 1..N verified run receipts into one Word .docx test case / report file."""
     if not cases:
         raise ValueError("At least one run_id is required to export a .docx report.")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_name = sanitize_docx_filename(filename) if filename is not None else (
+        f"report-{stamp}-{uuid4().hex[:6]}.docx"
+    )
+    reports_dir = (RUNS.parent / "reports").resolve()
+    out_path = (reports_dir / out_name).resolve()
+    if out_path.parent != reports_dir:
+        raise ValueError("filename must resolve inside output/reports")
     all_labs = labs()
     records: list[dict] = []
     run_ids: list[str] = []
@@ -1060,14 +1081,6 @@ def export_docx_bundle(
         ))
         run_ids.append(run_id)
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_name = sanitize_docx_filename(filename) if filename is not None else (
-        f"report-{stamp}-{uuid4().hex[:6]}.docx"
-    )
-    reports_dir = (RUNS.parent / "reports").resolve()
-    out_path = (reports_dir / out_name).resolve()
-    if out_path.parent != reports_dir:
-        raise ValueError("filename must resolve inside output/reports")
     write_cases_docx(out_path, records, title=title, include_charts=include_charts)
     return {
         "action": "export_docx",

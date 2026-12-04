@@ -59,7 +59,8 @@ def check_headers(element: ET.Element, row: dict) -> None:
     # FrameConfig omits attributes that match the installed 5.18 header defaults.
     for field, key, default in (("srcMac", "mac_src", "00:10:94:00:00:02"),
                                 ("dstMac", "mac_dst", "00:00:01:00:00:01")):
-        _match(l2.findtext(field, default).lower(), row[key].lower(), field)
+        expected_mac = (row.get(key) or default).lower()
+        _match(l2.findtext(field, default).lower(), expected_mac, field)
     if "ether_type" in row:
         _match(l2.findtext("etherType", "88B5").upper(), row["ether_type"], "EtherType")
     elif l3:
@@ -84,6 +85,16 @@ def check_headers(element: ET.Element, row: dict) -> None:
         ):
             address = ip_address(row[f"{ip_key}_{key}_addr"])
             _match(ip_address(ip.findtext(field, default)), address, field)
+        if "gateway" in row:
+            gw_text = ip.findtext("gateway")
+            if not gw_text:
+                raise ValueError("Missing IPv4 gateway node for stream.gateway")
+            _match(ip_address(gw_text), ip_address(row["gateway"]), "IPv4 gateway")
+            _match(
+                element.get("EnableResolveDestMacAddress", "TRUE"),
+                "TRUE",
+                "EnableResolveDestMacAddress",
+            )
         if "ip_dscp" in row:
             diffserv = ip.find("./tosDiffserv/diffServ")
             if diffserv is None:
@@ -148,6 +159,50 @@ def _protocol(
     return tag, config
 
 
+def _traffic_host(
+    devices: dict[str, ET.Element], host: dict, port: ET.Element, expected_name: str,
+) -> ET.Element:
+    affiliations = {
+        item.get("source") for item in port.findall("./Relation[@type='AffiliationPort']")
+    }
+    matches = [
+        devices[dev_id]
+        for dev_id in affiliations
+        if dev_id in devices
+        and devices[dev_id].tag == "Host"
+        and devices[dev_id].get("Name") == expected_name
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected 1 Host named {expected_name} affiliated with {host['port']}, "
+            f"found {len(matches)}"
+        )
+    owner = matches[0]
+    _attrs(owner, {
+        "DeviceCount": 1,
+        "EnablePingResponse": "TRUE" if host.get("enable_ping_response") else "FALSE",
+    })
+    eth = _one(owner.findall("EthIIIf"), "Host EthIIIf")
+    _match(eth.attrib["SourceMac"].replace(".", ":").lower(), host["mac_addr"].lower(),
+           "Host source MAC")
+    ipv4 = _one(owner.findall("Ipv4If"), "Host Ipv4If")
+    _attrs(ipv4, {
+        "Address": host["ip_addr"],
+        "PrefixLength": host.get("prefix_length", 24),
+        "Gateway": host["gateway"],
+        "ResolveGatewayMac": "TRUE",
+    })
+    if "vlan_id" in host:
+        vlan = _one(owner.findall("VlanIf"), "Host VlanIf")
+        _attrs(vlan, {
+            "VlanId": host["vlan_id"],
+            "Priority": host.get("vlan_user_priority", 0),
+        })
+    else:
+        _match(len(owner.findall("VlanIf")), 0, "Host VlanIf count")
+    return owner
+
+
 def format_traffic_paths(paths: dict[str, set[str]], locations: dict[str, str]) -> list[str]:
     return [
         f"{source} -> {destination}"
@@ -168,9 +223,13 @@ def verified_scope(params: dict) -> list[str]:
         for layer, key in (("ipv4", "l3_protocol"), ("ipv6", "l3_protocol")):
             if any(stream.get(key) == layer for stream in streams):
                 scope.append(layer)
+        if any("gateway" in stream for stream in streams):
+            scope.append("gateway_mac_resolution")
         for transport in ("tcp", "udp"):
             if any(stream.get("l4_protocol") == transport for stream in streams):
                 scope.append(transport)
+    if params.get("hosts"):
+        scope.append("l3_hosts")
     if "protocol" in params:
         scope.append(params["protocol"])
     elif "sessions" in params:
@@ -199,6 +258,13 @@ def check_export(path: str | Path, params: dict) -> list[str]:
         for element, stream in zip(exported, submitted, strict=True):
             _stream(element, stream, ports, ids)
             paths.setdefault(location, set()).update(stream["rx_ports"])
+    hosts = row.get("hosts") or []
+    for idx, host in enumerate(hosts, 1):
+        _traffic_host(ids, host, ports[host["port"]], f"traffic_host_{idx}")
+    exported_hosts = [
+        el for el in root.iter("Host") if (el.get("Name") or "").startswith("traffic_host_")
+    ]
+    _match(len(exported_hosts), len(hosts), "traffic Host count")
     sessions = row["sessions"] if "sessions" in row else ([row] if "protocol" in row else [])
     if sessions:
         seen_tags: dict[str, list[ET.Element]] = {}

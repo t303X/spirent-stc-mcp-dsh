@@ -197,3 +197,96 @@ def test_benchmark_stream_and_rfc2889_strict_validation() -> None:
         RFC2889.model_validate({
             "ports": ["1/1", "1/2"], "test_type": "addr_caching", "direction": "bidirectional",
         })
+
+
+def test_traffic_l3_hosts_gateway_and_arp_resolve_validation():
+    valid = Traffic.model_validate({
+        "ports": ["1/1", "1/2"],
+        "hosts": [
+            {
+                "port": "1/1", "ip_addr": "192.168.10.2", "prefix_length": 24,
+                "gateway": "192.168.10.1", "mac_addr": "00:10:94:00:00:11",
+                "vlan_id": 10, "vlan_user_priority": 0, "enable_ping_response": True,
+            },
+            {
+                "port": "1/2", "ip_addr": "192.168.20.2", "prefix_length": 24,
+                "gateway": "192.168.20.1", "mac_addr": "00:10:94:00:00:22",
+            },
+        ],
+        "streams": [{
+            "name": "High",
+            "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_percent": 30,
+            "mac_src": "00:10:94:00:00:11", "l3_protocol": "ipv4",
+            "ip_src_addr": "192.168.10.2", "ip_dst_addr": "192.168.20.2",
+            "gateway": "192.168.10.1", "ip_dscp": 46,
+        }],
+        "arp_resolve": True,
+        "expect": {"1/2": "receive"},
+    }).model_dump(mode="json", exclude_none=True)
+    assert valid["streams"][0]["gateway"] == "192.168.10.1"
+    assert "mac_dst" not in valid["streams"][0]
+    assert len(valid["hosts"]) == 2
+
+    base_stream = {
+        "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_pps": 100,
+        "mac_src": "00:10:94:00:00:11",
+    }
+    for bad_req, err in (
+        ({"ports": ["1/1", "1/2"], "streams": [base_stream]}, "mac_dst is required"),
+        (
+            {"ports": ["1/1", "1/2"], "streams": [{
+                **base_stream, "mac_dst": "00:10:94:00:00:22", "gateway": "192.168.10.1",
+            }]},
+            "gateway requires l3_protocol=ipv4",
+        ),
+        (
+            {"ports": ["1/1", "1/2"], "streams": [{
+                **base_stream, "l3_protocol": "ipv4",
+                "ip_src_addr": "192.168.10.2", "ip_dst_addr": "224.0.0.10",
+                "mac_dst": "01:00:5e:00:00:0a", "gateway": "192.168.10.1",
+            }]},
+            "unicast ip_dst_addr",
+        ),
+        (
+            {"ports": ["1/1", "1/2"], "arp_resolve": True, "streams": [{
+                **base_stream, "mac_dst": "00:10:94:00:00:22",
+            }]},
+            "arp_resolve=true requires hosts",
+        ),
+        (
+            {
+                "ports": ["1/1", "1/2", "1/3"],
+                "hosts": [{
+                    "port": "1/3", "ip_addr": "192.168.30.2",
+                    "gateway": "192.168.30.1", "mac_addr": "00:10:94:00:00:33",
+                }],
+                "expect": {"1/2": "receive", "1/3": "silent"},
+                "streams": [{**base_stream, "mac_dst": "00:10:94:00:00:22"}],
+            },
+            "configured L3 host",
+        ),
+        (
+            {
+                "ports": ["1/1", "1/2"],
+                "hosts": [{
+                    "port": "1/1", "ip_addr": "192.168.10.1",
+                    "gateway": "192.168.10.1", "mac_addr": "00:10:94:00:00:11",
+                }],
+                "streams": [{**base_stream, "mac_dst": "00:10:94:00:00:22"}],
+            },
+            "must differ",
+        ),
+        (
+            {
+                "ports": ["1/1", "1/2"],
+                "hosts": [{
+                    "port": "1/1", "ip_addr": "192.168.10.2",
+                    "gateway": "192.168.10.1", "mac_addr": "01:10:94:00:00:11",
+                }],
+                "streams": [{**base_stream, "mac_dst": "00:10:94:00:00:22"}],
+            },
+            "unicast MAC",
+        ),
+    ):
+        with pytest.raises(ValidationError, match=err):
+            Traffic.model_validate(bad_req)

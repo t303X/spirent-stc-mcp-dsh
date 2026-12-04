@@ -24,6 +24,8 @@ py -3.10 -m venv .venv
 .\.venv\Scripts\python scripts/register_dsh.py
 ```
 
+要交给其它 DSH 机器安装时，按[安装与接入说明](INSTALL.md)准备交付包、备份并注册 profile、做首次验收，以及需要时的卸载回滚。
+
 ## 能做什么
 
 | 需求 | 工具 |

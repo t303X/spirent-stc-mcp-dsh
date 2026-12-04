@@ -456,6 +456,29 @@ def _draw_result_chart_bars(
         draw.text((lx + 16, y0 - 24), name, fill=(30, 41, 59), font=font_bold)
 
 
+def _stream_chart_labels(stream_rows: list[dict[str, Any]]) -> list[str]:
+    paths = [
+        f"{r.get('tx_port', '?')}->{','.join(r.get('rx_ports') or []) or '无收口'}"
+        for r in stream_rows
+    ]
+    has_dup_paths = len(paths) != len(set(paths))
+    labels: list[str] = []
+    for idx, (r, path) in enumerate(zip(stream_rows, paths, strict=True), 1):
+        name = str(r.get("name") or "").strip()
+        is_auto = bool(re.fullmatch(r"StreamBlock(?: \d+(?:-\d+)?)?", name, re.IGNORECASE))
+        if name and not is_auto:
+            labels.append(name)
+        elif has_dup_paths:
+            labels.append(name or f"{path} #{idx}")
+        else:
+            labels.append(path)
+    return labels
+
+
+def _safe_metric_vals(rows: list[dict[str, Any]], key: str) -> list[float]:
+    return [v if (v := _finite_float(r.get(key))) is not None else 0.0 for r in rows]
+
+
 def render_results_png(case_record: dict[str, Any]) -> bytes | None:
     """Render measured live test rows & verdict into an embeddable PNG chart screenshot."""
     rows = list(case_record.get("rows") or [])
@@ -468,9 +491,26 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
     verdict = str(case_record.get("verdict") or "OBSERVED")
     case_name = str(case_record.get("case_name") or "TestCenter 实测结果")
     threshold = case_record.get("threshold")
+    max_loss_pct = _finite_float(case_record.get("max_loss_pct"))
     expect = case_record.get("expect") or {}
 
-    width, height = 960, 500
+    protocol_rows = [r for r in rows if r.get("row_type") == "protocol"]
+    stream_rows = [r for r in rows if r.get("row_type") == "stream"]
+    port_rows = [r for r in rows if r.get("row_type") == "port"]
+
+    is_traffic_streams = bool(
+        stream_rows and not (method == "protocol" and protocol_rows) and kind not in {
+            "errored_frames_filtering", "igmpv2_join_leave", "broadcast_forwarding",
+        }
+    )
+    target_streams = stream_rows[:8] if is_traffic_streams else []
+    has_loss = any(_finite_float(r.get("frame_loss_pct")) is not None for r in target_streams)
+    has_avg_lat = any(_finite_float(r.get("avg_latency_us")) is not None for r in target_streams)
+    has_max_lat = any(_finite_float(r.get("max_latency_us")) is not None for r in target_streams)
+    has_lat = has_avg_lat or has_max_lat
+
+    width = 960
+    height = 740 if (is_traffic_streams and (has_loss or has_lat)) else 500
     img = Image.new("RGB", (width, height), (255, 255, 255))
     draw = ImageDraw.Draw(img)
     font_title = _load_font(19)
@@ -492,10 +532,6 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
     draw.rounded_rectangle([width - 170, 22, width - 32, 52], radius=6, fill=badge_bg)
     vw = draw.textlength(verdict, font=font_bold)
     draw.text((width - 101 - vw / 2, 28), verdict, fill=badge_fg, font=font_bold)
-
-    protocol_rows = [r for r in rows if r.get("row_type") == "protocol"]
-    stream_rows = [r for r in rows if r.get("row_type") == "stream"]
-    port_rows = [r for r in rows if r.get("row_type") == "port"]
 
     footer_text = f"共 {len(rows)} 条实测记录"
     if method == "protocol" and protocol_rows:
@@ -547,12 +583,9 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
             )
             y_cur += 44
         if stream_rows and y_cur < 260:
-            labels = [
-                f"{r.get('tx_port', '?')}->{','.join(r.get('rx_ports') or []) or '丢弃'}"
-                for r in stream_rows[:6]
-            ]
-            tx_vals = [float(r.get("tx_frames", 0) or 0) for r in stream_rows[:6]]
-            rx_vals = [float(r.get("rx_frames", 0) or 0) for r in stream_rows[:6]]
+            labels = _stream_chart_labels(stream_rows[:6])
+            tx_vals = _safe_metric_vals(stream_rows[:6], "tx_frames")
+            rx_vals = _safe_metric_vals(stream_rows[:6], "rx_frames")
             _draw_result_chart_bars(
                 draw, plot_box=(110, y_cur + 28, width - 42, height - 66),
                 labels=labels,
@@ -565,36 +598,109 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
         footer_text = f"协议会话 {len(protocol_rows)} 条 | 伴随流 {len(stream_rows)} 条"
 
     elif method == "traffic" or stream_rows or port_rows:
-        target_rows = stream_rows[:8] if stream_rows else port_rows[:8]
         if stream_rows:
-            labels = [
-                f"{r.get('tx_port', '?')}->{','.join(r.get('rx_ports') or []) or '无收口'}"
-                for r in target_rows
-            ]
-            tx_vals = [float(r.get("tx_frames", 0) or 0) for r in target_rows]
-            rx_vals = [float(r.get("rx_frames", 0) or 0) for r in target_rows]
-            chart_title = "固定流收发帧数对比（TX vs RX）"
+            target_rows = target_streams
+            labels = _stream_chart_labels(target_rows)
+            tx_vals = _safe_metric_vals(target_rows, "tx_frames")
+            rx_vals = _safe_metric_vals(target_rows, "rx_frames")
+            top_y1 = 336 if (has_loss or has_lat) else height - 76
+            draw.text((38, 72), "固定流收发帧数对比（TX vs RX）", fill=(15, 23, 42), font=font_bold)
+            _draw_result_chart_bars(
+                draw, plot_box=(110, 106, width - 42, top_y1),
+                labels=labels,
+                series=[
+                    ("TX 发送帧", tx_vals, (37, 99, 235)),
+                    ("RX 接收帧", rx_vals, (22, 163, 74)),
+                ],
+                unit="frames", font_small=font_small, font_bold=font_bold,
+            )
+            if has_loss or has_lat:
+                bot_y0 = 408
+                bot_y1 = height - 76
+                loss_vals = _safe_metric_vals(target_rows, "frame_loss_pct")
+                lat_series: list[tuple[str, list[float], tuple[int, int, int]]] = []
+                if has_avg_lat:
+                    lat_series.append((
+                        "平均时延 (µs)",
+                        _safe_metric_vals(target_rows, "avg_latency_us"),
+                        (124, 58, 237),
+                    ))
+                if has_max_lat:
+                    lat_series.append((
+                        "最大时延 (µs)",
+                        _safe_metric_vals(target_rows, "max_latency_us"),
+                        (234, 88, 12),
+                    ))
+                if has_loss and has_lat:
+                    draw.text((38, 374), "逐流丢包率对比（%）", fill=(15, 23, 42), font=font_bold)
+                    _draw_result_chart_bars(
+                        draw, plot_box=(92, bot_y0, 456, bot_y1),
+                        labels=labels,
+                        series=[("丢包率 (%)", loss_vals, (220, 38, 38))],
+                        unit="%", threshold_val=max_loss_pct,
+                        font_small=font_small, font_bold=font_bold,
+                    )
+                    draw.text(
+                        (494, 374), "逐流转发时延对比（µs）",
+                        fill=(15, 23, 42), font=font_bold,
+                    )
+                    _draw_result_chart_bars(
+                        draw, plot_box=(544, bot_y0, width - 38, bot_y1),
+                        labels=labels, series=lat_series,
+                        unit="µs", font_small=font_small, font_bold=font_bold,
+                    )
+                elif has_loss:
+                    draw.text((38, 374), "逐流丢包率对比（%）", fill=(15, 23, 42), font=font_bold)
+                    _draw_result_chart_bars(
+                        draw, plot_box=(110, bot_y0, width - 42, bot_y1),
+                        labels=labels,
+                        series=[("丢包率 (%)", loss_vals, (220, 38, 38))],
+                        unit="%", threshold_val=max_loss_pct,
+                        font_small=font_small, font_bold=font_bold,
+                    )
+                else:
+                    draw.text(
+                        (38, 374), "逐流转发时延对比（µs）",
+                        fill=(15, 23, 42), font=font_bold,
+                    )
+                    _draw_result_chart_bars(
+                        draw, plot_box=(110, bot_y0, width - 42, bot_y1),
+                        labels=labels, series=lat_series,
+                        unit="µs", font_small=font_small, font_bold=font_bold,
+                    )
         else:
+            target_rows = port_rows[:8]
             labels = [str(r.get("port", "?")) for r in target_rows]
-            tx_vals = [float(r.get("tx_total_frames", 0) or 0) for r in target_rows]
-            rx_vals = [float(r.get("rx_sig_frames", 0) or 0) for r in target_rows]
-            chart_title = "端口收发统计（TX 总帧 vs RX 签名帧）"
-        draw.text((38, 72), chart_title, fill=(15, 23, 42), font=font_bold)
-        _draw_result_chart_bars(
-            draw, plot_box=(110, 108, width - 42, height - 76),
-            labels=labels,
-            series=[("TX 发送帧", tx_vals, (37, 99, 235)), ("RX 接收帧", rx_vals, (22, 163, 74))],
-            unit="frames", font_small=font_small, font_bold=font_bold,
-        )
+            tx_vals = _safe_metric_vals(target_rows, "tx_total_frames")
+            rx_vals = _safe_metric_vals(target_rows, "rx_sig_frames")
+            draw.text(
+                (38, 72), "端口收发统计（TX 总帧 vs RX 签名帧）",
+                fill=(15, 23, 42), font=font_bold,
+            )
+            _draw_result_chart_bars(
+                draw, plot_box=(110, 108, width - 42, height - 76),
+                labels=labels,
+                series=[
+                    ("TX 发送帧", tx_vals, (37, 99, 235)),
+                    ("RX 接收帧", rx_vals, (22, 163, 74)),
+                ],
+                unit="frames", font_small=font_small, font_bold=font_bold,
+            )
         silent_notes = [
             f"静默口 {r['port']} RX签名={r.get('rx_sig_frames', 0)}"
             for r in port_rows if expect.get(r.get("port")) == "silent"
         ]
-        loss_notes = [
-            f"丢包 {r.get('frame_loss_pct', 0)}%"
-            for r in stream_rows[:2] if r.get("frame_loss_pct") is not None
-        ]
-        footer_text = " | ".join([*(loss_notes or []), *(silent_notes or [])]) or footer_text
+        stream_notes: list[str] = []
+        if stream_rows:
+            for lbl, r in zip(labels[:4], target_rows[:4], strict=True):
+                segs = []
+                if _finite_float(r.get("frame_loss_pct")) is not None:
+                    segs.append(f"丢包{_fmt_metric_num(r.get('frame_loss_pct'))}%")
+                if _finite_float(r.get("avg_latency_us")) is not None:
+                    segs.append(f"均延{_fmt_metric_num(r.get('avg_latency_us'))}µs")
+                if segs:
+                    stream_notes.append(f"{lbl} {'/'.join(segs)}")
+        footer_text = " | ".join([*(stream_notes or []), *(silent_notes or [])]) or footer_text
 
     elif kind == "errored_frames_filtering":
         labels = [
@@ -784,9 +890,11 @@ def _format_stream_summary(idx: int, s: dict[str, Any]) -> str:
         rate = f"{s['rate_bps']} bps"
     else:
         rate = f"{s.get('rate_percent')}% 线速"
+    name_tag = f"[{s['name']}] " if s.get("name") else ""
+    mac_dst = s.get("mac_dst") or ("ARP解析" if "gateway" in s else "-")
     parts = [
-        f"流{idx}（{s['tx_port']} -> {rx}）：帧长 {s['frame_size']} 字节，速率 {rate}",
-        f"MAC {s['mac_src']} -> {s['mac_dst']}",
+        f"流{idx}{name_tag}（{s['tx_port']} -> {rx}）：帧长 {s['frame_size']} 字节，速率 {rate}",
+        f"MAC {s['mac_src']} -> {mac_dst}",
     ]
     if "vlan_id" in s:
         parts.append(f"VLAN {s['vlan_id']}(PCP {s.get('vlan_user_priority', 0)})")
@@ -799,6 +907,8 @@ def _format_stream_summary(idx: int, s: dict[str, Any]) -> str:
         parts.append(f"IPv4 {s['ip_src_addr']} -> {dst}")
     elif s.get("l3_protocol") == "ipv6":
         parts.append(f"IPv6 {s['ipv6_src_addr']} -> {s['ipv6_dst_addr']}")
+    if "gateway" in s:
+        parts.append(f"下一跳网关 {s['gateway']}")
     if "ip_dscp" in s:
         parts.append(f"DSCP {s['ip_dscp']}")
     if "l4_protocol" in s:
@@ -806,6 +916,19 @@ def _format_stream_summary(idx: int, s: dict[str, Any]) -> str:
         l4 = l4_key.upper()
         parts.append(f"{l4} {s[f'{l4_key}_src_port']} -> {s[f'{l4_key}_dst_port']}")
     return "，".join(parts)
+
+
+def _format_host_summary(h: dict[str, Any]) -> str:
+    extra = []
+    if "vlan_id" in h:
+        extra.append(f"VLAN {h['vlan_id']}(PCP {h.get('vlan_user_priority', 0)})")
+    if h.get("enable_ping_response"):
+        extra.append("响应 Ping")
+    suffix = f"，{'，'.join(extra)}" if extra else ""
+    return (
+        f"端口 {h['port']} 配置三层 Host（IPv4 {h['ip_addr']}/{h.get('prefix_length', 24)}，"
+        f"网关 {h['gateway']}，MAC {h['mac_addr']}{suffix}）"
+    )
 
 
 def _format_session_summary(s: dict[str, Any]) -> str:
@@ -875,6 +998,9 @@ def _build_preconditions(
     for stream in params.get("streams") or []:
         if stream.get("vlan_id") is not None and int(stream["vlan_id"]) not in vlan_ids:
             vlan_ids.append(int(stream["vlan_id"]))
+    for host in params.get("hosts") or []:
+        if host.get("vlan_id") is not None and int(host["vlan_id"]) not in vlan_ids:
+            vlan_ids.append(int(host["vlan_id"]))
     vlan_suffix = (
         f"（对接端口须作为 Trunk/Tagged 放行 VLAN {', '.join(map(str, vlan_ids))}）"
         if vlan_ids else ""
@@ -890,8 +1016,17 @@ def _build_preconditions(
             )
         elif vlan_suffix:
             lines.append(f"{len(lines) + 1}、DUT 对接端口已完成 VLAN 配置{vlan_suffix}。")
-    elif method in {"traffic", "protocol"} and vlan_suffix and method == "traffic":
-        lines.append(f"{len(lines) + 1}、DUT 对接端口已完成 VLAN 透传/隔离配置{vlan_suffix}。")
+    elif method == "traffic":
+        has_l3_arp = bool(params.get("hosts")) or any(
+            "gateway" in s for s in (params.get("streams") or [])
+        )
+        if has_l3_arp:
+            lines.append(
+                f"{len(lines) + 1}、DUT 已配置对应三层网关接口及可达路由，"
+                f"支持 ARP 解析与跨网段转发{vlan_suffix}。",
+            )
+        elif vlan_suffix:
+            lines.append(f"{len(lines) + 1}、DUT 对接端口已完成 VLAN 透传/隔离配置{vlan_suffix}。")
     if method == "protocol":
         needs = _protocol_labels(params, _PROTOCOL_NEEDS)
         note = "、".join(needs) if needs else "对应协议对端参数"
@@ -967,8 +1102,18 @@ def _build_steps(
         sessions = params.get("sessions") or ([params] if "protocol" in params else [])
         for sess in sessions:
             steps.append(f"{len(steps) + 1}、{_format_session_summary(sess)}。")
+        for host in params.get("hosts") or []:
+            steps.append(f"{len(steps) + 1}、{_format_host_summary(host)}。")
         for idx, stream in enumerate(params.get("streams", []), 1):
             steps.append(f"{len(steps) + 1}、配置{_format_stream_summary(idx, stream)}。")
+        has_arp = bool(params.get("hosts")) or any(
+            "gateway" in s for s in (params.get("streams") or [])
+        )
+        if has_arp and params.get("arp_resolve") is not False:
+            steps.append(
+                f"{len(steps) + 1}、真机发流前对已配三层 Host 与网关流"
+                "执行 ARP 解析（sth::arp_control）。",
+            )
         if "duration_sec" in params:
             steps.append(f"{len(steps) + 1}、设置观测时长 {params['duration_sec']} 秒。")
     elif method == "native":
@@ -1101,6 +1246,13 @@ def _build_actual(result: dict[str, Any]) -> str:
             lines.append(f"CSV 实测明细：{result['csv']}")
         if result.get("raw_db"):
             lines.append(f"TestCenter 原始库：{result['raw_db']}")
+        if isinstance(sanity.get("arp"), dict):
+            arp = sanity["arp"]
+            lines.append(
+                f"发流前 ARP 解析：arp_resolved={_fmt_bool(arp.get('arp_resolved'))}，"
+                f"attempted={arp.get('attempted', 0)}，successful={arp.get('successful', 0)}，"
+                f"failed={arp.get('failed', 0)}",
+            )
         if result.get("verdict_details"):
             lines.append(f"判定明细：{result['verdict_details']}")
         lines.append(
@@ -1155,9 +1307,15 @@ def _build_result_table_data(rec: dict[str, Any]) -> tuple[list[str], list[list[
 
     if method == "traffic" or stream_rows or port_rows:
         if stream_rows:
+            show_max_lat = any(
+                _finite_float(r.get("max_latency_us")) is not None for r in stream_rows[:10]
+            )
             headers = ["流名称", "路径", "TX 帧", "RX 帧", "丢包%", "均延(µs)"]
-            body = [
-                [
+            if show_max_lat:
+                headers.append("最大延(µs)")
+            body = []
+            for r in stream_rows[:10]:
+                row_vals = [
                     str(r.get("name") or r.get("stream_id") or "-"),
                     f"{r.get('tx_port', '?')}->{','.join(r.get('rx_ports') or []) or '[]'}",
                     _fmt_metric_num(r.get("tx_frames")),
@@ -1165,8 +1323,9 @@ def _build_result_table_data(rec: dict[str, Any]) -> tuple[list[str], list[list[
                     _fmt_metric_num(r.get("frame_loss_pct")),
                     _fmt_metric_num(r.get("avg_latency_us")),
                 ]
-                for r in stream_rows[:10]
-            ]
+                if show_max_lat:
+                    row_vals.append(_fmt_metric_num(r.get("max_latency_us")))
+                body.append(row_vals)
             return headers, body
         headers = ["端口", "TX 总帧", "RX 签名帧", "RX 总帧"]
         body = [
@@ -1336,6 +1495,7 @@ def build_case_record(
         "test_type": params.get("test_type"),
         "kind": params.get("kind"),
         "threshold": params.get("threshold"),
+        "max_loss_pct": params.get("max_loss_pct"),
         "expect": params.get("expect"),
         "rows": list(result.get("rows") or []),
     }

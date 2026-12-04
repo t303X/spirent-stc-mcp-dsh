@@ -18,9 +18,45 @@ proc stage2_traffic_ports {params ports} {
     return $handles
 }
 
+proc stage2_traffic_hosts {params handles} {
+    set hostReceipts {}
+    if {![dict exists $params hosts]} {
+        return $hostReceipts
+    }
+    set hostIdx 0
+    foreach host [dict get $params hosts] {
+        incr hostIdx
+        set hport [dict get $handles [dict get $host port]]
+        set hopts [list -mode create -port_handle $hport -ip_version ipv4 \
+            -intf_ip_addr [dict get $host ip_addr] \
+            -gateway_ip_addr [dict get $host gateway] \
+            -intf_prefix_len [dict get $host prefix_length] \
+            -mac_addr [dict get $host mac_addr] \
+            -resolve_gateway_mac true \
+            -name "traffic_host_${hostIdx}"]
+        if {[dict exists $host enable_ping_response] && [string is true -strict [dict get $host enable_ping_response]]} {
+            lappend hopts -enable_ping_response 1
+        }
+        if {[dict exists $host vlan_id]} {
+            set pcp [expr {[dict exists $host vlan_user_priority] ? [dict get $host vlan_user_priority] : 0}]
+            lappend hopts -encapsulation ethernet_ii_vlan -vlan_id [dict get $host vlan_id] -vlan_user_pri $pcp
+        }
+        set hres [stage2_checked [sth::emulation_device_config {*}$hopts]]
+        set hostH [lindex [keylget hres handle_list] 0]
+        if {$hostH eq ""} {error "HLT emulation_device_config did not return a host handle"}
+        lappend ::stage2_traffic_arp_hosts $hostH
+        lappend hostReceipts $hres
+    }
+    return $hostReceipts
+}
+
 proc stage2_traffic {params ports} {
     # Keep expect, duration_sec and max_loss_pct in the saved request for live observation.
+    set ::stage2_traffic_arp_hosts {}
+    set ::stage2_traffic_arp_streams {}
+    set ::stage2_traffic_arp_resolve 0
     set handles [stage2_traffic_ports $params $ports]
+    set hostReceipts [stage2_traffic_hosts $params $handles]
     set receipts {}
     foreach stream [dict get $params streams] {
         set tx [dict get $handles [dict get $stream tx_port]]
@@ -34,6 +70,12 @@ proc stage2_traffic {params ports} {
             vlan_id vlan_user_priority l3_protocol l4_protocol ip_src_addr ip_dst_addr ip_dscp
             ipv6_src_addr ipv6_dst_addr tcp_src_port tcp_dst_port udp_src_port udp_dst_port
         }]
+        if {![dict exists $stream mac_dst]} {
+            lappend options -mac_dst "00:00:01:00:00:01"
+        }
+        if {[dict exists $stream gateway]} {
+            lappend options -mac_discovery_gw [dict get $stream gateway]
+        }
         if {[llength $receivers]} {lappend options -dest_port_list $receivers}
         if {[dict exists $stream l3_protocol]} {
             set family [dict get $stream l3_protocol]
@@ -45,11 +87,26 @@ proc stage2_traffic {params ports} {
             -transmit_mode continuous -disable_signature 0 {*}$options]]
         set handle [keylget result stream_id]
         if {[llength $handle] != 1} {error "HLT traffic_config did not return one stream ID"}
+        if {[dict exists $stream gateway]} {
+            catch {stc::config $handle -EnableResolveDestMacAddress TRUE}
+            lappend ::stage2_traffic_arp_streams $handle
+        } else {
+            catch {stc::config $handle -EnableResolveDestMacAddress FALSE}
+        }
         set configured [stc::get $handle -ExpectedRx-targets]
         if {[lsort $configured] ne [lsort $receivers]} {
             error "HLT stream $handle did not retain the expected receiving ports"
         }
         lappend receipts $result
+    }
+    set hasArpTargets [expr {[llength $::stage2_traffic_arp_hosts] > 0 || [llength $::stage2_traffic_arp_streams] > 0}]
+    if {[dict exists $params arp_resolve]} {
+        set ::stage2_traffic_arp_resolve [expr {[string is true -strict [dict get $params arp_resolve]] && $hasArpTargets ? 1 : 0}]
+    } else {
+        set ::stage2_traffic_arp_resolve $hasArpTargets
+    }
+    if {[llength $hostReceipts]} {
+        return [dict create hosts $hostReceipts streams $receipts]
     }
     return $receipts
 }
@@ -128,7 +185,88 @@ proc stage2_port_loc_map {ports} {
     return $locMap
 }
 
+proc stage2_traffic_live_arp {ports} {
+    set hosts [expr {[info exists ::stage2_traffic_arp_hosts] ? $::stage2_traffic_arp_hosts : {}}]
+    set streams [expr {[info exists ::stage2_traffic_arp_streams] ? $::stage2_traffic_arp_streams : {}}]
+    set targets [concat $hosts $streams]
+    if {![llength $targets]} {
+        return ""
+    }
+    set arpRes [sth::arp_control -arp_target device -handle $targets -port_handle $ports \
+        -wait true -arpnd_report_retrieve 1 -arp_cache_retrieve 1]
+    if {![keylget arpRes status]} {
+        error "HLT arp_control failed: $arpRes"
+    }
+    set arpOk 1
+    catch {set arpOk [keylget arpRes arpnd_status]}
+    set locMap [stage2_port_loc_map $ports]
+    set portReports {}
+    set totalFailed 0
+    set totalSuccess 0
+    set totalAttempted 0
+    foreach p $ports {
+        set loc [dict get $locMap $p]
+        set rep ""
+        catch {set rep [keylget arpRes arpnd_report.$p]}
+        if {$rep ne ""} {
+            set st ""
+            set att 0
+            set suc 0
+            set fail 0
+            catch {set st [keylget rep arpnd_status]}
+            catch {set att [keylget rep attempted_arpnd_count]}
+            catch {set suc [keylget rep successful_arpnd_count]}
+            catch {set fail [keylget rep failed_arpnd_count]}
+            incr totalAttempted $att
+            incr totalSuccess $suc
+            incr totalFailed $fail
+            lappend portReports [stage2_json_obj [list \
+                port [stage2_json_str $loc] \
+                status [stage2_json_str $st] \
+                attempted [stage2_json_num $att 0] \
+                successful [stage2_json_num $suc 0] \
+                failed [stage2_json_num $fail 0] \
+            ]]
+        }
+    }
+    set cacheEntries {}
+    foreach p $ports {
+        set loc [dict get $locMap $p]
+        set idx 0
+        while {1} {
+            set ip ""
+            set gw ""
+            set mac ""
+            if {[catch {set ip [keylget arpRes $p.arpnd_cache$idx.ip]}]} {break}
+            catch {set gw [keylget arpRes $p.arpnd_cache$idx.gateway_ip]}
+            catch {set mac [keylget arpRes $p.arpnd_cache$idx.resolved_mac]}
+            lappend cacheEntries [stage2_json_obj [list \
+                port [stage2_json_str $loc] \
+                ip [stage2_json_str $ip] \
+                gateway_ip [stage2_json_str $gw] \
+                resolved_mac [stage2_json_str $mac] \
+            ]]
+            incr idx
+        }
+    }
+    if {!$arpOk || $totalFailed > 0} {
+        error "ARP resolution failed (arpnd_status=$arpOk, attempted=$totalAttempted, successful=$totalSuccess, failed=$totalFailed)"
+    }
+    return [stage2_json_obj [list \
+        arp_resolved "true" \
+        attempted [stage2_json_num $totalAttempted 0] \
+        successful [stage2_json_num $totalSuccess 0] \
+        failed [stage2_json_num $totalFailed 0] \
+        ports [stage2_json_arr $portReports] \
+        cache [stage2_json_arr $cacheEntries] \
+    ]]
+}
+
 proc stage2_traffic_live_start {ports} {
+    set arpInfo ""
+    if {[info exists ::stage2_traffic_arp_resolve] && $::stage2_traffic_arp_resolve} {
+        set arpInfo [stage2_traffic_live_arp $ports]
+    }
     set project [stc::get system1 -children-Project]
     set ::stage2_traffic_datasets {}
     foreach {cfg res} {
@@ -156,7 +294,11 @@ proc stage2_traffic_live_start {ports} {
     }
     if {[llength $analyzers]} {stc::perform AnalyzerStart -AnalyzerList $analyzers}
     if {[llength $generators]} {stc::perform GeneratorStart -GeneratorList $generators}
-    return [stage2_json_obj [list started "true" kind [stage2_json_str "traffic"]]]
+    set fields [list started "true" kind [stage2_json_str "traffic"]]
+    if {$arpInfo ne ""} {
+        lappend fields arp $arpInfo
+    }
+    return [stage2_json_obj $fields]
 }
 
 proc stage2_traffic_live_poll {ports} {

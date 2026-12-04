@@ -24,6 +24,7 @@ EXCLUDED_PARTS = frozenset(EXCLUDED_TOP_DIRS | {"__pycache__"})
 EXCLUDED_SUFFIXES = frozenset({".pyc", ".pyo", ".zip"})
 REQUIRED_FILES = (
     "README.md",
+    "INSTALL.md",
     "AGENTS.md",
     "CHANGELOG.md",
     "pyproject.toml",

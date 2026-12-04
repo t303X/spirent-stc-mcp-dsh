@@ -331,6 +331,9 @@ def build_wiring_summary(
             add_role(stream["tx_port"], "TX (发流口)")
             for rx_port in stream.get("rx_ports", []):
                 add_role(rx_port, "RX (收流口)")
+        for host in params.get("hosts") or []:
+            if not roles.get(host["port"]):
+                add_role(host["port"], "Host (三层主机口)")
         for port, expected in (params.get("expect") or {}).items():
             if expected == "silent":
                 add_role(port, "Silent (静默隔离观察口)")

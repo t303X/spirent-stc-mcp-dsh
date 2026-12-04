@@ -994,6 +994,68 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert res_tr["sanity"]["traffic_sent"] is True
     assert Path(res_tr["docx"]).is_file()
 
+    # Live traffic with L3 hosts + gateway ARP resolution receipt & failure guard
+    def eval_traf_arp(cmd: str, **_kwargs):
+        if "stage2_traffic_live_start" in cmd:
+            return json.dumps({
+                "started": True,
+                "kind": "traffic",
+                "arp": {
+                    "arp_resolved": True, "attempted": 2, "successful": 2, "failed": 0,
+                    "ports": [{"port": "1/1", "attempted": 1, "successful": 1, "failed": 0}],
+                },
+            })
+        return eval_traf(cmd, **_kwargs)
+
+    bridge_arp = Mock(spec=TclBridge)
+    bridge_arp.eval.side_effect = eval_traf_arp
+    _live_mock_runtime(monkeypatch, tmp_path / "tr_arp", bridge_arp)
+    res_arp = runs.run("traffic", "live-demo", {
+        "ports": ["1/1", "1/2"],
+        "hosts": [
+            {"port": "1/1", "ip_addr": "192.168.10.2", "gateway": "192.168.10.1",
+             "mac_addr": "00:10:94:00:00:11"},
+            {"port": "1/2", "ip_addr": "192.168.20.2", "gateway": "192.168.20.1",
+             "mac_addr": "00:10:94:00:00:22"},
+        ],
+        "streams": [{
+            "name": "High", "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128,
+            "rate_pps": 10, "mac_src": "00:10:94:00:00:11", "l3_protocol": "ipv4",
+            "ip_src_addr": "192.168.10.2", "ip_dst_addr": "192.168.20.2",
+            "gateway": "192.168.10.1", "ip_dscp": 46,
+        }],
+        "expect": {"1/2": "receive"},
+        "max_loss_pct": 0.0,
+        "duration_sec": 0.05,
+    }, "live")
+    assert res_arp["state"] == "completed"
+    assert res_arp["sanity"]["arp"]["arp_resolved"] is True
+    assert res_arp["sanity"]["arp"]["successful"] == 2
+
+    def eval_traf_arp_fail(cmd: str, **_kwargs):
+        if "stage2_traffic_live_start" in cmd:
+            raise RuntimeError(
+                "ARP resolution failed (arpnd_status=0, attempted=2, successful=1, failed=1)",
+            )
+        return eval_traf(cmd, **_kwargs)
+
+    bridge_arp_fail = Mock(spec=TclBridge)
+    bridge_arp_fail.eval.side_effect = eval_traf_arp_fail
+    _live_mock_runtime(monkeypatch, tmp_path / "tr_arp_fail", bridge_arp_fail)
+    res_arp_fail = runs.run("traffic", "live-demo", {
+        "ports": ["1/1", "1/2"],
+        "streams": [{
+            "name": "High", "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128,
+            "rate_pps": 10, "mac_src": "00:10:94:00:00:11", "l3_protocol": "ipv4",
+            "ip_src_addr": "192.168.10.2", "ip_dst_addr": "192.168.20.2",
+            "gateway": "192.168.10.1",
+        }],
+        "duration_sec": 0.05,
+    }, "live")
+    assert res_arp_fail["state"] == "error"
+    assert "ARP resolution failed" in res_arp_fail["error"]
+    assert res_arp_fail["sanity"]["ports_released"] is True
+
     # Protocol WITH companion stream in live mode
     bridge_ps = Mock(spec=TclBridge)
 

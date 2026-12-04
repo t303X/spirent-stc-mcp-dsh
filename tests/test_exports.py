@@ -756,3 +756,82 @@ def test_traffic_xml_verifies_dscp_ospf_and_rates(vendor_bridge):
     res_ospf = runs.run("protocol", "offline-demo", ospf_params, "offline")
     assert res_ospf["state"] == "exported"
     assert res_ospf["sanity"]["verified_scope"] == ["ports", "ospf"]
+
+
+def test_traffic_xml_verifies_l3_hosts_and_stream_gateway(vendor_bridge):
+    from xml.sax.saxutils import quoteattr
+
+    params = Traffic.model_validate({
+        "ports": ["1/1", "1/2"],
+        "hosts": [
+            {
+                "port": "1/1", "ip_addr": "192.168.10.2", "prefix_length": 24,
+                "gateway": "192.168.10.1", "mac_addr": "00:10:94:00:00:11",
+                "vlan_id": 10, "vlan_user_priority": 0, "enable_ping_response": True,
+            },
+            {
+                "port": "1/2", "ip_addr": "192.168.20.2", "prefix_length": 24,
+                "gateway": "192.168.20.1", "mac_addr": "00:10:94:00:00:22",
+            },
+        ],
+        "streams": [{
+            "name": "High",
+            "tx_port": "1/1", "rx_ports": ["1/2"], "frame_size": 128, "rate_percent": 30,
+            "mac_src": "00:10:94:00:00:11", "l3_protocol": "ipv4",
+            "ip_src_addr": "192.168.10.2", "ip_dst_addr": "192.168.20.2",
+            "gateway": "192.168.10.1", "ip_dscp": 46,
+        }],
+    }).model_dump(mode="json", exclude_none=True)
+
+    frame_ok = (
+        '<frame><config><pdus>'
+        '<pdu pdu="ethernet:EthernetII"><srcMac>00:10:94:00:00:11</srcMac>'
+        '<dstMac>00:00:01:00:00:01</dstMac><etherType>0800</etherType></pdu>'
+        '<pdu pdu="ipv4:IPv4"><sourceAddr>192.168.10.2</sourceAddr>'
+        '<destAddr>192.168.20.2</destAddr><gateway>192.168.10.1</gateway>'
+        '<tosDiffserv><diffServ><dscpHigh>5</dscpHigh><dscpLow>6</dscpLow></diffServ></tosDiffserv>'
+        '</pdu></pdus></config></frame>'
+    )
+    xml_ok = f'''<StcSystem>
+      <Port id="10" Location="//offline-demo/1/1">
+        <Relation type="AffiliationPort" source="40"/>
+        <StreamBlock id="20" Name="High" FrameLengthMode="FIXED" FixedFrameLength="128"
+                     EnableResolveDestMacAddress="TRUE" FrameConfig={quoteattr(frame_ok)}>
+          <Relation type="ExpectedRx" target="11"/>
+          <Relation type="AffiliationStreamBlockLoadProfile" target="30"/>
+        </StreamBlock>
+        <StreamBlockLoadProfile id="30" LoadUnit="PERCENT_LINE_RATE" Load="30"/>
+      </Port>
+      <Port id="11" Location="//offline-demo/1/2">
+        <Relation type="AffiliationPort" source="41"/>
+      </Port>
+      <Host id="40" Name="traffic_host_1" DeviceCount="1" EnablePingResponse="TRUE">
+        <EthIIIf SourceMac="00:10:94:00:00:11"/>
+        <VlanIf VlanId="10" Priority="0"/>
+        <Ipv4If Address="192.168.10.2" PrefixLength="24" Gateway="192.168.10.1"
+                ResolveGatewayMac="TRUE"/>
+      </Host>
+      <Host id="41" Name="traffic_host_2" DeviceCount="1" EnablePingResponse="FALSE">
+        <EthIIIf SourceMac="00:10:94:00:00:22"/>
+        <Ipv4If Address="192.168.20.2" PrefixLength="24" Gateway="192.168.20.1"
+                ResolveGatewayMac="TRUE"/>
+      </Host>
+    </StcSystem>'''.encode()
+    _mock_xml_export(vendor_bridge, xml_ok)
+    ok = runs.run("traffic", "offline-demo", params, "offline")
+    assert ok["state"] == "exported"
+    assert "gateway_mac_resolution" in ok["sanity"]["verified_scope"]
+    assert "l3_hosts" in ok["sanity"]["verified_scope"]
+
+    bad_gw_xml = xml_ok.replace(
+        b"&lt;gateway&gt;192.168.10.1&lt;/gateway&gt;",
+        b"&lt;gateway&gt;192.168.10.99&lt;/gateway&gt;",
+    )
+    _mock_xml_export(vendor_bridge, bad_gw_xml)
+    bad1 = runs.run("traffic", "offline-demo", params, "offline")
+    assert bad1["state"] == "error" and "IPv4 gateway" in bad1["error"]
+
+    bad_host_xml = xml_ok.replace(b'Gateway="192.168.20.1"', b'Gateway="192.168.20.99"')
+    _mock_xml_export(vendor_bridge, bad_host_xml)
+    bad2 = runs.run("traffic", "offline-demo", params, "offline")
+    assert bad2["state"] == "error" and "Gateway" in bad2["error"]

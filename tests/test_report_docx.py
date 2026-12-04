@@ -642,3 +642,99 @@ async def test_mcp_export_docx_include_charts_false_forwarded(monkeypatch, tmp_p
         assert mock_export.call_args.kwargs == {"include_charts": False}
 
 
+def test_qos_multi_stream_chart_uses_stream_names_and_loss_latency_panels(tmp_path):
+    labels = report_docx._stream_chart_labels([
+        {"name": "High", "tx_port": "2/5", "rx_ports": ["2/6"]},
+        {"name": "Medium", "tx_port": "2/5", "rx_ports": ["2/6"]},
+        {"name": "Low", "tx_port": "2/5", "rx_ports": ["2/6"]},
+    ])
+    assert labels == ["High", "Medium", "Low"]
+
+    auto_distinct = report_docx._stream_chart_labels([
+        {"name": "StreamBlock 1", "tx_port": "1/1", "rx_ports": ["1/2"]},
+        {"name": "StreamBlock 2", "tx_port": "1/2", "rx_ports": ["1/1"]},
+    ])
+    assert auto_distinct == ["1/1->1/2", "1/2->1/1"]
+
+    auto_dup = report_docx._stream_chart_labels([
+        {"name": "StreamBlock 1", "tx_port": "1/1", "rx_ports": ["1/2"]},
+        {"name": "StreamBlock 2", "tx_port": "1/1", "rx_ports": ["1/2"]},
+    ])
+    assert auto_dup == ["StreamBlock 1", "StreamBlock 2"]
+
+    qos_params = Traffic.model_validate({
+        "ports": ["2/5", "2/6"],
+        "hosts": [
+            {"port": "2/5", "ip_addr": "192.168.10.2", "gateway": "192.168.10.1",
+             "mac_addr": "00:10:94:00:00:11", "vlan_id": 10},
+            {"port": "2/6", "ip_addr": "192.168.20.2", "gateway": "192.168.20.1",
+             "mac_addr": "00:10:94:00:00:22", "vlan_id": 20},
+        ],
+        "streams": [
+            {"name": "High", "tx_port": "2/5", "rx_ports": ["2/6"], "frame_size": 128,
+             "rate_percent": 40, "mac_src": "00:10:94:00:00:11", "l3_protocol": "ipv4",
+             "ip_src_addr": "192.168.10.2", "ip_dst_addr": "192.168.20.2",
+             "gateway": "192.168.10.1", "ip_dscp": 46},
+            {"name": "Medium", "tx_port": "2/5", "rx_ports": ["2/6"], "frame_size": 128,
+             "rate_percent": 40, "mac_src": "00:10:94:00:00:11", "l3_protocol": "ipv4",
+             "ip_src_addr": "192.168.10.2", "ip_dst_addr": "192.168.20.2",
+             "gateway": "192.168.10.1", "ip_dscp": 26},
+            {"name": "Low", "tx_port": "2/5", "rx_ports": ["2/6"], "frame_size": 128,
+             "rate_percent": 40, "mac_src": "00:10:94:00:00:11", "l3_protocol": "ipv4",
+             "ip_src_addr": "192.168.10.2", "ip_dst_addr": "192.168.20.2",
+             "gateway": "192.168.10.1", "ip_dscp": 0},
+        ],
+        "expect": {"2/6": "receive"},
+        "max_loss_pct": 1.0,
+        "duration_sec": 10,
+    }).model_dump(mode="json", exclude_none=True)
+
+    rec = report_docx.build_case_record({
+        "run_id": "20261204T020000Z-a1b2c3d4e5f6",
+        "mode": "live",
+        "method": "traffic",
+        "lab": "10.132.238.189",
+        "state": "completed",
+        "verdict": "FAIL",
+        "xml": r"D:\qos\config.xml",
+        "params": qos_params,
+        "rows": [
+            {"row_type": "port", "port": "2/5", "tx_total_frames": 120000, "rx_sig_frames": 0},
+            {"row_type": "port", "port": "2/6", "tx_total_frames": 0, "rx_sig_frames": 102000},
+            {"row_type": "stream", "name": "High", "tx_port": "2/5", "rx_ports": ["2/6"],
+             "tx_frames": 40000, "rx_frames": 40000, "frame_loss_pct": 0.0,
+             "avg_latency_us": 18.5, "max_latency_us": 32.0},
+            {"row_type": "stream", "name": "Medium", "tx_port": "2/5", "rx_ports": ["2/6"],
+             "tx_frames": 40000, "rx_frames": 38000, "frame_loss_pct": 5.0,
+             "avg_latency_us": 125.0, "max_latency_us": 260.0},
+            {"row_type": "stream", "name": "Low", "tx_port": "2/5", "rx_ports": ["2/6"],
+             "tx_frames": 40000, "rx_frames": 24000, "frame_loss_pct": 40.0,
+             "avg_latency_us": 850.0, "max_latency_us": 1420.0},
+        ],
+        "sanity": {
+            "traffic_sent": True, "xml_fields_verified": True,
+            "verified_scope": [
+                "ports", "l2_ethernet", "ipv4", "gateway_mac_resolution", "l3_hosts",
+            ],
+            "arp": {"arp_resolved": True, "attempted": 5, "successful": 5, "failed": 0},
+            "stopped_observed": True, "ports_released": True,
+        },
+    })
+    assert "三层 Host" in rec["steps"]
+    assert "ARP 解析：arp_resolved=true" in rec["actual"]
+    assert "下一跳网关 192.168.10.1" in rec["steps"]
+
+    png = report_docx.render_results_png(rec)
+    assert png is not None and png.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(io.BytesIO(png)) as img:
+        assert img.width == 960
+        assert img.height == 740
+
+    out_docx = report_docx.write_cases_docx(tmp_path / "qos.docx", [rec])
+    doc = Document(str(out_docx))
+    nested = doc.tables[0].rows[9].cells[1].tables[0]
+    assert nested.rows[0].cells[0].text == "流名称"
+    assert nested.rows[0].cells[-1].text == "最大延(µs)"
+    assert nested.rows[1].cells[0].text == "High"
+
+
