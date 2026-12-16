@@ -89,12 +89,14 @@ class BenchmarkStream(BenchmarkModel):
     dst_gateway: Gateway | None = Field(default=None, description="Next hop on the reverse path")
     ether_type: str | None = Field(default=None, pattern=r"^[0-9A-Fa-f]{4}$")
     vlan_id: StrictInt | None = Field(default=None, ge=0, le=4094)
-    vlan_pcp: StrictInt = Field(default=0, ge=0, le=7)
+    vlan_pcp: StrictInt | None = Field(default=None, ge=0, le=7)
 
     @model_validator(mode="after")
     def validate_headers(self) -> BenchmarkStream:
-        if (self.vlan_pcp or "vlan_pcp" in self.model_fields_set) and self.vlan_id is None:
+        if self.vlan_pcp is not None and self.vlan_id is None:
             raise ValueError("vlan_pcp requires vlan_id")
+        if self.vlan_id is not None and self.vlan_pcp is None:
+            self.vlan_pcp = 0
         if not _unicast_mac(self.src_mac) or self.dst_mac == "00:00:00:00:00:00":
             raise ValueError("require a nonzero unicast src_mac and nonzero dst_mac")
         if (self.src_ip is None) != (self.dst_ip is None):
@@ -143,7 +145,9 @@ class RFC2544(BenchmarkPorts):
     duration_sec: PositiveInt | None = Field(
         default=None, description="60 seconds by default, 10 for back-to-back"
     )
-    search: Search | None = Field(default=None, description="Throughput search rates")
+    search: Search | None = Field(
+        default=None, description="Throughput search rates. Minimum resolution_pct is 0.001."
+    )
     loads_pct: list[Percent] | None = Field(
         default=None, min_length=1, max_length=128, description="Latency or frame loss loads"
     )
@@ -174,6 +178,11 @@ class RFC2544(BenchmarkPorts):
             raise ValueError("l3 learning with a custom stream requires IPv4 addresses")
         if self.search is not None and self.test_type != "throughput":
             raise ValueError("search applies to throughput")
+        if self.search is not None and self.search.resolution_pct < 0.001:
+            raise ValueError(
+                "TestCenter 5.18 RFC 2544 requires resolution_pct >= 0.001. "
+                "For finer checks use stc_traffic with a fixed rate_bps."
+            )
         if self.loads_pct is not None and self.test_type not in {"latency", "frame_loss"}:
             raise ValueError("loads_pct applies to latency and frame_loss")
         if self.rate_pct is not None and self.test_type != "back_to_back":

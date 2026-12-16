@@ -15,11 +15,13 @@
 
 - RFC 默认 frame_sizes 为 64/128/256/512/1024/1280/1518 字节（含 FCS），单向，trials=1。搜索用 search，时延、丢帧、最大转发率用 loads_pct，背靠背用 rate_pct。门槛用 threshold={metric,comparison,value}，comparison 取 at_least 或 at_most。门槛随回执保存，未写入原厂 XML。
 - RFC 2544 默认 learning=none，另有 l2 和 l3。自定义 stream 仅 L2/VLAN 或 IPv4，用 src_mac/dst_mac、src_ip/dst_ip、vlan_pcp，不支持 IPv6 或四层端口。
+- 低速吞吐搜索须显式设置范围和 resolution_pct。5.18 最小分辨率为 0.001%，千兆口对应 10 kbps。更细的目标用 stc_traffic 的 rate_bps 分档复核，分开执行。按原厂 RFC 结果报告吞吐，tx_rate_source=rfc2544_aggregate 表示所有发送口合计。tx_l1_bps 是实发线速，throughput_mbps 对应原厂 MbpsLineRate，两者都不能替代无损吞吐判定。
 - RFC 2889 转发率类默认二层学习，不能关闭，不追问 learning。用户要求关闭时先说明限制。单向 pair 从第一业务口发向第二口，backbone 从首口发向其余口。双向用 bidirectional，全互发用 mesh。
 - 地址测试按测试口、学习口、监听口排序，monitor_port 计入 ports。可省监听口，届时无法独立核实泛洪。学习口发学习帧，测试口发验证帧，学习口应全部正确收到，监听口测试泛洪应为零。一次问端口角色、地址数和学习速率范围、最低合格速率。无需时长。合格速率 N 首次即传 threshold={metric:"learning_fps",comparison:"at_least",value:N}。学习速率以符合条件的最高速率为准。
 
 ## 固定流和协议
 
+- 发送速率核对按流报告。rate_pps 对比 tx_pps，rate_bps 和已知协商速率的 rate_percent 对比 tx_l1_bps，另列 tx_bps 帧比特率。报告 tx_rate_samples、tx_rate_min/max 和带符号的 tx_rate_error_pct。缺测或样本不足时不计算偏差。禁止用总帧数除以计划时长估算速率。离线只报告配置，发流精度须待真机核对。
 - streams 按流给 name、frame_size、tx_port、rx_ports、mac_src/mac_dst，速率在 rate_pps、rate_bps、rate_percent 中选一。协议和普通流不填 trials 或 direction。端口集合包含收发、协议和观测口。rx_ports 只列应收口，全丢时为空。expect 只填应收 receive 和明确无收包要求的 silent，省略纯发送口。协议口不能 silent。
 - IPv4 用 ip_src_addr/ip_dst_addr，IPv6 用 ipv6_src_addr/ipv6_dst_addr，指定 l3_protocol 时省略 ether_type。明确要求 TCP/UDP 才配 l4_protocol 及对应源、目的端口。组播 MAC 按 IP 映射。IPv4 广播 MAC 全 F，定向广播另给 ip_dst_prefix_length。DSCP 用 ip_dscp，802.1p 用 vlan_user_priority。带标签入口建议 Trunk/Tagged。不能从发送帧推断出口是否去标签。跨网段可配 hosts 和 IPv4 gateway，真机 ARP 解析时可省 mac_dst。
 - 离线固定流可省时长和门槛，真机有流必须填 duration_sec。丢包率用 max_loss_pct，总体要求另传 loss_scope="aggregate"，按所有应收副本统计，默认逐流逐口。max_latency_us 是每流最大时延，不代表平均值。物理速率未知不换算精确 bps，不能预断拥塞。

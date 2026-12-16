@@ -1396,13 +1396,46 @@ def _build_expected(method: str, params: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _rate_note(row: dict[str, Any]) -> str:
+    aggregate = row["tx_rate_source"] == "rfc2544_aggregate"
+    pps = row.get("tx_target_pps") is not None
+    unit = "pps" if pps else "bps"
+    target = row.get("tx_target_pps" if pps else "tx_target_bps")
+    observed = row.get("tx_pps" if pps else "tx_l1_bps")
+    label = "各发送口合计" if aggregate else "逐流采样"
+    if not pps:
+        label += " L1"
+    note = f"{label}，目标 {_fmt_metric_num(target)} {unit}"
+    if not aggregate:
+        note += f"，有效样本 {row['tx_rate_samples']} 个"
+    if observed is not None:
+        note += f"，实发{'均值' if not aggregate else ''} {_fmt_metric_num(observed)} {unit}"
+    if row.get("tx_rate_samples", 0) >= 2:
+        low, high = _fmt_metric_num(row["tx_rate_min"]), _fmt_metric_num(row["tx_rate_max"])
+        note += f"，范围 {low}–{high} {unit}"
+    if row.get("tx_rate_error_pct") is not None:
+        return note + f"，发送偏差 {row['tx_rate_error_pct']:+.6g}%"
+    reason = {"missing_line_speed": "缺少协商速率", "insufficient_samples": "样本不足"}
+    return note + f"，{reason.get(row.get('tx_rate_status'), '原厂数据不全')}，未计算偏差"
+
+
 def _summarize_rows(rows: list[dict[str, Any]], limit: int = 8) -> str:
     if not rows:
         return "无实测行"
     formatted: list[str] = []
-    for row in rows[:limit]:
-        kv = ", ".join(f"{k}={v}" for k, v in row.items() if v is not None)
-        formatted.append(f"[{kv}]")
+    # Port totals can occupy the entire preview in a multi-port test.
+    preview = sorted(rows, key=lambda row: "tx_rate_source" not in row)[:limit]
+    for row in preview:
+        details = []
+        for key, value in row.items():
+            if value is None or (row.get("tx_rate_source") and key.startswith("tx_")
+                                 and key not in ("tx_port", "tx_frames")):
+                continue
+            label = "MbpsLineRate" if key == "throughput_mbps" else key
+            details.append(f"{label}={value}")
+        if row.get("tx_rate_source"):
+            details.append(_rate_note(row))
+        formatted.append(f"[{', '.join(details)}]")
     suffix = f" ...（共 {len(rows)} 条）" if len(rows) > limit else ""
     return "；".join(formatted) + suffix
 

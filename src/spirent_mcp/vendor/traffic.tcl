@@ -66,6 +66,7 @@ proc stage2_traffic {params ports} {
     }
     set hostReceipts [stage2_traffic_hosts $params $handles]
     set receipts {}
+    set ::stage2_tx_indices {}
     foreach stream [dict get $params streams] {
         set tx [dict get $handles [dict get $stream tx_port]]
         set receivers {}
@@ -95,6 +96,7 @@ proc stage2_traffic {params ports} {
             -transmit_mode continuous -disable_signature 0 {*}$options]]
         set handle [keylget result stream_id]
         if {[llength $handle] != 1} {error "HLT traffic_config did not return one stream ID"}
+        dict set ::stage2_tx_indices $tx $handle [llength $receipts]
         if {[dict exists $stream gateway]} {
             catch {stc::config $handle -EnableResolveDestMacAddress TRUE}
             lappend ::stage2_traffic_arp_streams $handle
@@ -326,9 +328,27 @@ proc stage2_traffic_live_start {ports} {
     return [stage2_json_obj $fields]
 }
 
+# Read the already subscribed results while the generator is running. The
+# stop-time refresh can reset rates to zero. Each fixed HLT block has one stream.
+proc stage2_tx_snapshot {sb} {
+    set tx [stc::get $sb -children-TxStreamResults]
+    if {[llength $tx] != 1} {return null}
+    set data [stc::get [lindex $tx 0]]
+    set values {}
+    foreach field {CounterTimestamp FrameRate BitRate L1BitRate} {
+        set value null
+        if {[dict exists $data -$field]} {
+            set value [stage2_json_num [dict get $data -$field]]
+        }
+        lappend values $field $value
+    }
+    return [stage2_json_obj $values]
+}
+
 proc stage2_traffic_live_poll {ports} {
     set running 0
     set genItems {}
+    set rates {}
     set locMap [stage2_port_loc_map $ports]
     foreach p $ports {
         set gen [stc::get $p -children-Generator]
@@ -337,6 +357,14 @@ proc stage2_traffic_live_poll {ports} {
             catch {set gs [stc::get $gen -State]}
             if {$gs eq "RUNNING"} {set running 1}
             lappend genItems [dict get $locMap $p] [stage2_json_str $gs]
+            if {$gs eq "RUNNING" && [info exists ::stage2_tx_indices] &&
+                [dict exists $::stage2_tx_indices $p]} {
+                foreach sb [dict keys [dict get $::stage2_tx_indices $p]] {
+                    if {![catch {stage2_tx_snapshot $sb} sample]} {
+                        lappend rates $sb $sample
+                    }
+                }
+            }
         }
     }
     # Sample existing analyzer counters without resetting the full-run verdict.
@@ -354,6 +382,7 @@ proc stage2_traffic_live_poll {ports} {
     }
     return [stage2_json_obj [list \
         running [stage2_json_bool $running] \
+        tx_rates [stage2_json_obj $rates] \
         silent_rx_sig_frames [stage2_json_obj $silent] \
         generator_states [stage2_json_obj $genItems] \
     ]]
@@ -540,8 +569,13 @@ proc stage2_traffic_live_rows {ports} {
                     set lossPct $computedPct
                 }
             }
+            set binding {}
+            if {[info exists ::stage2_tx_indices] && [dict exists $::stage2_tx_indices $p $sb]} {
+                lappend binding request_index [dict get $::stage2_tx_indices $p $sb]
+            }
             lappend rows [stage2_json_obj [list \
                 row_type [stage2_json_str "stream"] \
+                {*}$binding \
                 stream_id [stage2_json_str $sb] \
                 name [stage2_json_str $sbName] \
                 tx_port [stage2_json_str $txLoc] \

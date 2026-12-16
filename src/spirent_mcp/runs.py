@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import defaultdict, deque
 from concurrent.futures import Future, wait
 from concurrent.futures import TimeoutError as FutureTimeout
 from copy import deepcopy
@@ -36,6 +36,7 @@ from .report_docx import (
 )
 from .traffic_xml import check_export as check_traffic_export
 from .traffic_xml import verified_scope as traffic_verified_scope
+from .tx_rates import TxRates, attach_rates
 from .vendor_runtime import discover_runtime
 from .verdict import build_wiring_summary, evaluate_verdict
 
@@ -591,19 +592,23 @@ def _wait_poll_slice(job: Job, seconds: float) -> bool:
 
 def _sleep_duration_cancellable(
     job: Job, bridge: TclBridge, duration_sec: float, sanity: dict,
-) -> None:
+) -> dict[str, TxRates]:
+    rates = defaultdict(TxRates)
     started = time.monotonic()
     deadline = started + float(duration_sec)
     while not job.cancelled:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return
+            break
         _wait_poll_slice(job, min(LIVE_POLL_SECONDS, remaining))
         if job.cancelled:
-            return
+            break
         poll = json.loads(bridge.eval(
             "stage2_traffic_live_poll $::stage2_ports", timeout_s=30, start_if_needed=False,
         ))
+        for handle, sample in poll.get("tx_rates", {}).items():
+            if sample:
+                rates[handle].observe(sample)
         if poll.get("silent_rx_sig_frames"):
             sample = {"elapsed_s": round(time.monotonic() - started, 3),
                       "rx_sig_frames": poll["silent_rx_sig_frames"]}
@@ -616,6 +621,7 @@ def _sleep_duration_cancellable(
             sanity["last_generator_states"] = poll["generator_states"]
             with _lock:
                 job.details["generator_states"] = poll["generator_states"]
+    return rates
 
 
 def _poll_sequencer_until_done(job: Job, bridge: TclBridge) -> None:
@@ -714,7 +720,27 @@ def _run_live_execution(
         )
         return json.loads(rows_json)
 
-    if method == "traffic":
+    if method == "protocol":
+        bridge.eval("stage2_protocol_live_start", timeout_s=60, start_if_needed=False)
+        deadline = time.monotonic() + LIVE_PROTOCOL_TIMEOUT_SECONDS
+        while not job.cancelled and time.monotonic() < deadline:
+            poll = json.loads(
+                bridge.eval("stage2_protocol_live_poll", timeout_s=30, start_if_needed=False)
+            )
+            if poll.get("all_up", False):
+                break
+            _wait_poll_slice(job, LIVE_POLL_SECONDS)
+        if job.cancelled:
+            return []
+
+    if method in {"traffic", "protocol"}:
+        collect = (
+            "stage2_traffic_live_collect $::stage2_ports" if method == "traffic"
+            else f"stage2_protocol_live_collect {literal(params)} $::stage2_ports"
+        )
+        if method == "protocol" and not params.get("streams"):
+            return json.loads(bridge.eval(collect, timeout_s=60, start_if_needed=False))
+
         def measure(observation):
             start_raw = bridge.eval(
                 "stage2_traffic_live_start $::stage2_ports",
@@ -722,15 +748,16 @@ def _run_live_execution(
             )
             _record_live_start_info(start_raw, observation)
             sanity["traffic_sent"] = True
-            _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]), observation)
+            samples = _sleep_duration_cancellable(
+                job, bridge, float(params["duration_sec"]), observation,
+            )
             if job.cancelled:
                 return []
-            return json.loads(bridge.eval(
-                "stage2_traffic_live_collect $::stage2_ports",
-                timeout_s=60, start_if_needed=False,
-            ))
+            rows = json.loads(bridge.eval(collect, timeout_s=60, start_if_needed=False))
+            return attach_rates(rows, samples, params.get("streams", []),
+                                sanity["detected_port_speed_bps"])
 
-        if params.get("prelearn"):
+        if method == "traffic" and params.get("prelearn"):
             first = sanity["prelearn"] = {"duration_sec": params["duration_sec"]}
             first["rows"] = measure(first)
             if job.cancelled:
@@ -746,34 +773,6 @@ def _run_live_execution(
             if job.cancelled:
                 return []
         return measure(sanity)
-
-    if method == "protocol":
-        bridge.eval("stage2_protocol_live_start", timeout_s=60, start_if_needed=False)
-        deadline = time.monotonic() + LIVE_PROTOCOL_TIMEOUT_SECONDS
-        while not job.cancelled and time.monotonic() < deadline:
-            poll = json.loads(
-                bridge.eval("stage2_protocol_live_poll", timeout_s=30, start_if_needed=False)
-            )
-            if poll.get("all_up", False):
-                break
-            _wait_poll_slice(job, LIVE_POLL_SECONDS)
-        if job.cancelled:
-            return []
-        if params.get("streams"):
-            start_raw = bridge.eval(
-                "stage2_traffic_live_start $::stage2_ports",
-                timeout_s=60, start_if_needed=False,
-            )
-            _record_live_start_info(start_raw, sanity)
-            sanity["traffic_sent"] = True
-            _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]), sanity)
-            if job.cancelled:
-                return []
-        rows_json = bridge.eval(
-            f"stage2_protocol_live_collect {literal(params)} $::stage2_ports",
-            timeout_s=60, start_if_needed=False,
-        )
-        return json.loads(rows_json)
 
     if method == "native":
         exec_kind = bridge.eval(

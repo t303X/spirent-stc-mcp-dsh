@@ -61,6 +61,20 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 真机台架可设置 `link_settle_sec`（默认 0，最多 120 秒），让交换机在链路 UP 后有时间进入转发状态。双向三层 RFC 2544 在 `stream` 内成对指定 `src_gateway` 和 `dst_gateway` 的 IP、MAC。固定流可显式选择 `prelearn=true` 在原连接上多跑一轮，先记录首轮数据，再确认停流并清零计数。回执的 `sanity.prelearn` 保留首轮证据，`rows` 对应第二轮。两轮发流均需纳入确认方案。
 
+### 核对低速发流
+
+在千兆口上，64 kbps 对应 0.0064% 线速。TestCenter 5.18 的 RFC 2544 吞吐搜索默认分辨率为 1%，最小可设 0.001%，分别对应 10 Mbps 和 10 kbps。需要更细的对照时，用 `stc_traffic` 分别提交固定 `rate_bps`，每次一个档位。低速配置已通过离线 XML 回读，板卡实际能否发准仍需实测。
+
+| 配置 | 发送速率的比较口径 |
+|---|---|
+| 固定流或协议随流的 `rate_pps` | 比较 `tx_target_pps` 和 `tx_pps` |
+| `rate_bps` 或 `rate_percent` | 比较 `tx_target_bps` 和 `tx_l1_bps`。百分比使用发送口实测协商速率换算。另列 `tx_bps` 表示帧比特率 |
+| RFC 2544 吞吐、时延、丢包 | 按原厂结果行读取 IntendedBpsLoad、OfferedBpsLoad 和 OfferedFPSLoad。双向结果是发送口合计，原有 `throughput_mbps` 对应 MbpsLineRate。无损吞吐要看 `throughput_pct` 和丢帧情况 |
+
+固定流复用原厂 TxStreamResults，依据见 5.18 的 `HltAPI/SourceCode/trafficConfigTable.tcl`、`HltAPI/SampleScripts/hltapi/HLTAPI_ScaleTrafficTest.tcl`、`SampleScripts/ProcessingRealtimeResults.tcl` 和 `capabilities/api_catalog.json`。每轮独立取样，发流中跳过首次更新、重复和倒退的 CounterTimestamp。记录有效样本数、最小值、最大值及均值。少于两个有效样本或缺少换算所需的协商速率时，偏差留空。短测可能采不到足够的样本。
+
+`tx_rate_error_pct` 为（实发速率 − 目标速率）÷ 目标速率 × 100%。正值表示发得偏快。该值只描述仪表报告的发送偏差，不参与丢包和时延判定，也不能单独证明串行链路带宽或仪表绝对精度。
+
 ## 真机边界
 
 - 默认读取 `config/labs.json`。服务进程可用环境变量 `STC_LABS_FILE` 指定本地台架文件，替换默认列表。仅开放文件中明确配置为 `mode="live"` 的台架及其端口。台架名和唯一匹配的机箱地址均可用。单独提供 IP 不能启用真机。

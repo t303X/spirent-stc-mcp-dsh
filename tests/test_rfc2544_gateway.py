@@ -36,6 +36,22 @@ def test_routed_pair_needs_two_unicast_next_hops():
         RFC2544(**args)
 
 
+def test_throughput_search_resolution_matches_518_wizard():
+    args = routed_pair()
+    args["search"] = dict(min_pct=0.0064, start_pct=0.0512, max_pct=0.2048,
+                          resolution_pct=0.001, step_pct=0.001)
+    request = RFC2544(**args)
+    assert request.search.model_dump() == {"mode": "binary", **args["search"]}
+    saved = request.model_dump(mode="json", exclude_none=True)
+    assert "vlan_pcp" not in saved["stream"]
+    assert RFC2544.model_validate(saved) == request
+    saved["stream"]["vlan_id"] = 100
+    assert RFC2544.model_validate(saved).stream.vlan_pcp == 0
+    args["search"]["resolution_pct"] = 0.0001
+    with pytest.raises(ValueError, match=r"resolution_pct >= 0\.001.*rate_bps"):
+        RFC2544(**args)
+
+
 def test_routed_offline_wizard_verifies_both_gateways(tmp_path, monkeypatch):
     try:
         discover_runtime()

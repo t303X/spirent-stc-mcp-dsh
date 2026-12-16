@@ -13,6 +13,14 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+# The 5.18 summaries report wire load across all transmitters. In particular
+# a two-way 10% trial on 1 Gbps ports has IntendedBpsLoad=200_000_000.
+_RFC2544_TX = {
+    "IntendedBpsLoad": ("tx_target_bps", "num"),
+    "OfferedBpsLoad": ("tx_l1_bps", "num"),
+    "OfferedFPSLoad": ("tx_pps", "num"),
+}
+
 _BENCH_SPECS: dict[tuple[str, str], tuple[tuple[str, ...], dict[str, tuple[str, str]]]] = {
     ("rfc2544", "throughput"): (
         ("Rfc2544ThroughputPerFrameSizeResult",),
@@ -22,6 +30,7 @@ _BENCH_SPECS: dict[tuple[str, str], tuple[tuple[str, ...], dict[str, tuple[str, 
             "IntendedLoad": ("intended_load", "num"),
             "OfferedLoad": ("offered_load", "num"),
             "OfferedPCTLoad": ("offered_pct", "num"),
+            **_RFC2544_TX,
             "ThroughputRate": ("throughput_pct", "num"),
             "ForwardingRate": ("throughput_fps", "num"),
             "MbpsLineRate": ("throughput_mbps", "num"),
@@ -34,6 +43,7 @@ _BENCH_SPECS: dict[tuple[str, str], tuple[tuple[str, ...], dict[str, tuple[str, 
     ("rfc2544", "latency"): (
         ("Rfc2544LatencyPerLoadResult",),
         {
+            **_RFC2544_TX,
             "TrialNum": ("trial", "num"),
             "FrameSize": ("frame_size", "num"),
             "IntendedLoad": ("load_pct", "num"),
@@ -47,6 +57,7 @@ _BENCH_SPECS: dict[tuple[str, str], tuple[tuple[str, ...], dict[str, tuple[str, 
     ("rfc2544", "frame_loss"): (
         ("Rfc2544FrameLossPerLoadResult",),
         {
+            **_RFC2544_TX,
             "TrialNum": ("trial", "num"),
             "FrameSize": ("frame_size", "num"),
             "IntendedLoad": ("load_pct", "num"),
@@ -259,6 +270,19 @@ def _query_mapped_table(
     return rows
 
 
+def _add_rate_error(row: dict[str, Any]) -> None:
+    for field, _ in _RFC2544_TX.values():
+        if field in row:
+            if row[field] < 0:
+                del row[field]
+            else:
+                row["tx_rate_source"] = "rfc2544_aggregate"
+    target = row.get("tx_target_bps")
+    offered = row.get("tx_l1_bps")
+    if target and offered is not None:
+        row["tx_rate_error_pct"] = (offered - target) * 100 / target
+
+
 def collect_bench_rows(db_path: Path, method: str, params: dict[str, Any]) -> list[dict[str, Any]]:
     """Read RFC 2544 / 2889 rows from ``db_path`` using Python sqlite3."""
     test_type = str(params.get("test_type", ""))
@@ -273,6 +297,9 @@ def collect_bench_rows(db_path: Path, method: str, params: dict[str, Any]) -> li
         for table in tables:
             if table in available:
                 rows = _query_mapped_table(con, table, col_map)
+                if "IntendedBpsLoad" in col_map:
+                    for row in rows:
+                        _add_rate_error(row)
                 if rows or table == tables[-1]:
                     return rows
     raise ValueError(f"Expected benchmark result table {tables} not found in {db_path.name}")
