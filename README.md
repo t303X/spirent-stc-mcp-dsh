@@ -28,7 +28,7 @@ py -3.10 -m venv .venv
 
 ## 能做什么
 
-[原厂方法包清单与 30 题对照](docs/methodology-5.18.md)收录 TestCenter 5.18 的 75 个包。已有 RFC 工具能完整处理时直接调用。需要原厂包时按目的检索，再按包名读取该包的参数，使用已有 `stc_api` 预览和确认。61 个端口类包支持离线导出，14 个包仅查询用途和依赖。详见[逐包核对结果与待复核项](docs/methodology-acceptance.md)。
+[原厂方法包清单与 30 题对照](docs/methodology-5.18.md)收录 TestCenter 5.18 的 75 个包。已有 RFC 工具能完整处理时直接调用。需要原厂包时按目的检索，再按包名读取该包的参数，使用已有 `stc_api` 预览和确认。61 个端口类包和 13 个零端口模板可离线导出。CloudStress 和 NFVI 的外部资源留空。DDOS 仅核对安装信息。详见[逐包验收结果](docs/methodology-acceptance.md)。
 
 例如，在 TestCenter 模式中说“用 RFC 6349 的原厂方法配置 TCP 吞吐测试，offline-demo 的 1/1 当客户端，1/2 当服务器，沿用原厂默认值，先给我看计划”。也可用 `stc_methods(methodology="*")` 查分类，传具体包名查端口角色、参数类型、表格列顺序和原厂默认值。
 

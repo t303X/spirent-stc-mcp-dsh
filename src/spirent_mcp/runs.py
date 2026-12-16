@@ -23,6 +23,7 @@ from .core.errors import MCPError
 from .core.safety import allowlisted, validate_chassis
 from .core.tcl import tcl_value
 from .fib_results import judgment
+from .methodology_models import session_ports
 from .native_xml import check_objects_export
 from .native_xml import verified_scope as native_verified_scope
 from .report_docx import (
@@ -361,7 +362,7 @@ def run(
         raise ValueError(f"Unsupported mode {mode!r}. Expected 'offline' or 'live'.")
     if mode == "live" and method in OFFLINE_PROTOCOLS:
         raise ValueError(f"{method} supports offline configuration only")
-    profile, chassis = resolve_lab_profile(lab, params["ports"], mode)
+    profile, chassis = resolve_lab_profile(lab, session_ports(params), mode)
     if mode == "live":
         if method == "traffic" and not params.get("duration_sec"):
             raise ValueError("Live fixed-rate traffic requires duration_sec.")
@@ -852,8 +853,9 @@ def _execute(
 
         if mode == "offline":
             script += [
-                f"set ports [stage2_open {literal(chassis)} {literal(params['ports'])}]",
-                f"puts [stage2_{method} {literal(arguments)} $ports{native_readback}]",
+                f"set ports [stage2_open {literal(chassis)} {literal(session_ports(params))}]",
+                f"puts [stage2_{method} {literal(arguments)} "
+                f"{'$ports' if params['ports'] else '{}'}{native_readback}]",
                 f"stage2_save {literal(pending.as_posix())}",
             ]
             receipt = bridge.eval("\n".join(script), timeout_s=240, start_if_needed=False)

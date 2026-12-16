@@ -1,16 +1,22 @@
 # TestCenter 5.18 原厂方法包离线验收
 
-2026-12-16 在本机 5.18.0296 对 75 个包逐项核对。61 个端口类包通过同一个服务预览、确认和离线导出，均生成原厂用例 JSON、XML、Word 与回执。另 14 个包只核对安装元数据和资源依赖。未连接机箱、启动协议、发流或执行测试序列。所有导出均为 NOT_EVALUATED。
+2026-12-16 在本机 5.18.0296 核对 75 个包。**74 个包有原厂用例 JSON、XML、Word 和回执，3967 项参数全部匹配。** 其中 17 个包重新离线导出并复测，另 57 份既有文件使用同版代码重新读取。DDOS 已核实本机包版本 1.0.0 及序列文件存在，仅提供目录信息。
 
-**如何读表**　端口按元数据次序连续分配，常规使用 offline-demo，两个六口 QoS 包使用 offline-8。按默认设置导出。字段列表示从活动命令及绑定核实的参数数目与本次检查的参数总数。集合或表各按一项统计。同名字段跨包分别计数。原有三项沿用专项核对，其他包使用通用回读。所有值均为配置值。
+| 验收范围 | 本轮证据 | 核对结果 |
+|---|---|---|
+| PPPoE 接入速率和容量 | 同一组服务端 PPP 开关受两套映射控制。启用服务端时最后写入 IP 版本。前后对比仅两项多余的 IPv6 PPP 开关从开变关 | 205/205 |
+| RFC 2889 广播转发和时延 | 原厂默认关闭学习。核对禁用列表、命令绑定及学习启动、停止两个开关。若明确要求开启而导出仍禁用则报错 | 42/42 |
+| 12 个 CloudStress / CS 模板 | 零测试端口、空主机组、实例删除关闭。核对主序列和清理分支，含 8 个子包对父模板的覆盖 | 423/423 |
+| NFVI_ANALYTICS | 零测试端口，空指标服务列表。原厂自动生成本地默认端点。已核对结果开关、地址、端口、代理和拓扑 | 无可调测试字段 |
+| 其余 57 个端口类包 | 重新读取原厂用例及 XML，核对原始请求、端口标签、序列与回执，并检查 Word | 3297/3297 |
 
-- 57 个包在本次范围内全部一致。61 个包共核对 3544 项，其中 3540 项匹配。默认值通过不代表所有自定义参数组合均可执行。
-- PPPOXRATE 和 PPPOXSCALE 的 IpVersion 为 IPv4。服务器启用映射同时打开 ServerEnableIpv6PppIf 和 ServerEnableIpv6LinkLocalPppIf，与 IPv4 映射冲突。保留原始配置，使用前需核实服务端实际协议栈。
-- RFC2889BROADCASTFORWARDING 和 RFC2889BROADCASTLATENCY 的 L2LearningMode 仅关联禁用命令，无法由活动序列验证。要求学习行为时须另核对。
+**计数范围**　按包分别统计可设置的参数和强制关闭的实例删除开关。集合与表格各算一项，CloudStress 单行负载表按可设置的列计。端口、序列结构、父包继承和 NFVI 固定配置另查，未计入参数总数。
 
-61 个包由服务入口批量验证。另用 DeepSeek Harness 的 TestCenter 模式（opencode-go / deepseek-v4.1-flash / max）独立复测三份自然语言需求。模型分别选中 RFC6349、DSCPQOSV4、RTRSCALEOSPFV2，按预览确认后导出。两口具名端点、三组六口及父包继承均与期望一致，分别核对 11、31、73 项。全部结果为离线配置记录。
+使用 offline-demo，两个六口 QoS 包使用 offline-8。零端口模板只借 1/1 初始化离线会话，最终配置无测试端口。未连接机箱、部署代理、访问外部指标服务、启动协议、执行序列或发流。所有回执均为 NOT_EVALUATED。未验证真机结果或任意自定义组合。
 
-[配置接口、选型与核对方法](methodology-5.18.md)
+本轮另用 DeepSeek Harness 的 TestCenter 模式（opencode-go / deepseek-v4.1-flash / max）独立复测 CPU 固定实例数、NFVI 指标分析、PPPoE 会话接入速率三份自然语言需求。选型、预览、确认和导出均与计划一致。此前的 RFC6349、DSCPQOSV4 和 RTRSCALEOSPFV2 会话记录仍保留。
+
+[配置方法与输入示例](methodology-5.18.md)
 
 | 原厂键 | 分类 | 端口数 | 匹配字段 | 离线核对 |
 |---|---|---:|---:|---|
@@ -20,19 +26,19 @@
 | `BGPRR_RI6` | 路由反射 | 2 | 49/49 | 通过 |
 | `BGPRR_RS4` | 路由反射 | 2 | 44/44 | 通过 |
 | `BGPRR_RS6` | 路由反射 | 2 | 49/49 | 通过 |
-| `CLOUDSTRESS_BENCHMARK_FIXEDCOUNT` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CLOUDSTRESS_BENCHMARK_FIXEDLOAD` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CLOUDSTRESS_CPUBENCHMARK_FIXEDCOUNT` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CLOUDSTRESS_CPUBENCHMARK_FIXEDLOAD` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CLOUDSTRESS_MEMORYBENCHMARK_FIXEDCOUNT` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CLOUDSTRESS_MEMORYBENCHMARK_FIXEDLOAD` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CLOUDSTRESS_NETWORKBENCHMARK_FIXEDCOUNT` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CLOUDSTRESS_NETWORKBENCHMARK_FIXEDLOAD` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CLOUDSTRESS_STORAGEBENCHMARK_FIXEDCOUNT` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CLOUDSTRESS_STORAGEBENCHMARK_FIXEDLOAD` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CS_AUTODEPLOY_AGENTS` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `CS_WORKLOAD_CAPACITY` | 云与虚拟化 | — | — | 需要 CloudStress 外部主机和代理，不适用离线端口会话 |
-| `DDOS` | 其他专项 | — | — | 专项场景，仅提供目录信息 |
+| `CLOUDSTRESS_BENCHMARK_FIXEDCOUNT` | 云与虚拟化 | 0 | 77/77 | 已核对空主机组和删除开关关闭 |
+| `CLOUDSTRESS_BENCHMARK_FIXEDLOAD` | 云与虚拟化 | 0 | 69/69 | 已核对空主机组和删除开关关闭 |
+| `CLOUDSTRESS_CPUBENCHMARK_FIXEDCOUNT` | 云与虚拟化 | 0 | 18/18 | 已核对空主机组和删除开关关闭 |
+| `CLOUDSTRESS_CPUBENCHMARK_FIXEDLOAD` | 云与虚拟化 | 0 | 19/19 | 已核对空主机组和删除开关关闭 |
+| `CLOUDSTRESS_MEMORYBENCHMARK_FIXEDCOUNT` | 云与虚拟化 | 0 | 30/30 | 已核对空主机组和删除开关关闭 |
+| `CLOUDSTRESS_MEMORYBENCHMARK_FIXEDLOAD` | 云与虚拟化 | 0 | 30/30 | 已核对空主机组和删除开关关闭 |
+| `CLOUDSTRESS_NETWORKBENCHMARK_FIXEDCOUNT` | 云与虚拟化 | 0 | 30/30 | 已核对空主机组和删除开关关闭 |
+| `CLOUDSTRESS_NETWORKBENCHMARK_FIXEDLOAD` | 云与虚拟化 | 0 | 30/30 | 已核对空主机组和删除开关关闭 |
+| `CLOUDSTRESS_STORAGEBENCHMARK_FIXEDCOUNT` | 云与虚拟化 | 0 | 30/30 | 已核对空主机组和删除开关关闭 |
+| `CLOUDSTRESS_STORAGEBENCHMARK_FIXEDLOAD` | 云与虚拟化 | 0 | 30/30 | 已核对空主机组和删除开关关闭 |
+| `CS_AUTODEPLOY_AGENTS` | 云与虚拟化 | 0 | 12/12 | 已核对空主机组和删除开关关闭 |
+| `CS_WORKLOAD_CAPACITY` | 云与虚拟化 | 0 | 48/48 | 已核对空主机组和删除开关关闭 |
+| `DDOS` | 其他专项 | — | — | 已核实 1.0.0 安装信息，未导出 |
 | `DHCPPDOPPPOXRATE` | 接入协议 | 2 | 44/44 | 通过 |
 | `DHCPPDOPPPOXSCALE` | 接入协议 | 2 | 41/41 | 通过 |
 | `DHCPRATE` | 接入协议 | 2 | 11/11 | 通过 |
@@ -44,20 +50,20 @@
 | `IPTV_MULTICHANNEL` | 组播与 IPTV | 2 | 48/48 | 通过 |
 | `ISIS_CONVERGENCE` | 路由收敛 | 3 | 72/72 | 通过 |
 | `ISIS_SR_TE_CONVERGENCE` | 路由收敛 | 4 | 127/127 | 通过 |
-| `NFVI_ANALYTICS` | 云与虚拟化 | — | — | 依赖外部 MetricsService，无独立端口配置 |
+| `NFVI_ANALYTICS` | 云与虚拟化 | 0 | 无可调字段 | 已核对结果开关和本地默认端点 |
 | `PING_TEST` | 连通性 | 2 | 9/9 | 通过 |
 | `PPPOL2TPV2RATE` | 接入协议 | 2 | 55/55 | 通过 |
 | `PPPOL2TPV2SCALE` | 接入协议 | 2 | 68/68 | 通过 |
-| `PPPOXRATE` | 接入协议 | 2 | 102/103 | 默认映射冲突，IpVersion |
-| `PPPOXSCALE` | 接入协议 | 2 | 101/102 | 默认映射冲突，IpVersion |
+| `PPPOXRATE` | 接入协议 | 2 | 103/103 | 通过 |
+| `PPPOXSCALE` | 接入协议 | 2 | 102/102 | 通过 |
 | `RFC2544BACKTOBACK` | RFC 2544 | 2 | 83/83 | 通过 |
 | `RFC2544FRAMELOSS` | RFC 2544 | 2 | 86/86 | 通过 |
 | `RFC2544LATENCY` | RFC 2544 | 2 | 81/81 | 通过 |
 | `RFC2544THROUGHPUT` | RFC 2544 | 2 | 85/85 | 通过 |
 | `RFC2889ADDRCACHECAPACITY` | RFC 2889 | 3 | 32/32 | 通过 |
 | `RFC2889ADDRLEARNRATE` | RFC 2889 | 3 | 20/20 | 通过 |
-| `RFC2889BROADCASTFORWARDING` | RFC 2889 | 2 | 22/23 | 仅关联禁用命令，L2LearningMode |
-| `RFC2889BROADCASTLATENCY` | RFC 2889 | 2 | 18/19 | 仅关联禁用命令，L2LearningMode |
+| `RFC2889BROADCASTFORWARDING` | RFC 2889 | 2 | 23/23 | 通过 |
+| `RFC2889BROADCASTLATENCY` | RFC 2889 | 2 | 19/19 | 通过 |
 | `RFC2889EFF` | RFC 2889 | 2 | 27/27 | 通过 |
 | `RFC2889FORWARDINGRATE` | RFC 2889 | 2 | 25/25 | 通过 |
 | `RFC2889FP` | RFC 2889 | 2 | 21/21 | 通过 |

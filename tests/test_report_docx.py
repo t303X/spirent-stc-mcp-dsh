@@ -17,6 +17,19 @@ from spirent_mcp.traffic_models import Protocol, Traffic
 from spirent_mcp.verdict import build_wiring_summary
 
 
+def test_portless_template_reports_dependencies_instead_of_dut_wiring(tmp_path):
+    record = report_docx.build_case_record({
+        "method": "methodology", "mode": "offline", "state": "exported",
+        "params": {"methodology": "NFVI_ANALYTICS", "settings": {}, "ports": [],
+                   "port_groups": {}},
+    })
+    doc = Document(report_docx.write_cases_docx(tmp_path / "nfvi.docx", [record]))
+    text = " ".join(c.text for row in doc.tables[0].rows for c in row.cells)
+    assert "无测试端口" in text and "指标服务" in text
+    assert "1/1 初始化" in text and "按第 5 行测试拓扑接线" not in text
+    assert "未采集数据" in text and not doc.inline_shapes
+
+
 def test_render_topology_png_handles_roles_and_paths():
     lab = {
         "chassis": "10.0.0.10",

@@ -48,6 +48,8 @@ def _read(node, prop, row=None):
 
 class _Bindings:
     def __init__(self, root, steps, expected):
+        self.seq = root.find("Sequencer")
+        self.ppp_layers = {}
         self.nodes = {t.get("id"): (t, e) for t, e in zip(steps, expected, strict=True)}
         self.props = {p.get("id"): p for p in root.iter("StmExposedProperty")}
         self.ids = {p.get("EpMetaPropertyName"): i for i, p in self.props.items()}
@@ -68,12 +70,64 @@ class _Bindings:
             return [(p, values[p.attrib["EpMetaPropertyName"]]) for p in dest]
         return []
 
+    def pppox_stack(self, server, specs, settings):
+        # Both switches write the same three lower PPP layers. A layer is needed
+        # only for an enabled server AND an IP version selected for that server.
+        def flags(name):
+            value = settings.get(name, specs[name]["property_value"])
+            return dict(self._destinations(name, value))
+
+        versions, enabled = flags("IpVersion"), flags(server)
+        shared = versions.keys() & enabled.keys()
+        verify({p.get("EpMetaPropertyName") for p in shared}, {
+            "ServerEnableIpv4PppIf", "ServerEnableIpv6PppIf", "ServerEnableIpv6LinkLocalPppIf",
+        }, "PPPoE server stack mappings")
+        self.ppp_layers = {p: versions[p] == enabled[p] == "True" for p in shared}
+
+    def learning_off(self, value):
+        # 5.18 broadcast methods disable the enclosing command in the sequencer.
+        # Only confirm OFF when both mapped switches also say OFF in the export.
+        mapper = self.maps[self.ids["L2LearningMode"]]
+        if not _matches(value, False, "BOOLEAN") or mapper.get("MapType") != "DIRECT":
+            return False
+        props = {p.get("EpMetaPropertyName"): p
+                 for p, _ in self._destinations("L2LearningMode", value)}
+        if set(props) != {"StartL2Learning", "StopL2Learning"}:
+            return False
+        (ref,) = targets(props["StartL2Learning"], "ScriptableExposedProperty")
+        if ref in self.nodes or ref not in self.seq.get("DisabledCommandList", "").split():
+            return False
+        if not any(ref in n.get("CommandList", "").split() for n, _ in self.nodes.values()):
+            return False
+        tag = "spirent.methodology.ExecuteWithTagsCommand"
+        (node,) = [n for n in self.seq.iter(tag) if n.get("id") == ref]
+        commands = json.loads(node.attrib["CmdJsonString"])["command_list"]
+        if len(commands) != 2:
+            return False
+        for i, action in enumerate(("Start", "Stop")):
+            prop = props[f"{action}L2Learning"]
+            if (targets(prop, "ScriptableExposedProperty") != [ref]
+                    or prop.get("EpPropertyJsonId") != f"command_list[{i}].enable"
+                    or commands[i]["command_name"] != f"L2Learning{action}Command"
+                    or _read(node, prop) is not False):
+                return False
+        return not any(
+            cmd["command_name"] in ("L2LearningStartCommand", "L2LearningStopCommand")
+            for n, _ in self.nodes.values() if n.tag == tag
+            for cmd in json.loads(n.attrib["CmdJsonString"])["command_list"]
+        )
+
     def check(self, name, value, row=None):
         """True for all verified, False for mismatch, None for unresolved bindings."""
         try:
             found = False
             for prop, expected in self._destinations(name, value):
-                for target in targets(prop, "ScriptableExposedProperty"):
+                refs = targets(prop, "ScriptableExposedProperty")
+                if prop in self.ppp_layers:
+                    expected = self.ppp_layers[prop]
+                    if len(refs) != 1 or refs[0] not in self.nodes:
+                        return False
+                for target in refs:
                     if target in self.nodes:
                         node, template = self.nodes[target]
                         try:
@@ -107,7 +161,7 @@ class _Bindings:
 
 def check_generic(root, steps, params: dict) -> dict:
     """Separate caller overrides from vendor defaults, which may include inactive options."""
-    from .methodology import linked_nodes
+    from .methodology import package_commands
 
     key, settings = params["methodology"], params["settings"]
     parent = metadata(key).get("base_methodology", {})
@@ -115,7 +169,7 @@ def check_generic(root, steps, params: dict) -> dict:
     (config,) = root.iter("StmExposedConfig")
     verify(config.get("MethodologyKey"), source, "methodology template")
     template = xml_root(PACKAGES / source / "sequencer.xml")
-    expected = list(linked_nodes(template.find("Sequencer")))
+    expected = package_commands(template, key)
     if not steps or [e.tag for e in steps] != [e.tag for e in expected]:
         raise ValueError(f"Active command sequence differs from {source}")
     bindings = _Bindings(root, steps, expected)
@@ -123,13 +177,24 @@ def check_generic(root, steps, params: dict) -> dict:
         verify(bindings.check(name, value), True, f"parent override {name}")
     verified, unverified = [], []
     specs = setting_specs(key)
+    if key in ("PPPOXRATE", "PPPOXSCALE"):
+        server = "EnablePppoxServer" if key == "PPPOXRATE" else "ServerEnablePppox"
+        bindings.pppox_stack(server, specs, settings)
+
+    def check(name, value):
+        if name == "L2LearningMode" and key in (
+            "RFC2889BROADCASTFORWARDING", "RFC2889BROADCASTLATENCY",
+        ):
+            return bindings.learning_off(value)
+        return bindings.setting(specs[name], value)
+
     for name, value in settings.items():
-        matched = bindings.setting(specs[name], value)
+        matched = check(name, value)
         if matched is False:
             raise ValueError(f"Compiled methodology parameter mismatch: {name}")
         (verified if matched else unverified).append(name)
     defaults = {
-        name: bindings.setting(spec, spec.get("table", spec.get("property_value")))
+        name: check(name, spec.get("table", spec.get("property_value")))
         for name, spec in specs.items() if name not in settings
     }
     scope = ["active_sequence", "methodology_template"]

@@ -16,11 +16,14 @@ from .fib import FibSearch, FibTest
 from .http_test import HttpTest
 from .methodology_models import (
     FIELDS,
+    PACKAGES,
     MethodologyPlan,
     describe_ports,
     describe_setting,
     exclusion,
     inventory,
+    metadata,
+    resource_only,
     setting_specs,
 )
 from .report_docx import sanitize_docx_filename
@@ -97,6 +100,9 @@ def _methodology_index(query: str) -> dict[str, Any]:
         if reason := exclusion(key):
             result["catalog_only"] = {key: reason}
             result["offline_plans"] = []
+            if key == "DDOS" and (PACKAGES / key / "meta.json").is_file():
+                result["installed_version"] = metadata(key).get("version")
+                result["sequence_present"] = (PACKAGES / key / "sequencer.xml").is_file()
         else:
             result["offline_plans"] = [key]
             result["port_groups"] = describe_ports(key)
@@ -108,6 +114,13 @@ def _methodology_index(query: str) -> dict[str, Any]:
             result["settings"] = {
                 name: describe_setting(spec) for name, spec in setting_specs(key).items()
             }
+            if resource_only(key):
+                result["offline_scope"] = (
+                    "零测试端口，ports=[]。仅用 1/1 初始化离线会话。"
+                    + ("外部指标服务列表为空，保留本地默认端点，未采集数据。"
+                       if key == "NFVI_ANALYTICS" else
+                       "主机组留空，禁止实例删除，不执行代理部署。实测需要主机和代理。")
+                )
     else:
         matches = {
             key: item for key, item in catalog.items()

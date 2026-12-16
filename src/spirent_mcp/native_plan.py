@@ -27,7 +27,7 @@ from pydantic import (
 )
 
 from .fib import FibSearch
-from .methodology_models import MethodologyPlan
+from .methodology_models import MethodologyPlan, session_ports
 from .runs import ROOT, validate_lab
 
 Ref = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
@@ -1033,8 +1033,8 @@ def _prune_pending(now: float) -> None:
 def preview(
     lab: str, plan: Objects | RecipePlan | MethodologyPlan | FibSearch, mode: str = "offline"
 ) -> dict:
-    validate_lab(lab, plan.ports, mode)
     parameters = plan.model_dump(mode="json", exclude_none=True)
+    validate_lab(lab, session_ports(parameters), mode)
     if isinstance(plan, FibSearch):
         if mode != "offline":
             raise ValueError("OSPF FIB search is offline only")
@@ -1050,6 +1050,9 @@ def preview(
              "EnableResourceCheck": False},
             {"op": "SaveAsXml", "expected_sequencer": "IDLE"},
         ]
+        if not plan.ports:
+            steps[0].update(offline_session_ports=session_ports(parameters),
+                            machine_bindings=[], resource_bindings=[])
     elif isinstance(plan, Objects):
         _validate_steps(plan.ports, plan.steps)
         steps = [step.model_dump(mode="json", exclude_none=True) for step in plan.steps]

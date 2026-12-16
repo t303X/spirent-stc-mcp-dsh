@@ -38,7 +38,8 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 ## 原厂 Methodology 离线配置
 
 - 用户指定方法包或高层工具无法完整表达目标时，先按目的或标准号查 `stc_methods(methodology="关键词")`，再只读候选包名。能用现有 RFC 工具完整处理时直接用。请核对测量对象、流量方向和判据，目录命中只表示相关。不要按包名猜能力、创建底层替代算法或把同类测试混用。
-- 按 `port_groups` 顺序给 `ports`。每组一口或原厂 default_count 分配时自动绑定。自定义数量时，另填 `port_groups` 字典（property 对应端口数组，拼接后与 ports 同序）。ordered_tags 固定对应组内端口顺序。口数不足时说明缺口，不能复用同一口。
+- CloudStress、CS 和 NFVI_ANALYTICS 用零端口模板，填 `ports=[]`。1/1 仅用于初始化本机离线会话，不进导出配置。不索要主机地址、服务地址或凭据。CloudStress 主机组留空，实例删除强制关闭。NFVI 指标服务列表留空，保留软件自带的本地默认端点。均不执行部署、采集或测试序列。
+- 端口类包按 `port_groups` 顺序给 `ports`。每组一口或原厂 default_count 分配时自动绑定。自定义数量时，另填 `port_groups` 字典（property 对应端口数组，拼接后与 ports 同序）。ordered_tags 固定对应组内端口顺序。口数不足时说明缺口，不能复用同一口。
 - 通用包仅传显式指定的 settings，默认值留在原厂模板。标量按 type，集合用数组，表格按 columns 顺序填二维数组，端口标签取 ordered_tags。未暴露的字段不猜、不补，明确说明限制。预览时结合查包结果写清实际负载、时长、关键默认和端口角色。回执区分已核对、未核对和与默认值不符的参数。遇到 different_defaults 必须列名提示复核。
 
 - 直接按包名查 `stc_methods` 后提交 `plan`。包名和 Methodology 不属于原生对象目录，无需用 `search` 或 `describe` 查它们。DHCP 两包的二分搜索内置于原厂序列，没有 SearchMode 参数。下列三项的 Expected 字段都属于原厂通过条件，预览和离线导出时照实列出，是否达标待测。

@@ -6,7 +6,15 @@ from xml.etree.ElementTree import Element
 from .benchmark_xml import targets, verify, verify_active, xml_root
 from .methodology_bgp import check_bgp
 from .methodology_dhcp import check_dhcp
-from .methodology_models import FIELDS, MethodologyPlan, metadata, setting_specs, vendor_value
+from .methodology_models import (
+    FIELDS,
+    MethodologyPlan,
+    cloud_package,
+    metadata,
+    resource_only,
+    setting_specs,
+    vendor_value,
+)
 from .methodology_readback import check_generic
 
 _BGP = ("PortGroupWestPortGroup", "PortGroupEastPortGroup")
@@ -37,8 +45,10 @@ def test_case(params: dict) -> dict:
         group.update(bring_online=False, ports=mapped)
     for group in case.get("resource_groups", []):
         group["resource_list"] = []
-    if case.get("machine_groups"):
-        raise ValueError("Offline methodology must not use machine groups")
+    for group in case.get("machine_groups", []):
+        if not resource_only(key):
+            raise ValueError("Unexpected machine groups in a port methodology")
+        group["machines"] = []
     specs = setting_specs(key) if plan.settings else {}
     for group in case["property_groups"]:
         props = group["test_properties"]
@@ -49,13 +59,28 @@ def test_case(params: dict) -> dict:
             )]
         for prop in props:
             name = prop["property"]
+            if cloud_package(key) and "table" in prop:
+                for i, col in enumerate(prop["column_definitions"]):
+                    field = col["property"]
+                    if field in plan.settings:
+                        prop["table"][0][i] = vendor_value(specs[field], plan.settings[field])
             if name in plan.settings:
                 field = "table" if "column_definitions" in prop else "property_value"
                 prop[field] = vendor_value(specs[name], plan.settings[name])
-            elif name in ("EnableUserScript", "EnableRunOnRemoteMachine"):
+            elif name in (
+                "EnableUserScript", "EnableRunOnRemoteMachine", "EnableEotDeleteInstances",
+            ):
                 prop["property_value"] = "False"
             elif key in ("DHCPRATE", "DHCPSCALE") and name == "DhcpEncapsulation":
                 prop["property_value"] = "IPv4"
+    if key in ("PPPOXRATE", "PPPOXSCALE"):
+        # In 5.18 the server switch also writes the three PPP interface flags.
+        # Apply the IP version last when enabled, and let an explicit disable win.
+        switch = "EnablePppoxServer" if key == "PPPOXRATE" else "ServerEnablePppox"
+        if plan.settings.get(switch, True):
+            case["property_groups"].sort(key=lambda group: any(
+                prop["property"] == "IpVersion" for prop in group["test_properties"]
+            ))
     return case
 
 
@@ -72,6 +97,26 @@ def linked_nodes(node: Element, excluded: frozenset[str] = frozenset()):
                 continue
             yield child
             yield from linked_nodes(child, disabled)
+
+
+def package_commands(root: Element, key: str) -> list[Element]:
+    (seq,) = root.findall("Sequencer")
+    verify_active(seq)
+    commands = list(linked_nodes(seq))
+    if not commands:
+        raise ValueError("No active methodology sequence")
+    if cloud_package(key):
+        # CloudStress stores teardown timing in a separate conditional cleanup
+        # branch. Verify its binding even though instance deletion stays off.
+        (ref,) = targets(seq, "SequencerFinalizeType")
+        verify(seq.get("CleanupCommand"), ref, "CloudStress cleanup binding")
+        (cleanup,) = [n for n in root.findall("SequencerGroupCommand") if n.get("id") == ref]
+        verify_active(cleanup)
+        disabled = frozenset(seq.get("DisabledCommandList", "").split())
+        if ref in disabled:
+            raise ValueError("Disabled CloudStress cleanup group")
+        commands.extend(linked_nodes(cleanup, disabled))
+    return commands
 
 
 def check_export(path, params: dict) -> dict:
@@ -108,11 +153,7 @@ def check_export(path, params: dict) -> dict:
             verify(sorted(p.get("Location") for p in bound),
                    sorted(f"//(Offline)/{name}" for name in bindings[role]), f"{role} port binding")
     verify(len(set(tags)), len(tags), "distinct methodology roles")
-    (seq,) = root.findall("Sequencer")
-    verify_active(seq)
-    steps = list(linked_nodes(seq))
-    if not steps:
-        raise ValueError("No active methodology sequence")
+    steps = package_commands(root, key)
     if key in FIELDS:
         checked = (check_bgp(root, steps, settings) if key == "RTRSCALEBGP"
                    else check_dhcp(root, steps, key, settings))
@@ -121,9 +162,29 @@ def check_export(path, params: dict) -> dict:
                    "verified_settings": checked}
     else:
         details = check_generic(root, steps, params)
+    if resource_only(key):
+        if key == "NFVI_ANALYTICS":
+            (start,) = [s for s in steps if s.tag == "spirent.methodology.StartOfTestCommand"]
+            verify(start.get("CreateDefaultNfviRealTimeResults"), "TRUE", "NFVI result setup")
+            (service,) = root.iter("spirent.methodology.stm.MetricsService")
+            for name, expected in {"InfluxDbHost": "localhost", "InfluxDbPort": "80",
+                                   "GrafanaUrl": "http://localhost/grafana",
+                                   "MetricsProxyInfo": "", "NfviTopology": "",
+                                   "NfviAbstractTopology": ""}.items():
+                verify(service.get(name), expected, f"NFVI default {name}")
+            details["verified_scope"].extend(["nfvi_result_setup", "local_metrics_defaults"])
+        else:
+            verify(any(t.tag.endswith((".MachineSet", ".MachineSetDeploymentParams"))
+                       for t in root.iter()), False, "no CloudStress machine bindings")
+            verify("EnableEotDeleteInstances" in details["verified_settings"], True,
+                   "instance deletion disabled")
+            details["verified_scope"].extend(["no_machines", "cleanup_branch", "deletion_off"])
+        scope = ["zero_ports"]
+    else:
+        scope = ["offline_ports", "port_group_tags"]
     return {
         **details,
-        "verified_scope": ["offline_ports", "port_group_tags", *details["verified_scope"]],
+        "verified_scope": [*scope, *details["verified_scope"]],
         "port_groups": params.get("port_groups") or dict(zip(roles, names, strict=True)),
         "sequencer_state": "IDLE",
         "resource_check": False,

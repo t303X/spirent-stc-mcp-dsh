@@ -41,11 +41,23 @@ def inventory() -> dict:
     return json.loads(INDEX.read_text(encoding="utf-8"))
 
 
+def cloud_package(key: str) -> bool:
+    return key.startswith(("CLOUDSTRESS_", "CS_"))
+
+
+def resource_only(key: str) -> bool:
+    return key == "NFVI_ANALYTICS" or cloud_package(key)
+
+
+def session_ports(params: dict) -> list[str]:
+    # HltAPI/SourceCode/Session.tcl rejects empty -port_list even in offline mode.
+    # RunMethodologyTest replaces this temporary project with the portless template.
+    if params.get("kind") == "methodology" and resource_only(params["methodology"]):
+        return ["1/1"]
+    return params["ports"]
+
+
 def exclusion(key: str) -> str | None:
-    if key.startswith(("CLOUDSTRESS_", "CS_")):
-        return "需要 CloudStress 外部主机和代理，不适用离线端口会话"
-    if key == "NFVI_ANALYTICS":
-        return "依赖外部 MetricsService，无独立端口配置"
     if key == "DDOS":
         return "专项场景，仅提供目录信息"
     if not (PACKAGES / key / "meta.json").is_file():
@@ -95,6 +107,25 @@ def setting_specs(methodology: str) -> dict[str, dict[str, Any]]:
              for s in group["test_properties"]}
     if methodology in FIELDS:
         return {key: props[key] for key in FIELDS[methodology]}
+    if cloud_package(methodology):
+        props["EnableEotDeleteInstances"]["property_value"] = "False"
+        props["EnableEotDeleteInstances"]["acceptable_values"] = [False]
+        # Each bundled load profile has one row. Keep template IDs, filenames
+        # and target devices fixed, exposing only its typed load columns.
+        for spec in list(props.values()):
+            if "table" not in spec:
+                continue
+            (row,) = spec["table"]
+            for col, value in zip(spec["column_definitions"], row, strict=True):
+                if not _editable(col):
+                    continue
+                field = col["property"]
+                column = {**col, "property_value": value}
+                if col["property_value_type"] in ("INTEGER", "FLOAT"):
+                    column.setdefault("minimum", 0)
+                    if col.get("units") == "%":
+                        column.setdefault("maximum", 100)
+                props[field] = column
     labels = [p["tag_name"] for g in meta["port_groups"] for p in g["ports"] if "tag_name" in p]
     for spec in props.values():
         for col in spec.get("column_definitions", []):
@@ -213,8 +244,8 @@ class MethodologyTest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     methodology: str = Field(description="Exact installed package key from offline_plans")
     ports: list[Port] = Field(
-        min_length=1, max_length=8,
-        description="Ports in vendor group order, or specify port_groups for custom assignments.",
+        max_length=8,
+        description="Ports in vendor group order. Use [] only for resource-only templates.",
     )
     settings: dict[str, Setting] = Field(
         default_factory=dict,
@@ -223,6 +254,10 @@ class MethodologyTest(BaseModel):
 
     @model_validator(mode="after")
     def validate_settings(self) -> MethodologyTest:
+        if resource_only(self.methodology) != (not self.ports):
+            raise ValueError("Only resource-only templates require ports=[]")
+        if self.settings.get("EnableEotDeleteInstances", False) is not False:
+            raise ValueError("Offline packages cannot enable instance deletion")
         if len(set(self.ports)) != len(self.ports):
             raise ValueError("Duplicate methodology ports")
         if self.methodology in FIELDS and len(self.ports) != 2:
@@ -282,6 +317,8 @@ class MethodologyTest(BaseModel):
         return self
 
     def effective_settings(self) -> dict[str, Setting]:
+        if cloud_package(self.methodology):
+            return {**self.settings, "EnableEotDeleteInstances": False}
         if self.methodology not in FIELDS:
             return self.settings.copy()
         defaults = {k: default_value(v) for k, v in setting_specs(self.methodology).items()}

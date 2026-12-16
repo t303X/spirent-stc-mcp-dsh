@@ -58,6 +58,18 @@ def test_real_stdio_surface_and_offline_guards():
             assert set(index["offline_plans"]).isdisjoint(index["catalog_only"])
             assert set(index["offline_plans"]) | set(index["catalog_only"]) == set(keys)
             assert "settings" not in index
+            assert "DDOS" in index["catalog_only"]
+            if "NFVI_ANALYTICS" in index["offline_plans"]:
+                nfvi = await call("stc_methods", methodology="NFVI_ANALYTICS")
+                assert nfvi["port_groups"] == [] and nfvi["settings"] == {}
+                assert "ports=[]" in nfvi["offline_scope"]
+                plan = await call("stc_api", request={
+                    "action": "plan", "lab": "offline-demo", "mode": "offline",
+                    "plan": {"kind": "methodology", "methodology": "NFVI_ANALYTICS",
+                             "ports": [], "settings": {}},
+                })
+                assert plan["parameters"]["ports"] == []
+                assert plan["steps"][0]["offline_session_ports"] == ["1/1"]
             if "PING_TEST" in index["offline_plans"]:
                 ping = await call("stc_methods", methodology="PING_TEST")
                 assert ping["settings"]["PingConfiguration"]["type"] == "TABLE"

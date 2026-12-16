@@ -11,6 +11,7 @@ from spirent_mcp.methodology_models import (
     exclusion,
     inventory,
     metadata,
+    resource_only,
     setting_specs,
 )
 
@@ -52,11 +53,65 @@ def test_package_and_port_scope():
     for ports in (["1/1"], ["1/1", "1/1"], ["1/1", "1/2", "1/3"], ["1/1", "//(Offline)/1/2"]):
         with pytest.raises(ValidationError):
             MethodologyTest(methodology="DHCPRATE", ports=ports)
-    for key in ("NFVI_ANALYTICS", "../RTRSCALEBGP", "CS_AUTODEPLOY_AGENTS", "DDOS"):
+    for key in ("../RTRSCALEBGP", "DDOS"):
         with pytest.raises(ValueError):
             setting_specs(key)
         with pytest.raises(ValidationError):
             MethodologyTest(methodology=key, ports=PORTS)
+
+
+def test_portless_packages_have_no_machines_or_resource_bindings():
+    keys = [k for k in inventory() if resource_only(k)]
+    assert len(keys) == 13
+    for key in keys:
+        with pytest.raises(ValidationError, match="ports"):
+            MethodologyPlan(kind="methodology", methodology=key, ports=["1/1"])
+        plan = MethodologyPlan(kind="methodology", methodology=key, ports=[])
+        preview = native_plan.preview("offline-demo", plan)
+        assert preview["steps"][0]["offline_session_ports"] == ["1/1"]
+        assert preview["steps"][0]["resource_bindings"] == []
+        assert preview["steps"][0]["machine_bindings"] == []
+        _, params, _ = native_plan.claim_entry(preview["plan_id"], True)
+        assert params["ports"] == [] and params["port_groups"] == {}
+        case = methodology.test_case(params)
+        assert case["port_groups"] == []
+        assert all(not g["resource_list"] for g in case.get("resource_groups", []))
+        assert all(not g["machines"] for g in case["machine_groups"])
+        if key == "NFVI_ANALYTICS":
+            assert params["settings"] == {}
+            continue
+        assert params["settings"] == {"EnableEotDeleteInstances": False}
+        props = {s["property"]: s for g in case["property_groups"] for s in g["test_properties"]}
+        assert props["EnableEotDeleteInstances"]["property_value"] == "False"
+        assert props["NtpServerAddr"]["property_value"] == ""
+
+
+def test_cloud_load_changes_only_the_requested_column():
+    key = "CLOUDSTRESS_CPUBENCHMARK_FIXEDCOUNT"
+    args = dict(kind="methodology", methodology=key, ports=[])
+    for settings in ({"EnableEotDeleteInstances": True}, {"CpuTemplateId": "host"},
+                     {"NtpServerAddr": "192.0.2.1"}, {"MaxCpuLoad": 101},
+                     {"MinCpuLoad": 90, "MaxCpuLoad": 50}):
+        with pytest.raises(ValidationError):
+            MethodologyPlan(**args, settings=settings)
+    plan = MethodologyPlan(**args, settings={"MinCpuLoad": 25})
+    case = methodology.test_case(plan.model_dump(exclude_none=True))
+    table = next(p["table"] for g in case["property_groups"] for p in g["test_properties"]
+                 if p["property"] == "MinMaxCpuLoadParam")
+    assert table == [["25", "100.00", "", "", "", "Default"]]
+    with pytest.raises(ValidationError, match="ports"):
+        MethodologyPlan(kind="methodology", methodology="PING_TEST", ports=[])
+    with pytest.raises(ValueError):
+        native_plan.preview("offline-demo", plan, "live")
+
+
+@pytest.mark.parametrize("key", ["PPPOXRATE", "PPPOXSCALE"])
+def test_pppoe_server_switch_applied_before_ip_version(key):
+    plan = MethodologyPlan(kind="methodology", methodology=key, ports=PORTS)
+    case = methodology.test_case(plan.model_dump(exclude_none=True))
+    names = [p["property"] for g in case["property_groups"] for p in g["test_properties"]]
+    switch = "EnablePppoxServer" if key == "PPPOXRATE" else "ServerEnablePppox"
+    assert names.index(switch) < names.index("IpVersion")
 
 
 def test_bgp_rejects_customer_scripts_machine_credentials_and_base_overrides():
@@ -127,7 +182,7 @@ def test_preview_and_vendor_json_keep_both_ports_offline(key):
 
 
 def test_port_packages_round_trip_installed_scalar_collection_and_table_defaults():
-    keys = [key for key in inventory() if not exclusion(key)]
+    keys = [key for key in inventory() if not exclusion(key) and not resource_only(key)]
     assert len(keys) == 61
     for key in keys:
         meta = metadata(key)

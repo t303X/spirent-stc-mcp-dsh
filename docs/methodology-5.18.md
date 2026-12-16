@@ -9,7 +9,7 @@
 
 ## 统一的离线配置入口
 
-[75 包离线验收清单](methodology-acceptance.md)记录按包核对的范围。75 个包可查，61 个端口类包可预览和离线配置。其中 58 个由通用参数和 XML 映射处理，另 3 个沿用下文的专项验证。12 个 CloudStress 或 CS 包需要主机和代理，NFVI_ANALYTICS 依赖分析服务，DDOS 为专项场景。本轮对这 14 个包只检查目录和依赖。这里的 61/14 按离线用途划分，和上文按序列继承划分的两个数量恰好相同。
+[75 包离线验收清单](methodology-acceptance.md)记录按包核对的范围。75 个包可查，74 个包可以预览和离线配置。61 个端口类包包括下文三项专项验证。13 个零端口模板使用空资源列表。DDOS 只读本机安装版本和序列文件是否存在。端口数量和序列是否继承是两个独立属性。
 
 ### 选型和参数
 
@@ -32,6 +32,28 @@
   }
 }
 ```
+
+### 13 个零端口模板
+
+使用 `ports=[]`。HLTAPI 5.18 的 `SourceCode/Session.tcl` 第 325 行要求连接时提供端口，即使在离线模式也如此。服务用台架允许的 1/1 初始化本机会话。原厂重新加载模板后，Tcl 和 XML 各自核对测试端口为零。Word 记录外部依赖，不生成物理接线图。
+
+- 10 个 CloudStress 基准包括综合、CPU、内存、网络和存储两种搜索方向。`FIXEDCOUNT` 固定实例数并搜索负载，`FIXEDLOAD` 固定每实例负载并搜索实例数。用包内单行负载表的原厂列名调整数值，例如 `MinCpuLoad`。保留模板标识、主机位置、设备与文件路径等原厂字段，不允许覆盖。
+- `CS_AUTODEPLOY_AGENTS` 和 `CS_WORKLOAD_CAPACITY` 分别生成代理部署、工作负载容量的空资源模板。12 个包的主机组均留空，`EnableEotDeleteInstances` 从厂商默认 true 改为 false，禁止重新开启。核对主序列和独立的 `CleanupCommand` 分支。未部署代理或运行工作负载，实测仍需授权的主机、代理和部署资源。
+- `NFVI_ANALYTICS` 没有可调测试参数。保留 `MetricsService` 空列表，TestCenter 自动生成本地默认指标对象。核对 InfluxDB 的 localhost 端口 80、Grafana 本地地址、空代理与拓扑、NFVI 结果开关。实测需要指标服务和采集代理。
+
+以下请求使用原厂 CPU 默认负载范围 1%–100%，搜索起点 50%，分辨率 1%，每档 30 秒。主机数未绑定。
+
+```json
+{
+  "action": "plan", "lab": "offline-demo", "mode": "offline",
+  "plan": {
+    "kind": "methodology", "methodology": "CLOUDSTRESS_CPUBENCHMARK_FIXEDCOUNT",
+    "ports": [], "settings": {}
+  }
+}
+```
+
+本机核查依据包括 HltAPI/SourceCode、HltAPI/SampleScripts 和 SampleScripts，均未发现直接展开 CloudStress 或 NFVI 方法包的高层入口。`capabilities/api_catalog.json` 列出 `RunMethodologyTest`。本服务关闭资源检查和序列启动，沿用各包的 `meta.json` 和父级或本包的 `sequencer.xml`。NFVI 的零端口要求另见原厂包内 `readme.txt`。
 
 ### 已有三项专项配置
 

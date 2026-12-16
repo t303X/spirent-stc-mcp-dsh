@@ -18,7 +18,7 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 from PIL import Image, ImageDraw, ImageFont
 
-from .methodology_models import FIELDS, inventory, setting_specs
+from .methodology_models import FIELDS, inventory, resource_only, setting_specs
 from .verdict import build_wiring_summary
 
 TEMPLATE_PATH = Path(__file__).with_name("templates") / "testcase_template.docx"
@@ -863,6 +863,8 @@ def _infer_case_title(method: str, params: dict[str, Any]) -> tuple[str, str, st
         key = params["methodology"]
         if key not in FIELDS:
             name = inventory().get(key, {}).get("title") or key
+            if resource_only(key):
+                return name, f"核对原厂 {key} 零端口模板、资源依赖及离线序列。", "中"
             return name, f"核对原厂 {key} 的端口分组和离线测试序列。", "中"
         title, objective = {
             "DHCPRATE": ("DHCP 会话建立速率", "在指定会话总数下，测定可稳定建立会话的速率。"),
@@ -1018,6 +1020,8 @@ def _protocol_labels(params: dict[str, Any], mapping: dict[str, str]) -> list[st
 def _build_preconditions(
     method: str, params: dict[str, Any], lab_profile: dict[str, Any],
 ) -> list[str]:
+    if method == "methodology" and resource_only(params["methodology"]):
+        return ["本地 TestCenter 5.18 已安装原厂包。禁止启动序列或检查外部资源。"]
     mode = lab_profile.get("mode", "offline")
     speeds = lab_profile.get("port_speed_bps") or {}
     ports_txt = ", ".join(params.get("ports", []))
@@ -1121,7 +1125,10 @@ def _build_bench_details(params: dict[str, Any]) -> str:
 
 
 def _package_steps(key: str, settings: dict[str, Any]) -> list[str]:
-    steps = [f"1、按拓扑中的端口分组加载原厂 {key} 离线方案。"]
+    if resource_only(key):
+        steps = [f"1、用 1/1 初始化离线会话，加载 {key} 零端口模板，外部资源列表留空。"]
+    else:
+        steps = [f"1、按拓扑中的端口分组加载原厂 {key} 离线方案。"]
     if not settings:
         return steps + ["2、测试参数沿用原厂默认值。"]
     try:
@@ -1318,6 +1325,8 @@ def _build_steps(
             f"{len(steps) + 1}、启动测试/发流并轮询直至完成或停流，"
             "采集实测统计 rows 判定结果后停流并释放端口。",
         )
+    elif generic and resource_only(params["methodology"]):
+        steps.append(f"{len(steps) + 1}、保留离线配置，未接入外部服务，未部署或删除实例。")
     else:
         steps.append(
             f"{len(steps) + 1}、当前为离线模式（未连接物理仪表发流），"
@@ -1329,6 +1338,10 @@ def _build_steps(
 def _build_expected(method: str, params: dict[str, Any]) -> str:
     if method == "methodology":
         key, s = params["methodology"], params["settings"]
+        if key == "NFVI_ANALYTICS":
+            return "零端口，保留本地指标服务默认值，启用 NFVI 结果配置，未采集数据。"
+        if resource_only(key):
+            return "零端口、无主机绑定，实例删除开关关闭。负载与容量待专项环境实测。"
         if key == "DHCPRATE":
             expected = f"搜索收敛速率 ≥ {s['ExpectedSessionRate']} 会话/秒。"
             if (tol := s.get("ConfiguredBindRateToleranceForResults")) is not None:
@@ -1698,6 +1711,7 @@ def build_case_record(
         "verdict": result.get("verdict", "NOT_EVALUATED"),
         "missing_point": (result.get("verdict_details") or {}).get("missing_point"),
         "method": method,
+        "methodology": params.get("methodology"),
         "test_type": params.get("test_type"),
         "kind": params.get("kind"),
         "threshold": params.get("threshold"),
@@ -1770,6 +1784,12 @@ def write_cases_docx(
             _write_cell_lines(label_cell, label, bold=True)
 
             if row_idx == 4:
+                key = rec.get("methodology")
+                if key and resource_only(key):
+                    dependency = ("需另配指标服务和采集代理。" if key == "NFVI_ANALYTICS"
+                                  else "需另配 CloudStress 主机和代理。")
+                    _write_cell_lines(value_cell, "无测试端口，外部资源未绑定。" + dependency)
+                    continue
                 png_bytes = render_topology_png(
                     rec["wiring"],
                     rec["traffic_paths"],
