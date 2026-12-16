@@ -55,7 +55,9 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 普通流支持 IPv4/IPv6 组播、IPv4 有限和定向广播。定向广播需给目的前缀长度。全丢包预期用空的 `rx_ports` 配合静默观察口，有应收口时可设 `max_loss_pct`，默认逐流、逐应收口判定。总体丢包率另传 `loss_scope="aggregate"`，按所有应收帧合计，排除预期全丢的流。最大时延门槛用 `max_latency_us`，可与丢包门槛同时保留。每条应收流都需要有效接收帧和最大时延实测值。
 
-`stc_protocol` 的 `ospf_convergence` 支持两口撤路或三口主备切换。只有原厂结果包含有效时长时才报告收敛时间。`ospf_fib` 用两个 OSPFv2 邻居测指定数量的 Summary LSA，真机建邻稳定 5 秒后发流 10 秒。容量搜索用 `stc_api` 的 `ospf_fib_search` 计划，原厂二分迭代器同步变更通告数和目的地址数。逐前缀核对收发，上限通过只给出下界。设备入表、聚合和默认路由需另核对。`http` 仅配置有状态 HTTP/1.1 的连接速率、并发数与事务速率。详见[批次 I 与 J](docs/real-device-checklist.md#八口固定接线)和[离线依据](docs/stage5-acceptance.md#补充配置与原厂依据)。
+`stc_protocol` 的 `ospf_convergence` 可配置两口撤路或三口主备切换。当前台架两口撤路在原厂序列校验时失败，三口切换尚未实测。只有原厂结果包含有效时长时才报告收敛时间。
+
+`ospf_fib` 用两个 OSPFv2 邻居测指定数量的 Summary LSA，真机建邻稳定 5 秒后发流 10 秒。容量搜索用 `stc_api` 的 `ospf_fib_search` 计划，原厂二分迭代器同步变更通告数和目的地址数。逐前缀核对收发，上限通过只给出下界。本次短测的上限为 50 条，实测全部转发。设备入表、聚合和默认路由需另核对。`http` 仅配置有状态 HTTP/1.1 的连接速率、并发数与事务速率。详见[真机结果与接线](docs/real-device-checklist.md)和[离线依据](docs/stage5-acceptance.md#补充配置与原厂依据)。
 
 真机台架可设置 `link_settle_sec`（默认 0，最多 120 秒），让交换机在链路 UP 后有时间进入转发状态。双向三层 RFC 2544 在 `stream` 内成对指定 `src_gateway` 和 `dst_gateway` 的 IP、MAC。固定流可显式选择 `prelearn=true` 在原连接上多跑一轮，先记录首轮数据，再确认停流并清零计数。回执的 `sanity.prelearn` 保留首轮证据，`rows` 对应第二轮。两轮发流均需纳入确认方案。
 

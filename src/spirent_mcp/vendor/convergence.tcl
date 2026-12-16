@@ -1,3 +1,15 @@
+# processOfflinePort preserves the requested locations. Check them again after
+# wizard expansion before reserving only the handles in this session.
+proc stage2_convergence_pre_attach {chassis locations peers} {
+    if {[llength $::stage2_ports] != [llength $locations]} {error "Missing convergence port"}
+    foreach p $::stage2_ports loc $locations {
+        if {[stc::get $p -Location] ne "//$chassis/$loc"} {
+            error "Unexpected convergence port location for $loc"
+        }
+    }
+    stage2_probe_chassis $chassis $locations reserve $peers
+}
+
 # HltAPI/SourceCode/rtgconvergence{,Functions,Table}.tcl. Configuration only.
 proc stage2_convergence {params ports} {
     set sessions [dict get $params sessions]

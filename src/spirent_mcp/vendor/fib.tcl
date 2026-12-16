@@ -90,7 +90,11 @@ proc stage2_fib_search {p ports routers verdict} {
         -KeyList {sql_operations[0].sql_statement[1].dynamic} -ErrorOnFailure TRUE]
     stage2_fib_bind $iter $cfg
     lappend body $cfg
-    lappend body [stc::create ApplyToILCommand -under $loop]
+    # RTRSCALEBGP 45842: ApplyToIL cannot reset as a direct sequencer child.
+    set apply {{"description":"Force Apply","command_list":[{"command_name":"ApplyToILCommand"}]}}
+    lappend body [stc::create spirent.methodology.ExecuteWithTagsCommand -under $loop \
+        -EnableLoadFromFileName FALSE -CmdJsonString $apply -ErrorOnFailure TRUE \
+        -ApplyPassFailState FALSE]
     lappend body {*}[stage2_fib_trial $loop $ports $routers [dict get $p settle_s] [dict get $p duration_s]]
     lappend body $check [stc::create DeviceStopCommand -under $loop -DeviceList $routers]
     stc::config $loop -ExpressionCommand $iter -CommandList $body

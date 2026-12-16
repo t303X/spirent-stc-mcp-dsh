@@ -889,8 +889,13 @@ def _execute(
         runtime = discover_runtime()
         scratch = tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="tc-")
         cwd = Path(scratch.name)
-        profile_dir = Path(_methodology_profile().name) if method == "methodology" else cwd
+        uses_stak = method == "methodology" or params.get("kind") == "ospf_fib_search"
+        profile_dir = Path(_methodology_profile().name) if uses_stak else cwd
         env = runtime.environment(profile_dir)
+        # MCP stdio omits COMSPEC. STAK checks system(NULL) before installing
+        # its bundled Python environment in the private service profile.
+        if (uses_stak or method == "convergence") and os.name == "nt" and not env.get("COMSPEC"):
+            env["COMSPEC"] = str(Path(os.environ["SYSTEMROOT"]) / "System32" / "cmd.exe")
         env["STC_DEFER_PACKAGE_LOAD"] = "1"
         bridge = TclBridge(str(runtime.tclsh), str(runtime.app), env=env,
                            cwd=cwd, log_path=log, boot_timeout=30)
@@ -932,14 +937,20 @@ def _execute(
             if job.cancelled:
                 raise InterruptedError()
             peers = (effective_profile or {}).get("expected_peers", {})
+            # HLT 5.18's routing wizard can return no ingressRouter on attached
+            # ports. Build its topology on the same, as yet unbound, handles.
+            deferred = method == "convergence"
+            connect_mode = "offline" if deferred else "live"
             open_script = script + [
                 f"set ::stage2_ports [stage2_open {literal(chassis)} "
-                f"{literal(params['ports'])} live {literal(peers)}]",
+                f"{literal(params['ports'])} {connect_mode} {literal(peers)}]",
             ]
-            live_open_attempted = True
+            if deferred:
+                open_script.append("set ::stage2_mode live")
+            live_open_attempted = not deferred
             open_out = bridge.eval("\n".join(open_script), timeout_s=120, start_if_needed=False)
             _append_log(log, open_out)
-            session_opened = True
+            session_opened = not deferred
             if job.cancelled:
                 raise InterruptedError()
             cfg_script = [
@@ -956,6 +967,17 @@ def _execute(
                 raise InterruptedError()
             pending.replace(xml)
             result["xml"] = str(xml)
+            if deferred:
+                # Only attach verified port bindings. Repeat the availability and
+                # peer check immediately before AttachPorts -RevokeOwner FALSE.
+                bridge.eval(
+                    f"stage2_convergence_pre_attach {literal(chassis)} "
+                    f"{literal(params['ports'])} {literal(peers)}",
+                    timeout_s=120, start_if_needed=False,
+                )
+                if job.cancelled:
+                    raise InterruptedError()
+                live_open_attempted = session_opened = True
             rows = _run_live_execution(
                 bridge, job, method, params, result["sanity"], log,
                 profile=effective_profile, cwd=cwd,

@@ -9,6 +9,41 @@ from spirent_mcp import convergence, runs
 from spirent_mcp.vendor_runtime import VendorRuntimeError, discover_runtime
 
 
+def test_setup_rejection_keeps_distinct_vendor_events(tmp_path):
+    folder = tmp_path / "Spirent/TestCenter 5.18/Logs/test"
+    folder.mkdir(parents=True)
+    (folder / "bll.log").write_text(
+        "INFO - user.Sequencer - Validating commands\n"
+        "INFO - user.event           - Invalid Ingress Router\n" * 2
+        + "INFO - user.event           - Invalid Egress Router\n"
+        + "INFO - unrelated - Invalid Port\n",
+        encoding="utf-8",
+    )
+    assert convergence._validation_events(tmp_path) == [
+        "Invalid Ingress Router", "Invalid Egress Router",
+    ]
+
+
+def test_wizard_checks_locations_before_live_probe():
+    tkinter = pytest.importorskip("tkinter")
+    tcl = tkinter.Tcl()
+    tcl.eval((runs.VENDOR / "convergence.tcl").read_text(encoding="utf-8"))
+    tcl.eval("""
+        set stage2_ports {p1 p2}
+        set probes {}
+        namespace eval stc {
+            proc get {port field} {dict get {p1 //lab/2/9 p2 //lab/2/10} $port}
+        }
+        proc stage2_probe_chassis {args} {lappend ::probes $args}
+    """)
+    for ports in ("2/9", "2/10 2/9"):
+        with pytest.raises(tkinter.TclError, match="convergence port"):
+            tcl.eval(f"stage2_convergence_pre_attach lab {{{ports}}} peers")
+    assert tcl.eval("llength $probes") == "0"
+    tcl.eval("stage2_convergence_pre_attach lab {2/9 2/10} peers")
+    assert tcl.eval("lindex $probes 0") == "lab {2/9 2/10} reserve peers"
+
+
 def test_live_waits_on_offline_wizard(tmp_path, monkeypatch):
     try:
         discover_runtime()

@@ -156,7 +156,7 @@ def _check_search(root, p, ports, routers, block, modifier, stream):
     _match(tags, [
         "manager.MethodologyGroup", "InitGroup", "StartOfTest", "SaveResults", "TestGroup",
         "IterationWhile", "ObjectIterator", "IteratorConfigPropertyValue",
-        "IteratorConfigPropertyValue", "IteratorConfigJsonPropertyValue", "ApplyToIL",
+        "IteratorConfigPropertyValue", "IteratorConfigJsonPropertyValue", "ExecuteWithTags",
     ], "FIB active sequence")
     loop, iterator, *body = steps[5:]
     _attrs(loop, {"IterationName": "PrefixCount", "Condition": "PASSED",
@@ -166,6 +166,11 @@ def _check_search(root, p, ports, routers, block, modifier, stream):
     _attrs(iterator, {"IterMode": "BINARY", "MinVal": p["min_routes"], "MaxVal": p["route_count"],
                       "ValueType": "RANGE", "StepMode": "ABSOLUTE", "StepVal": "1",
                       "EnableInitialVal": "FALSE", "BreakOnFail": "FALSE"})
+    _attrs(body[3], {"EnableLoadFromFileName": "FALSE", "ErrorOnFailure": "TRUE",
+                     "ApplyPassFailState": "FALSE"})
+    _match(json.loads(body[3].attrib["CmdJsonString"]), {
+        "description": "Force Apply", "command_list": [{"command_name": "ApplyToILCommand"}],
+    }, "FIB iteration apply")
     _check_trial(body[4:], ports, routers, stream, p, search=True)
     chains = []
     for link in iterator.findall("PropertyChainingConfig"):

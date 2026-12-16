@@ -196,11 +196,33 @@ def _read_measurement(db: Path, params: dict) -> dict:
         return row
 
 
+def _validation_events(cwd: Path) -> list[str]:
+    """5.18 logs setup rejections before the sequencer has a StoppedCommand."""
+    events = {}
+    for log in cwd.glob("Spirent/TestCenter */Logs/*/bll.log"):
+        try:
+            with log.open("rb") as fh:
+                fh.seek(max(0, log.stat().st_size - 65536))
+                lines = fh.read().decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if "user.event " in line and " - Invalid " in line:
+                events[line.rsplit(" - ", 1)[-1][:200]] = None
+    return list(events)[:6]
+
+
 def run_live(bridge, params: dict, sanity: dict, cwd: Path, job, poll: Callable[[], None]) -> list:
     """Run the wizard-generated sequence, then use its own measurement database."""
     if not cwd or not cwd.is_dir():
         raise RuntimeError("Missing convergence results directory")
-    bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
+    try:
+        bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
+    except Exception as exc:
+        errors = _validation_events(cwd)
+        if errors:
+            raise RuntimeError(f"{exc}: {', '.join(errors)}") from exc
+        raise
     poll()
     if job.cancelled:
         return []
