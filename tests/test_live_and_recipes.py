@@ -659,9 +659,12 @@ def test_verdict_evaluation_and_wiring_summary():
     assert wiring["ports"][0]["port_speed_bps"] == 1_000_000_000
 
 
-def _live_mock_runtime(
-    monkeypatch, tmp_path, bridge: Mock, extra_bridges: list[Mock] | None = None,
-):
+LIVE_LINKS = json.dumps([
+    {"port": port, "online": "true", "link_status": "UP"} for port in ("1/1", "1/2")
+])
+
+
+def _live_mock_runtime(monkeypatch, tmp_path, bridge: Mock):
     monkeypatch.setattr(runs, "RUNS", tmp_path / "runs")
     monkeypatch.setattr(runs, "labs", lambda: LIVE_LAB)
     runtime = Mock(
@@ -671,8 +674,7 @@ def _live_mock_runtime(
         environment=lambda _: {},
     )
     monkeypatch.setattr(runs, "discover_runtime", lambda: runtime)
-    queue = [bridge, *(extra_bridges or [])]
-    monkeypatch.setattr(runs, "TclBridge", Mock(side_effect=queue))
+    monkeypatch.setattr(runs, "TclBridge", Mock(side_effect=[bridge]))
     with runs._lock:
         runs._jobs.clear()
         runs._inflight.clear()
@@ -780,6 +782,26 @@ async def test_live_confirmation_gate_and_methods(monkeypatch):
         assert dispatched.call_args.args == ("native", "live-demo", expected, "live")
 
 
+@pytest.mark.parametrize("second", [
+    None,
+    {"port": "1/1", "online": "true", "link_status": "UP"},
+    {"port": "1/2", "online": "false", "link_status": "UP"},
+    {"port": "1/2", "link_status": "UP"},
+    {"port": "1/2", "online": "true", "link_status": "DOWN"},
+])
+def test_protocol_requires_all_selected_links_before_start(tmp_path, second):
+    bridge = Mock(spec=TclBridge)
+    links = json.loads(LIVE_LINKS)[:1]
+    if second:
+        links.append(second)
+    bridge.eval.return_value = json.dumps(links)
+    with pytest.raises(RuntimeError, match="link"):
+        runs._run_live_execution(
+            bridge, runs.Job(), "protocol", _multi_ospf_payload(), {}, tmp_path / "run.log",
+        )
+    bridge.eval.assert_called_once()
+
+
 def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     monkeypatch.setattr(runs, "labs", lambda: LIVE_LAB)
     with pytest.raises(ValueError, match="requires duration_sec"):
@@ -805,7 +827,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
             manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
             return "SaveAsXml COMPLETED"
         if "stage2_live_attach_and_status" in cmd:
-            return json.dumps([{"port": "1/1", "link_status": "UP"}])
+            return LIVE_LINKS
         if "stage2_sequencer_live_poll" in cmd:
             return json.dumps({"running": False, "state": "IDLE"})
         if "stage2_bench_live_collect" in cmd:
@@ -853,9 +875,8 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert res_err["verdict"] == "NOT_EVALUATED"
     assert res_err["sanity"]["ports_released"] is True
 
-    # 3. A fallback release cannot observe the original session's traffic.
+    # 3. Losing the session must never trigger a fresh release by location.
     bridge_stop = Mock(spec=TclBridge)
-    emergency = Mock(spec=TclBridge)
     polling_started = threading.Event()
 
     def eval_stop(cmd: str, **_kwargs):
@@ -864,7 +885,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
             manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
             return "SaveAsXml COMPLETED"
         if "stage2_live_attach_and_status" in cmd:
-            return "[]"
+            return LIVE_LINKS
         if "stage2_sequencer_live_poll" in cmd:
             polling_started.set()
             return json.dumps({"running": True, "state": "RUNNING"})
@@ -873,10 +894,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
         return "OK"
 
     bridge_stop.eval.side_effect = eval_stop
-    emergency.eval.return_value = json.dumps({
-        "ports_released": True, "errors": [],
-    })
-    _live_mock_runtime(monkeypatch, tmp_path / "s", bridge_stop, [emergency])
+    _live_mock_runtime(monkeypatch, tmp_path / "s", bridge_stop)
     monkeypatch.setattr(runs, "_verify_export", Mock(return_value={"xml_fields_verified": True}))
     monkeypatch.setattr(runs, "LIVE_POLL_SECONDS", 0.02)
 
@@ -891,15 +909,15 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert out["cancelled"] is True
     assert "primary bridge lost" in out["error"]
     assert out["sanity"]["stopped_observed"] is False
-    assert out["sanity"]["ports_released"] is True
-    assert out["sanity"]["emergency_release"]["ports_released"] is True
+    assert out["sanity"]["ports_released"] is False
+    assert "Port release not confirmed" in out["error"]
+    runs.TclBridge.assert_called_once()
     assert "docx" not in out
     bridge_stop.close.assert_called()
     bridge_stop.interrupt.assert_not_called()
 
     # 4. Post-measurement release error preserves collected rows while reporting state=error
     bridge_rel_fail = Mock(spec=TclBridge)
-    emerg_fail = Mock(spec=TclBridge)
 
     def eval_rel_fail(cmd: str, **_kwargs):
         if "stage2_save" in cmd:
@@ -907,7 +925,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
             manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
             return "SaveAsXml COMPLETED"
         if "stage2_live_attach_and_status" in cmd:
-            return json.dumps([{"port": "1/1", "link_status": "UP"}])
+            return LIVE_LINKS
         if "stage2_sequencer_live_poll" in cmd:
             return json.dumps({"running": False, "state": "IDLE"})
         if "stage2_bench_live_collect" in cmd:
@@ -920,14 +938,14 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
         return "OK"
 
     bridge_rel_fail.eval.side_effect = eval_rel_fail
-    emerg_fail.eval.return_value = json.dumps({"ports_released": False, "errors": ["busy"]})
-    _live_mock_runtime(monkeypatch, tmp_path / "rf", bridge_rel_fail, [emerg_fail])
+    _live_mock_runtime(monkeypatch, tmp_path / "rf", bridge_rel_fail)
     monkeypatch.setattr(runs, "_verify_export", Mock(return_value={"xml_fields_verified": True}))
     res_rf = runs.run("rfc2544", "live-demo", params, "live")
     assert res_rf["state"] == "error"
     assert res_rf["rows"] == [{"frame_size": 128, "throughput_pct": 100.0}]
     assert res_rf["sanity"]["ports_released"] is False
-    assert "Failed to release" in res_rf["error"]
+    assert "Port release not confirmed" in res_rf["error"] and "busy" in res_rf["error"]
+    runs.TclBridge.assert_called_once()
 
     # 5. A timed-out open has no confirmed reservation. Do not release by location.
     bridge_open_to = Mock(spec=TclBridge)
@@ -957,7 +975,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
             manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
             return "SaveAsXml COMPLETED"
         if "stage2_live_attach_and_status" in cmd:
-            return json.dumps([{"port": "1/1", "link_status": "UP"}])
+            return LIVE_LINKS
         if "stage2_protocol_live_poll" in cmd:
             return json.dumps({"all_up": True, "sessions": []})
         if "stage2_protocol_live_collect" in cmd:
@@ -1012,7 +1030,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
             manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
             return "SaveAsXml COMPLETED"
         if "stage2_live_attach_and_status" in cmd:
-            return json.dumps([{"port": "1/1", "link_status": "UP"}])
+            return LIVE_LINKS
         if "stage2_traffic_live_poll" in cmd:
             return json.dumps({"running": True, "generator_states": {"1/1": "RUNNING"}})
         if "stage2_traffic_live_collect" in cmd:
@@ -1046,6 +1064,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert res_tr["state"] == "completed"
     assert res_tr["verdict"] == "PASS"
     assert res_tr["sanity"]["traffic_sent"] is True
+    assert res_tr["sanity"]["last_generator_states"] == {"1/1": "RUNNING"}
     assert Path(res_tr["docx"]).is_file()
 
     # Live traffic with L3 hosts + gateway ARP resolution receipt & failure guard
@@ -1119,7 +1138,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
             manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
             return "SaveAsXml COMPLETED"
         if "stage2_live_attach_and_status" in cmd:
-            return "[]"
+            return LIVE_LINKS
         if "stage2_protocol_live_poll" in cmd:
             return json.dumps({"all_up": True, "sessions": []})
         if "stage2_traffic_live_poll" in cmd:
@@ -1162,7 +1181,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
             _build_errored_filtering_xml(manifest.with_name("pending.xml"), nat_claimed)
             return "SaveAsXml COMPLETED"
         if "stage2_live_attach_and_status" in cmd:
-            return "[]"
+            return LIVE_LINKS
         if "stage2_native_live_kind" in cmd:
             return "sequencer"
         if "stage2_sequencer_live_poll" in cmd:
@@ -1229,7 +1248,6 @@ def test_live_cancel_requires_observed_stop_and_release(monkeypatch, tmp_path, s
     )
     monkeypatch.setattr(runs, "_verify_export", Mock(return_value={"xml_fields_verified": True}))
     bridge_cf = Mock(spec=TclBridge)
-    emerg_cf = Mock(spec=TclBridge)
     cf_poll = threading.Event()
 
     def eval_cf(cmd: str, **_kwargs):
@@ -1238,7 +1256,7 @@ def test_live_cancel_requires_observed_stop_and_release(monkeypatch, tmp_path, s
             manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
             return "SaveAsXml COMPLETED"
         if "stage2_live_attach_and_status" in cmd:
-            return "[]"
+            return LIVE_LINKS
         if "stage2_sequencer_live_poll" in cmd:
             cf_poll.set()
             return json.dumps({"running": True, "state": "RUNNING"})
@@ -1250,8 +1268,7 @@ def test_live_cancel_requires_observed_stop_and_release(monkeypatch, tmp_path, s
         return "OK"
 
     bridge_cf.eval.side_effect = eval_cf
-    emerg_cf.eval.return_value = json.dumps({"ports_released": False, "errors": ["locked"]})
-    _live_mock_runtime(monkeypatch, tmp_path / "cf", bridge_cf, [emerg_cf])
+    _live_mock_runtime(monkeypatch, tmp_path / "cf", bridge_cf)
     out_cf: dict = {}
     w_cf = threading.Thread(target=lambda: out_cf.update(runs.run("rfc2544", "live-demo", params, "live")))  # noqa: E501
     w_cf.start()
@@ -1266,7 +1283,8 @@ def test_live_cancel_requires_observed_stop_and_release(monkeypatch, tmp_path, s
     if not stopped:
         assert "Live stop not confirmed" in out_cf["error"]
     if not released:
-        assert "Failed to release" in out_cf["error"]
+        assert "Port release not confirmed" in out_cf["error"]
+    runs.TclBridge.assert_called_once()
 
 
 def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
@@ -1432,35 +1450,48 @@ def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
         assert missing[-1]["tx_frames"] is None and missing[-1]["rx_frames"] is None
         assert missing[-1]["frame_loss_pct"] is None
 
-        # No fallback may reserve a port. A failed command receipt also means unreleased.
-        emerg_stub = r"""
-        package provide SpirentTestCenter 5.18
-        namespace eval ::stc {
-            variable log {}
-            proc connect {args} {return ""}
-            proc disconnect {args} {return ""}
-            proc perform {cmd args} {
-                variable log
-                lappend log [stage2_json_str [list $cmd {*}$args]]
-                if {$::reply eq "busy"} {error "port still owned by another session"}
-                return [dict create -State $::reply]
-            }
+        # A successful cleanup still needs an availability readback. Never release by location.
+        release_stub = r"""
+        proc stage2_checked {result} {return $result}
+        proc ::sth::cleanup_session {args} {
+            if {$::reply eq "failed"} {error "cleanup failed"}
         }
+        proc stage2_probe_chassis {chassis required action} {
+            if {$action ne "released" || $required ne "1/1 1/2"} {error "wrong scope"}
+            if {$::reply eq "busy"} {error "still owned"}
+            return 2
+        }
+        proc ::stc::perform {cmd args} {lappend ::calls $cmd}
+        set calls {}
         set results {}
-        foreach reply {busy FAILED COMPLETED} {
-            lappend results [stage2_emergency_release "10.0.0.10" {1/1 1/2}]
+        foreach reply {busy failed available} {
+            lappend results [stage2_live_release "10.0.0.10" {1/1 1/2} {port1 port2}]
         }
         stage2_json_obj [list results [stage2_json_arr $results] \
-            calls [stage2_json_arr $::stc::log]]
+            calls [stage2_json_str $calls]]
         """
-        emerg_res = json.loads(bridge.eval(emerg_stub, timeout_s=15, start_if_needed=False))
-        busy, failed, released = emerg_res["results"]
-        assert not busy["ports_released"] and "another session" in busy["errors"][0]
-        assert not failed["ports_released"] and "FAILED" in failed["errors"][0]
+        receipt = json.loads(bridge.eval(release_stub, timeout_s=15, start_if_needed=False))
+        busy, failed, released = receipt["results"]
+        assert not busy["ports_released"] and "still owned" in busy["errors"][0]
+        assert not failed["ports_released"] and "cleanup failed" in failed["errors"][0]
         assert released["ports_released"] is True
-        assert emerg_res["calls"] == ["ReleasePort -Location {10.0.0.10/1/1 10.0.0.10/1/2}"] * 3
+        assert not receipt["calls"]
     finally:
         bridge.close()
+
+
+def test_private_lab_file_limits_inventory(monkeypatch, tmp_path):
+    path = tmp_path / "lab.json"
+    peers = {"2/13": ["Switch", "Gi1/0/2"]}
+    profile = {"chassis": "192.0.2.25", "ports": ["2/13"], "mode": "live", "expected_peers": peers}
+    path.write_text(json.dumps({"local": profile}), encoding="utf-8-sig")
+    monkeypatch.setenv("STC_LABS_FILE", str(path))
+    probe = Mock(return_value={"ports": [{"port": "2/13", "available_for_live": True}]})
+    monkeypatch.setattr(runs, "_read_chassis", probe)
+    assert runs.probe_chassis("local")["available_ports"] == ["2/13"]
+    probe.assert_called_once_with("192.0.2.25", ["2/13"], peers)
+    wiring = verdict.build_wiring_summary(profile, "traffic", {"ports": profile["ports"]})
+    assert wiring["ports"][0]["expected_peer"] == peers["2/13"]
 
 
 def test_configured_chassis_and_live_speed_detection(monkeypatch, tmp_path):
@@ -1528,11 +1559,6 @@ def test_configured_chassis_and_live_speed_detection(monkeypatch, tmp_path):
                 {"port": "1/2", "online": "true", "link_status": "ERROR",
                  "line_speed_status": "SPEED_10M"},
             ])
-        if "stage2_traffic_live_collect" in cmd:
-            return json.dumps([
-                {"row_type": "port", "port": "1/1", "tx_total_frames": 10, "rx_sig_frames": 0},
-                {"row_type": "port", "port": "1/2", "tx_total_frames": 0, "rx_sig_frames": 10},
-            ])
         if "stage2_live_release" in cmd:
             return json.dumps({
                 "stop": {"stopped_observed": True, "errors": []},
@@ -1555,7 +1581,9 @@ def test_configured_chassis_and_live_speed_detection(monkeypatch, tmp_path):
         }],
         "expect": {"1/2": "receive"},
     }, "live")
-    assert res["state"] == "completed"
+    assert res["state"] == "error" and "1/2" in res["error"]
+    assert res["sanity"]["traffic_sent"] is False and res["sanity"]["ports_released"]
+    assert not any("stage2_traffic_live_start" in c.args[0] for c in bridge.eval.call_args_list)
     assert res["sanity"]["detected_port_speed_bps"] == {"1/1": 100_000_000, "1/2": None}
     wiring_ports = {p["port"]: p["port_speed_bps"] for p in res["sanity"]["wiring"]["ports"]}
     assert wiring_ports == {"1/1": 100_000_000, "1/2": None}

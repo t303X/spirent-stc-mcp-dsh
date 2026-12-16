@@ -131,12 +131,25 @@ def test_live_preflight_checks_availability_again_before_reserving():
         package provide SpirentHltApi 5.18
         set inventory {
             -children-PhysicalChassisManager manager -children-PhysicalChassis ch
-            -children-PhysicalTestModule module -children-PhysicalPortGroup group
-            -children-PhysicalPort port -Index 1 -Status MODULE_STATUS_UP
+            -children-PhysicalTestModule {otherModule module} -children-PhysicalPortGroup group
+            -children-PhysicalPort {otherPort port} -Index 1 -Status MODULE_STATUS_UP
+            -GeneratorRunningStatus false -LinkStatus UP -LineSpeedStatus SPEED_100M
             -OwnershipState OWNERSHIP_STATE_AVAILABLE -ReservedByUser FALSE -PeerIsAlive 0
         }
+        set outside {}
+        set slept 0
         namespace eval stc {
-            proc get {obj key} {dict get $::inventory $key}
+            proc sleep {seconds} {incr ::slept $seconds}
+            proc get {obj key} {
+                if {$obj in {otherModule otherPort}} {
+                    if {$key eq "-Index"} {return 9}
+                    lappend ::outside $obj $key
+                }
+                if {$obj eq "group" && $key eq "-Status" && $::slept in {2 3}} {
+                    return MODULE_STATUS_DOWN
+                }
+                dict get $::inventory $key
+            }
             proc perform {cmd args} {
                 if {$cmd eq "CSGetBllInfo"} {return {-Connected 1 -Description 127.0.0.1:1}}
             }
@@ -145,15 +158,36 @@ def test_live_preflight_checks_availability_again_before_reserving():
         set reservations 0
         set saved $inventory
     """)
-    assert json.loads(tcl.eval("stage2_probe_chassis mock"))["ports"][0]["available_for_live"]
-    tcl.eval("stage2_probe_chassis mock 1/1")
+    data = json.loads(tcl.eval("stage2_probe_chassis mock 1/1"))
+    assert [m["slot"] for m in data["modules"]] == ["1"]
+    port, = data["ports"]
+    assert port["available_for_live"] and port["line_speed_status"] == "SPEED_100M"
+    assert "owner_user" not in port and "owner_host" not in port
+    tcl.eval("stage2_probe_chassis mock 1/1 reserve")
     with pytest.raises(tkinter.TclError, match="unavailable"):
         tcl.eval("stage2_open mock 1/2 live")
     for key, value in [("-PeerIsAlive", "TRUE"), ("-ReservedByUser", 1),
                        ("-OwnershipState", "UNKNOWN"), ("-Status", "MODULE_STATUS_DOWN"),
+                       ("-GeneratorRunningStatus", "TRUE"), ("-GeneratorRunningStatus", ""),
                        ("-PeerIsAlive", "")]:
         tcl.call("dict", "set", "inventory", key, value)
         with pytest.raises(tkinter.TclError, match="unavailable"):
             tcl.eval("stage2_open mock 1/1 live")
         tcl.eval("set inventory $saved")
+    peers = runs.literal({"1/1": ["Switch", "Gi1/0/2"]})
+    tcl.eval("""
+        dict set inventory -PeerIsAlive true
+        dict set inventory -PeerChassisId Switch
+        dict set inventory -PeerPortId Gi1/0/2
+    """)
+    tcl.eval(f"stage2_probe_chassis mock 1/1 reserve {peers}")
+    assert tcl.eval("stage2_probe_chassis mock 1/1 released") == "4"
+    for key, value in [("-PeerPortId", "Gi1/0/3"), ("-PeerChassisId", "Other"),
+                       ("-PeerIsAlive", "false"), ("-ReservedByUser", "true")]:
+        tcl.eval("set good $inventory")
+        tcl.call("dict", "set", "inventory", key, value)
+        with pytest.raises(tkinter.TclError, match="unavailable"):
+            tcl.eval(f"stage2_open mock 1/1 live {peers}")
+        tcl.eval("set inventory $good")
     assert tcl.eval("set reservations") == "0"
+    assert tcl.eval("set outside") == ""

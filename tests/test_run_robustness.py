@@ -234,7 +234,9 @@ def test_live_stop_timeout_keeps_cleanup_session_for_original_receipt(
             (manifest,) = runs.RUNS.glob("*/params.json")
             manifest.with_name("pending.xml").write_bytes(source.read_bytes())
         if "stage2_live_attach_and_status" in command:
-            return "[]"
+            return json.dumps([
+                {"port": p, "online": "true", "link_status": "UP"} for p in traffic_params["ports"]
+            ])
         if "stage2_traffic_live_start" in command:
             started.set()
         if "stage2_live_release" in command:

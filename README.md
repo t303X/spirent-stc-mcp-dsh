@@ -59,8 +59,9 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 ## 真机边界
 
-- 仅开放 `config/labs.json` 中明确配置为 `mode="live"` 的台架及其端口。台架名和唯一匹配的机箱地址均可用。单独提供 IP 不能启用真机。
-- 用 `stc_labs(chassis="台架名")` 只读盘点。向用户确认接线、参数与通过条件后才能执行。预约前复查端口，状态未知、占用或对端活跃时停止，不抢锁。速率从 `LineSpeedStatus` 读取。
+- 默认读取 `config/labs.json`。服务进程可用环境变量 `STC_LABS_FILE` 指定本地台架文件，替换默认列表。仅开放文件中明确配置为 `mode="live"` 的台架及其端口。台架名和唯一匹配的机箱地址均可用。单独提供 IP 不能启用真机。
+- 用 `stc_labs(chassis="台架名")` 只读盘点。若仪表能发现邻居，在本地台架中按口填写 `"expected_peers": {"2/13": ["Switch", "GigabitEthernet1/0/2"]}`。两个字段分别取自 `peer_chassis` 和 `peer_port`。发现未指定的邻居，或指定邻居消失、变化时，停止预约。
+- 向用户确认接线、参数与通过条件后执行。预约前复查所选端口的占用和发生器状态，不抢锁。挂载后须全部在线且链路 UP 才启动，速率从 `LineSpeedStatus` 读取。
 - 真机停流和释放分别看 `sanity.stopped_observed`、`sanity.ports_released`。预约前取消为 `cancelled`，无法确认停流或释放为 `error`，原始错误保存在回执及日志中。
 - 缺少必要测量时不能判通过。历史两口、三口验证和待测边界见[真机测试清单](docs/real-device-checklist.md)。
 

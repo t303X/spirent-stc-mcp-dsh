@@ -358,6 +358,7 @@ def build_wiring_summary(
     ports = list(params.get("ports") or [])
     speeds = lab_profile.get("port_speed_bps") or {}
     media = lab_profile.get("media") or {}
+    peers = lab_profile.get("expected_peers") or {}
     roles: dict[str, list[str]] = {port: [] for port in ports}
 
     def add_role(port: str, label: str) -> None:
@@ -461,6 +462,7 @@ def build_wiring_summary(
             "chassis_location": f"{lab_profile.get('chassis')}/{port}",
             "roles": roles[port] or ["Active"],
             "port_speed_bps": speeds.get(port),
+            **({"expected_peer": peers[port]} if port in peers else {}),
             **({"media": media[port]} if port in media else {}),
         }
         for port in ports

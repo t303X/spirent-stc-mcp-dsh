@@ -74,7 +74,8 @@ def parse_line_speed_bps(status: str | None) -> int | None:
 
 
 def labs() -> dict:
-    return json.loads((ROOT / "config" / "labs.json").read_text(encoding="utf-8"))
+    path = Path(os.environ.get("STC_LABS_FILE", ROOT / "config" / "labs.json"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def _profile(lab: str, mode: str) -> dict:
@@ -114,6 +115,19 @@ def probe_chassis(chassis: str) -> dict:
     """Read-only chassis & port ownership inventory via ChassisConnect (never reserves ports)."""
     profile = _profile(chassis, "live")
     target = validate_chassis(profile["chassis"])
+    data = _read_chassis(target, profile["ports"], profile.get("expected_peers"))
+    ports = [p for p in data["ports"] if p["port"] in profile["ports"]]
+    return {
+        **data,
+        "ports": ports,
+        "available_ports": [p["port"] for p in ports if p["available_for_live"]],
+        "in_use_or_connected_ports": [p for p in ports if not p["available_for_live"]],
+    }
+
+
+def _read_chassis(
+    target: str, ports: list[str], peers: dict | None = None,
+) -> dict:
     RUNS.parent.mkdir(parents=True, exist_ok=True)
     runtime = discover_runtime()
     with tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="tc-probe-") as tmp:
@@ -127,19 +141,15 @@ def probe_chassis(chassis: str) -> dict:
             bridge.start()
             script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
             script.append(f"source {literal((VENDOR / 'session.tcl').as_posix())}")
-            script.append(f"stage2_probe_chassis {literal(target)}")
+            script.append(
+                f"stage2_probe_chassis {literal(target)} {literal(ports)} "
+                f"inventory {literal(peers or {})}"
+            )
             raw = bridge.eval("\n".join(script), timeout_s=45, start_if_needed=False)
         finally:
             bridge.close()
 
-    data = json.loads(raw)
-    ports = [p for p in data["ports"] if p["port"] in profile["ports"]]
-    return {
-        **data,
-        "ports": ports,
-        "available_ports": [p["port"] for p in ports if p["available_for_live"]],
-        "in_use_or_connected_ports": [p for p in ports if not p["available_for_live"]],
-    }
+    return json.loads(raw)
 
 
 def save_json(path: Path, data: dict) -> None:
@@ -559,7 +569,9 @@ def _wait_poll_slice(job: Job, seconds: float) -> bool:
         return _changed.wait_for(lambda: job.cancelled, timeout=seconds)
 
 
-def _sleep_duration_cancellable(job: Job, bridge: TclBridge, duration_sec: float) -> None:
+def _sleep_duration_cancellable(
+    job: Job, bridge: TclBridge, duration_sec: float, sanity: dict,
+) -> None:
     deadline = time.monotonic() + float(duration_sec)
     while not job.cancelled:
         remaining = deadline - time.monotonic()
@@ -568,7 +580,13 @@ def _sleep_duration_cancellable(job: Job, bridge: TclBridge, duration_sec: float
         _wait_poll_slice(job, min(LIVE_POLL_SECONDS, remaining))
         if job.cancelled:
             return
-        bridge.eval("stage2_traffic_live_poll $::stage2_ports", timeout_s=30, start_if_needed=False)
+        poll = json.loads(bridge.eval(
+            "stage2_traffic_live_poll $::stage2_ports", timeout_s=30, start_if_needed=False,
+        ))
+        if poll.get("generator_states"):
+            sanity["last_generator_states"] = poll["generator_states"]
+            with _lock:
+                job.details["generator_states"] = poll["generator_states"]
 
 
 def _poll_sequencer_until_done(job: Job, bridge: TclBridge) -> None:
@@ -581,18 +599,23 @@ def _poll_sequencer_until_done(job: Job, bridge: TclBridge) -> None:
         _wait_poll_slice(job, LIVE_POLL_SECONDS)
 
 
-def _apply_detected_port_speeds(
+def _check_live_links(
     profile: dict | None, method: str, params: dict, sanity: dict,
 ) -> None:
-    """Populate detected bps on UP live links and refresh wiring/profile speeds."""
-    links = sanity.get("port_links") or []
+    """Record the observed links and require every selected port before starting."""
+    links = sanity["port_links"]
+    observed = [link.get("port") for link in links]
+    if len(observed) != len(params["ports"]) or set(observed) != set(params["ports"]):
+        raise RuntimeError(f"Expected one link status per port {params['ports']}, got {observed}")
     detected: dict[str, int | None] = {}
+    unavailable = []
     for link in links:
-        port = link.get("port")
-        if not port:
-            continue
-        link_up = str(link.get("link_status", "")).strip().upper() == "UP"
-        bps = parse_line_speed_bps(link.get("line_speed_status")) if link_up else None
+        port = link["port"]
+        online = str(link.get("online", "")).strip().lower() in {"true", "1"}
+        ready = online and str(link.get("link_status", "")).strip().upper() == "UP"
+        if not ready:
+            unavailable.append(port)
+        bps = parse_line_speed_bps(link.get("line_speed_status")) if ready else None
         link["port_speed_bps"] = bps
         detected[port] = bps
     sanity["detected_port_speed_bps"] = detected
@@ -603,6 +626,8 @@ def _apply_detected_port_speeds(
                 speeds[port] = bps
         profile["port_speed_bps"] = speeds
         sanity["wiring"] = build_wiring_summary(profile, method, params)
+    if unavailable:
+        raise RuntimeError(f"Ports not confirmed online with link UP: {unavailable}")
 
 
 def _record_live_start_info(start_raw: str, sanity: dict) -> None:
@@ -626,7 +651,7 @@ def _run_live_execution(
         timeout_s=60, start_if_needed=False,
     )
     sanity["port_links"] = json.loads(links_json)
-    _apply_detected_port_speeds(profile, method, params, sanity)
+    _check_live_links(profile, method, params, sanity)
     if job.cancelled:
         return []
 
@@ -654,7 +679,7 @@ def _run_live_execution(
         )
         _record_live_start_info(start_raw, sanity)
         sanity["traffic_sent"] = True
-        _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]))
+        _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]), sanity)
         if job.cancelled:
             return []
         rows_json = bridge.eval(
@@ -682,7 +707,7 @@ def _run_live_execution(
             )
             _record_live_start_info(start_raw, sanity)
             sanity["traffic_sent"] = True
-            _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]))
+            _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]), sanity)
             if job.cancelled:
                 return []
         rows_json = bridge.eval(
@@ -709,7 +734,7 @@ def _run_live_execution(
                 timeout_s=60, start_if_needed=False,
             )
             sanity["traffic_sent"] = True
-            _sleep_duration_cancellable(job, bridge, duration)
+            _sleep_duration_cancellable(job, bridge, duration, sanity)
         if job.cancelled:
             return []
         if exec_kind == "sequencer":
@@ -727,79 +752,41 @@ def _run_live_execution(
     return []
 
 
-def _emergency_release(runtime, chassis: str, ports: list[str], cwd: Path, log: Path) -> dict:
-    """Release reserved chassis ports in a fresh Tcl process if the main bridge died."""
-    emergency = None
-    try:
-        env = runtime.environment(cwd)
-        env["STC_DEFER_PACKAGE_LOAD"] = "1"
-        emergency = TclBridge(
-            str(runtime.tclsh), str(runtime.app), env=env, cwd=cwd, log_path=log, boot_timeout=30,
-        )
-        emergency.start()
-        script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
-        script += [
-            f"source {literal((VENDOR / 'session.tcl').as_posix())}",
-            f"stage2_emergency_release {literal(chassis)} {literal(ports)}",
-        ]
-        result = json.loads(emergency.eval("\n".join(script), timeout_s=30, start_if_needed=False))
-        if not isinstance(result, dict):
-            raise ValueError(f"Invalid release receipt: {result!r}")
-        return result
-    except Exception as exc:
-        _append_log(log, f"emergency port release failed: {exc}")
-        return {"ports_released": False, "errors": [str(exc)]}
-    finally:
-        try:
-            if emergency is not None:
-                emergency.close()
-        except Exception as exc:
-            _append_log(log, f"emergency bridge close warning: {exc}")
-
-
 def _release_live_session(
-    bridge: TclBridge | None, runtime, chassis: str, ports: list[str],
-    cwd: Path, sanity: dict, log: Path,
+    bridge: TclBridge, chassis: str, ports: list[str], sanity: dict, log: Path,
 ) -> Exception | None:
-    """Only the original session can observe a stop. Release is separate evidence."""
+    """Only the original session can stop and release its reserved ports."""
     sanity.update(stopped_observed=False, ports_released=False)
-    if bridge is not None:
-        try:
-            cleanup = json.loads(bridge.eval(
-                "set _p [expr {[info exists ::stage2_ports] ? $::stage2_ports : {}}]; "
-                f"set _s [stage2_live_stop $_p {literal(ports)}]; "
-                f"set _r [stage2_live_release {literal(chassis)} {literal(ports)} $_p]; "
-                "stage2_json_obj [list stop $_s release $_r]",
-                timeout_s=30, start_if_needed=False,
-            ))
-            stop_info = cleanup.get("stop", {})
-            rel_info = cleanup.get("release", {})
-            sanity["stop_receipt"] = stop_info
-            sanity["release_receipt"] = rel_info
-            sanity["stopped_observed"] = (
-                stop_info.get("stopped_observed") is True and not stop_info.get("errors")
-            )
-            sanity["ports_released"] = rel_info.get("ports_released") is True
-            if rel_info.get("errors"):
-                _append_log(log, f"live release errors: {rel_info['errors']}")
-        except Exception as exc:
-            sanity["cleanup_error"] = _failure_text(exc)
-            _append_log(log, f"graceful live stop/release failed: {exc}")
-    if not sanity["ports_released"] and bridge is not None:
-        try:
-            bridge.close()
-        except Exception as exc:
-            _append_log(log, f"bridge close before emergency release warning: {exc}")
-    if not sanity["ports_released"] and runtime is not None and cwd is not None:
-        fallback = _emergency_release(runtime, chassis, ports, cwd, log)
-        sanity["emergency_release"] = fallback
-        sanity["ports_released"] = fallback.get("ports_released") is True
+    try:
+        cleanup = json.loads(bridge.eval(
+            "set _p [expr {[info exists ::stage2_ports] ? $::stage2_ports : {}}]; "
+            f"set _s [stage2_live_stop $_p {literal(ports)}]; "
+            f"set _r [stage2_live_release {literal(chassis)} {literal(ports)} $_p]; "
+            "stage2_json_obj [list stop $_s release $_r]",
+            timeout_s=95, start_if_needed=False,
+        ))
+        stop_info = cleanup.get("stop", {})
+        rel_info = cleanup.get("release", {})
+        sanity["stop_receipt"] = stop_info
+        sanity["release_receipt"] = rel_info
+        sanity["stopped_observed"] = (
+            stop_info.get("stopped_observed") is True and not stop_info.get("errors")
+        )
+        sanity["ports_released"] = (
+            rel_info.get("ports_released") is True and not rel_info.get("errors")
+        )
+        if rel_info.get("errors"):
+            _append_log(log, f"live release errors: {rel_info['errors']}")
+    except Exception as exc:
+        sanity["cleanup_error"] = _failure_text(exc)
+        _append_log(log, f"graceful live stop/release failed: {exc}")
     errors = []
     if not sanity["stopped_observed"]:
         detail = sanity.get("cleanup_error") or sanity.get("stop_receipt", {})
         errors.append(f"Live stop not confirmed for {ports}: {detail}")
     if not sanity["ports_released"]:
-        errors.append(f"Failed to release chassis ports {ports}: {sanity.get('emergency_release')}")
+        detail = sanity.get("cleanup_error") or sanity.get("release_receipt", {})
+        errors.append(f"Port release not confirmed for {ports}: {detail}")
     return RuntimeError(" ".join(errors)) if errors else None
 
 
@@ -825,7 +812,6 @@ def _execute(
     result = {"run_id": run_id, "mode": mode, "method": method, "verdict": "NOT_EVALUATED",
               "rows": [], "sanity": {"traffic_sent": False}, "directory": str(folder)}
     bridge = None
-    runtime = None
     scratch = None
     cwd = None
     verified = False
@@ -886,9 +872,10 @@ def _execute(
         else:
             if job.cancelled:
                 raise InterruptedError()
+            peers = (effective_profile or {}).get("expected_peers", {})
             open_script = script + [
                 f"set ::stage2_ports [stage2_open {literal(chassis)} "
-                f"{literal(params['ports'])} \"live\"]",
+                f"{literal(params['ports'])} live {literal(peers)}]",
             ]
             live_open_attempted = True
             open_out = bridge.eval("\n".join(open_script), timeout_s=120, start_if_needed=False)
@@ -920,9 +907,8 @@ def _execute(
         if session_opened:
             with _lock:
                 job.phase = "cleanup"
-            rel_err = _release_live_session(
-                bridge, runtime, chassis, params["ports"], cwd, result["sanity"], log,
-            )
+                job.details.pop("generator_states", None)
+            rel_err = _release_live_session(bridge, chassis, params["ports"], result["sanity"], log)
         elif live_open_attempted:
             result["sanity"].update(stopped_observed=False, ports_released=False)
             rel_err = RuntimeError("Port reservation and release unconfirmed after failed open.")
