@@ -13,6 +13,7 @@ from concurrent.futures import Future, wait
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -486,6 +487,13 @@ def _clean_scratch(scratch: tempfile.TemporaryDirectory, log: Path) -> None:
         _append_log(log, f"scratch directory left behind: {name}")
 
 
+@lru_cache(maxsize=1)
+def _methodology_profile():
+    # STAK installs its bundled runtime here. Keep it private to this service process.
+    # Each export still owns its Tcl session, current directory and result files.
+    return tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="stak-", ignore_cleanup_errors=True)
+
+
 def _settle_pending(pending: Path, result: dict, job: Job, log: Path) -> None:
     """Keep the only unverified vendor XML for diagnosis; a stop drops it."""
     if not pending.exists():
@@ -814,7 +822,8 @@ def _execute(
         runtime = discover_runtime()
         scratch = tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="tc-")
         cwd = Path(scratch.name)
-        env = runtime.environment(cwd)
+        profile_dir = Path(_methodology_profile().name) if method == "methodology" else cwd
+        env = runtime.environment(profile_dir)
         env["STC_DEFER_PACKAGE_LOAD"] = "1"
         bridge = TclBridge(str(runtime.tclsh), str(runtime.app), env=env,
                            cwd=cwd, log_path=log, boot_timeout=30)
@@ -829,6 +838,7 @@ def _execute(
         script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
         script += [f"source {literal(p.as_posix())}" for p in modules]
         native_readback = ""
+        arguments = params
         if method == "native" and "steps" in params:
             native_readback = " " + literal(cwd.as_posix())
         elif method == "fib" and params.get("kind") == "ospf_fib_search":
@@ -837,12 +847,13 @@ def _execute(
             case_file = folder / "methodology.json"
             save_json(case_file, methodology.test_case(params))
             result["test_case_json"] = str(case_file)
+            arguments = {"methodology": params["methodology"]}
             native_readback = " " + literal(case_file.as_posix())
 
         if mode == "offline":
             script += [
                 f"set ports [stage2_open {literal(chassis)} {literal(params['ports'])}]",
-                f"puts [stage2_{method} {literal(params)} $ports{native_readback}]",
+                f"puts [stage2_{method} {literal(arguments)} $ports{native_readback}]",
                 f"stage2_save {literal(pending.as_posix())}",
             ]
             receipt = bridge.eval("\n".join(script), timeout_s=240, start_if_needed=False)

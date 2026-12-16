@@ -9,6 +9,32 @@
 
 ## 统一的离线配置入口
 
+[75 包离线验收清单](methodology-acceptance.md)记录按包核对的范围。75 个包可查，61 个端口类包可预览和离线配置。其中 58 个由通用参数和 XML 映射处理，另 3 个沿用下文的专项验证。12 个 CloudStress 或 CS 包需要主机和代理，NFVI_ANALYTICS 依赖分析服务，DDOS 为专项场景。本轮对这 14 个包只检查目录和依赖。这里的 61/14 按离线用途划分，和上文按序列继承划分的两个数量恰好相同。
+
+### 选型和参数
+
+对已有 RFC 2544、2889 接口能完整表达的需求，优先直接调用。指定原厂包、希望使用包内流程或高层接口不能覆盖时，先按关键词查 `stc_methods`，再按候选键查本机字段。查询 `"*"` 只列分类、离线计划键及限制，不会把全库参数装进对话。查具体包时按安装的 `meta.json` 返回端口角色和可设置的属性。子包通过原厂父模板展开，在导出的 XML 复核父包及覆盖值。
+
+- `ports` 按原厂端口组顺序填写。可以每组一口，也可按 `default_count` 分配。自定义时填写 `port_groups`，以原厂 property 为键、端口数组为值。各组依次拼接须和 `ports` 完全一致。端口池的 `ordered_tags` 顺序固定，RFC 6349 为 Client、Server，Y.1564 两个端口池包为 West、East。
+- 通用包只在 `settings` 传显式覆盖，留空时保留厂商默认，预览需结合查询结果给出具体数值。布尔值和数字按类型输入，集合传数组，表格按 `columns` 的次序传二维数组。只允许已声明的可编辑项，用户脚本、远程执行、账户口令和文件路径没有覆盖入口。
+- 确认前检查端口、业务负载、时长、目标与序列。确认后从真实的 `SaveAsXml` 配置沿活动命令链回读。显式覆盖留在 `verified_settings` 或 `unverified_settings`，有确定冲突则返回错误。原厂默认按 `verified_default_count`、`unverified_defaults` 和 `different_defaults` 区分，一律保留差异。未命中活动命令的设置仍待复核。
+- 实际验收使用各包原厂默认参数。参数的类型校验和 XML 回读无法证明所有组合均可用。未执行序列，无法据此确认授权、设备性能或实验是否通过。
+
+以下为六口 DSCP QoS 的 `stc_api` 预览请求。两口接收，两口发送背景负载，另两口发送测试流。保持原厂默认参数。
+
+```json
+{
+  "action": "plan", "lab": "offline-8", "mode": "offline",
+  "plan": {
+    "kind": "methodology", "methodology": "DSCPQOSV4",
+    "ports": ["1/1", "1/2", "1/3", "1/4", "1/5", "1/6"],
+    "settings": {}
+  }
+}
+```
+
+### 已有三项专项配置
+
 在 TestCenter 模式中说明要固定什么、搜索什么，以及范围、步长和目标值。以下三份配置都用 `offline-demo` 的 1/1 和 1/2。表中数值是本次验证用例的输入。
 
 | 方法包 | 固定条件 | 原厂搜索范围和步长 | 目标 | 业务流 |
@@ -70,7 +96,7 @@ DHCP 两个包均启用双向业务流，观测时长须大于 0 秒。DHCPRATE 
 
 1. **路由规模**。先验证 `RTRSCALEBGP` 的固定邻居、二分路由数量。父包 `RTR_ROUTE_SCALE/sequencer.xml` 的 SessionCount 和 RouteCount 分别绑定 45801、45817。包默认路由 1000–3000、步长 500，东西向流量和丢流失败判据默认关闭。`manifest.json` 的 MethRouteScaleVerdict 主要比较发送通告计数。OSPFv2 子包继承的是 `RTRSCALE`，只变邻居数。另有 `Methodology/Templates/AllRoutePrefixDist.xml` 的 Summary LSA 模板。要测 FIB，还需避免路由聚合，核对 DUT 实际入表与每档逐前缀转发。
 2. **HTTP**。检查 `SILVER_PEAK_POC/manifest.json`、`verify_traffic.py` 与 `Templates/Http_Protocol.xml`。固定 kbps 和至少一次成功事务不能提供连接、并发、事务极限。`STAKCommands/stc_testmethodology.xml` 中的 ObjectIterator 可做二分，能否绑定 App Perf 的输入与结果仍待验证。75 个包中未发现完整 RFC 3511 或 RFC 9411 自动寻峰包。
-3. **其他候选**。可继续评估 RFC2889BROADCASTLATENCY 和 RFC2889FP。组播扩展可参考 RFC3918AGGMCTHRUPUT。TCP 端到端吞吐可参考 RFC6349。Y.1564 需要先定义服务与 SLA。
+3. **其他可选包**。广播时延、前向压力、组播吞吐和 TCP 吞吐分别对应 RFC2889BROADCASTLATENCY、RFC2889FP、RFC3918AGGMCTHRUPUT 和 RFC6349。配置 Y.1564 前需要定义服务与 SLA。
 
 ## 离线接入边界
 

@@ -55,6 +55,22 @@ def test_real_stdio_surface_and_offline_guards():
             index = await call("stc_methods", methodology="*")
             keys = [k for group in index["groups"].values() for k in group]
             assert len(set(keys)) == len(keys) == index["total"] == 75
+            assert set(index["offline_plans"]).isdisjoint(index["catalog_only"])
+            assert set(index["offline_plans"]) | set(index["catalog_only"]) == set(keys)
+            assert "settings" not in index
+            if "PING_TEST" in index["offline_plans"]:
+                ping = await call("stc_methods", methodology="PING_TEST")
+                assert ping["settings"]["PingConfiguration"]["type"] == "TABLE"
+                assert len(ping["port_groups"]) == 2
+                m = await call("stc_api", request={
+                    "action": "plan", "lab": "offline-demo",
+                    "plan": {"kind": "methodology", "methodology": "PING_TEST",
+                             "ports": ["1/2", "1/1"], "settings": {
+                                 "PingConfiguration": [["192.0.2.1", "192.0.2.2", 1, 2]]
+                             }},
+                })
+                assert m["state"] == "awaiting_user_confirmation"
+                assert m["parameters"]["ports"] == ["1/2", "1/1"]
             route = await call("stc_methods", methodology="#27")
             assert "methods" not in route and "state" not in route
             assert route["matches"]["RTRSCALEOSPFV2"]["base"] == "RTRSCALE"

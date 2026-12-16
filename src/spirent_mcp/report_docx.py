@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import math
 import os
 import re
@@ -17,6 +18,7 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 from PIL import Image, ImageDraw, ImageFont
 
+from .methodology_models import FIELDS, inventory, setting_specs
 from .verdict import build_wiring_summary
 
 TEMPLATE_PATH = Path(__file__).with_name("templates") / "testcase_template.docx"
@@ -858,11 +860,15 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
 
 def _infer_case_title(method: str, params: dict[str, Any]) -> tuple[str, str, str]:
     if method == "methodology":
+        key = params["methodology"]
+        if key not in FIELDS:
+            name = inventory().get(key, {}).get("title") or key
+            return name, f"核对原厂 {key} 的端口分组和离线测试序列。", "中"
         title, objective = {
             "DHCPRATE": ("DHCP 会话建立速率", "在指定会话总数下，测定可稳定建立会话的速率。"),
             "DHCPSCALE": ("DHCP 会话容量", "在指定请求速率下，测定可稳定建立的会话数量。"),
             "RTRSCALEBGP": ("BGP IPv4 会话与路由规模", "验证每端口的 BGP 会话数与路由数。"),
-        }[params["methodology"]]
+        }[key]
         return title, objective, "高"
     if method == "http":
         return "有状态 HTTP 负载配置", "用客户端与服务器配置各阶段目标，待实测连接和事务。", "高"
@@ -1114,8 +1120,33 @@ def _build_bench_details(params: dict[str, Any]) -> str:
     return "；".join(detail)
 
 
+def _package_steps(key: str, settings: dict[str, Any]) -> list[str]:
+    steps = [f"1、按拓扑中的端口分组加载原厂 {key} 离线方案。"]
+    if not settings:
+        return steps + ["2、测试参数沿用原厂默认值。"]
+    try:
+        specs = setting_specs(key)
+    except (OSError, ValueError):
+        specs = {}
+    # Only show explicit, editable values. Never dump package metadata or credentials.
+    overrides = []
+    for name, value in settings.items():
+        if name not in specs:
+            overrides.append(f"{name}（值已隐藏）")
+            continue
+        text = json.dumps(value, ensure_ascii=False) if isinstance(value, list) else str(value)
+        unit = specs[name].get("units")
+        if len(text) > 160:
+            text = text[:150] + "…（完整值见原厂用例）"
+        overrides.append(f"{name}={text}" + (f" {unit}" if unit else ""))
+    steps.append(f"2、指定 {'、'.join(overrides)}。其余测试参数沿用原厂默认值。")
+    return steps
+
+
 def _methodology_steps(params: dict[str, Any]) -> list[str]:
     key, s = params["methodology"], params["settings"]
+    if key not in FIELDS:
+        return _package_steps(key, s)
     first, second = params["ports"]
 
     def axis(label: str, name: str, step: str) -> str:
@@ -1275,7 +1306,10 @@ def _build_steps(
                 f"（{preview}）。",
             )
 
-    scope_str = ", ".join(sanity.get("verified_scope", [])) or "已校验"
+    generic = method == "methodology" and params["methodology"] not in FIELDS
+    scope_str = ", ".join(sanity.get("verified_scope", [])) or (
+        "未记录核对范围" if generic else "已校验"
+    )
     steps.append(
         f"{len(steps) + 1}、导出原厂配置并完成 XML 回读校验（verified_scope: {scope_str}）。",
     )
@@ -1302,6 +1336,8 @@ def _build_expected(method: str, params: dict[str, Any]) -> str:
             return expected
         if key == "DHCPSCALE":
             return f"稳定建立的 DHCP 会话数 ≥ {s['ExpectedSessionCount']}。"
+        if key != "RTRSCALEBGP":
+            return "端口分组与计划一致，配置包含原厂测试序列。性能及达标情况待真机验证。"
         expected = (f"每端口 BGP 会话数 ≥ {s['ExpectedSessionsPerPort']}，"
                     f"路由数 ≥ {s['ExpectedRoutesPerPort']}。")
         return expected + "需另行核实 DUT 的 FIB 实际入表和转发。"
@@ -1385,7 +1421,22 @@ def _build_actual(result: dict[str, Any]) -> str:
             )
     if mode == "offline":
         lines.append("发流状态：离线仅导出并核对配置，traffic_sent=false（尚未连接真机测量）。")
-        if result.get("method") == "methodology":
+        if result.get("method") == "methodology" and result["params"]["methodology"] not in FIELDS:
+            checked = sanity.get("verified_settings") or []
+            pending = sanity.get("unverified_settings")
+            if pending is None:
+                pending = [k for k in result["params"]["settings"] if k not in checked]
+            if checked:
+                lines.append(f"XML 已核对 {'、'.join(checked)}。")
+            if pending:
+                lines.append(f"XML 尚未核对 {'、'.join(pending)}。")
+            if "verified_default_count" in sanity:
+                lines.append(f"原厂默认参数已核对 {sanity['verified_default_count']} 项，"
+                             f"未能核对 {sanity['unverified_default_count']} 项。")
+            if differences := sanity.get("different_defaults"):
+                lines.append(f"与原厂默认值有差异，使用前需复核 {'、'.join(differences)}。")
+            lines.append("未执行原厂测试序列，无实测结果，未判定是否达标。")
+        elif result.get("method") == "methodology":
             lines.append("未执行原厂测试序列，未测得会话建立速率或容量，未判定是否达标。")
         if (result.get("params") or {}).get("kind") == "ospf_fib_search":
             lines.append("序列未启动，未测得 FIB 容量。")
@@ -1740,6 +1791,8 @@ def write_cases_docx(
                     f"{a} -> {b}" for a in ports for b in ports if a != b
                 }:
                     paths_desc = f"{len(ports)} 口全网格，每口对其余各口，共 {len(paths)} 个方向"
+                elif not paths and rec.get("method") == "methodology":
+                    paths_desc = "见原厂序列，未单独核对流向"
                 else:
                     paths_desc = "、".join(paths) or "无定向流路径"
                 errored = rec.get("kind") == "errored_frames_filtering"

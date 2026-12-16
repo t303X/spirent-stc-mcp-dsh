@@ -11,7 +11,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from PIL import Image
 from pydantic import ValidationError
 
-from spirent_mcp import report_docx, runs, server
+from spirent_mcp import methodology_models, report_docx, runs, server
 from spirent_mcp.bridge.tcl_bridge import TclBridge
 from spirent_mcp.traffic_models import Protocol, Traffic
 from spirent_mcp.verdict import build_wiring_summary
@@ -473,6 +473,48 @@ def test_methodology_docx_distinguishes_rate_count_and_route_search(tmp_path):
     assert "1/3 为西侧，1/1 为东侧" in tables[2] and "未启用业务流" in tables[2]
     assert "会话数固定为 1" in tables[2] and "1000–5000 二分搜索，步长 500" in tables[2]
     assert "会话数 ≥ 1，路由数 ≥ 3000" in tables[2] and "另行核实" in tables[2]
+
+
+def test_generic_methodology_docx_port_groups_and_partial_readback(tmp_path):
+    if not (methodology_models.PACKAGES / "DSCPQOSV4/meta.json").is_file():
+        pytest.skip("TestCenter 5.18 QoS package not installed")
+    params = methodology_models.MethodologyPlan(
+        kind="methodology", methodology="DSCPQOSV4",
+        ports=["1/6", "1/5", "1/1", "1/2", "1/4", "1/3"],
+        settings={"FrameSizeList": [128, 512], "IterationDuration": 20},
+    ).model_dump(mode="json")
+    result = {
+        "method": "methodology", "state": "exported", "mode": "offline", "params": params,
+        "sanity": {"verified_scope": ["port_group_tags", "active_sequence"],
+                   "verified_settings": ["IterationDuration"],
+                   "unverified_settings": ["FrameSizeList"]},
+    }
+    case = report_docx.build_case_record(result)
+    assert [p["roles"] for p in case["wiring"]["ports"]] == [
+        ["Rx Port Group"], ["Rx Port Group"], ["Tx Load Port Group"], ["Tx Load Port Group"],
+        ["Tx Test Port Group"], ["Tx Test Port Group"],
+    ]
+    doc = Document(report_docx.write_cases_docx(tmp_path / "qos.docx", [case]))
+    text = "\n".join(row.cells[1].text for row in doc.tables[0].rows)
+    assert "L3 QoS DSCP IPv4 Validation" in text and "1/6: Rx Port Group" in text
+    assert "FrameSizeList=[128, 512] bytes" in text and "IterationDuration=20 seconds" in text
+    assert "XML 已核对 IterationDuration" in text and "XML 尚未核对 FrameSizeList" in text
+    assert "未执行原厂测试序列" in text and "NOT_EVALUATED" in text
+    assert "DHCP" not in text and "BGP" not in text
+
+
+def test_generic_methodology_archive_no_metadata_or_secret_leak(monkeypatch, tmp_path):
+    monkeypatch.setattr(methodology_models, "PACKAGES", tmp_path)
+    params = {"kind": "methodology", "methodology": "RFC6349", "settings": {},
+              "ports": ["1/4", "1/1"], "port_groups": {"PortPool": ["1/4", "1/1"]}}
+    result = {"method": "methodology", "params": params, "mode": "offline", "state": "exported"}
+    case = report_docx.build_case_record(result)
+    assert "测试参数沿用原厂默认值" in case["steps"]
+    assert all(p["roles"] == ["PortPool"] for p in case["wiring"]["ports"])
+    params["settings"] = {"Password": "do-not-print"}
+    case = report_docx.build_case_record(result)
+    assert "do-not-print" not in str(case) and "值已隐藏" in case["steps"]
+    assert "尚未核对 Password" in case["actual"]
 
 
 def test_result_chart_distinguishes_missing_measurements_from_zero(monkeypatch):

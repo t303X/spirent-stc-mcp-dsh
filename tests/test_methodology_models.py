@@ -3,7 +3,16 @@ import pytest
 from pydantic import ValidationError
 
 from spirent_mcp import methodology, native_plan
-from spirent_mcp.methodology_models import PACKAGES, MethodologyPlan, MethodologyTest, setting_specs
+from spirent_mcp.methodology_models import (
+    PACKAGES,
+    MethodologyPlan,
+    MethodologyTest,
+    default_value,
+    exclusion,
+    inventory,
+    metadata,
+    setting_specs,
+)
 
 PORTS = ["1/1", "1/2"]
 pytestmark = pytest.mark.skipif(
@@ -43,7 +52,7 @@ def test_package_and_port_scope():
     for ports in (["1/1"], ["1/1", "1/1"], ["1/1", "1/2", "1/3"], ["1/1", "//(Offline)/1/2"]):
         with pytest.raises(ValidationError):
             MethodologyTest(methodology="DHCPRATE", ports=ports)
-    for key in ("RTR_ROUTE_SCALE", "../RTRSCALEBGP", "RFC2544THROUGHPUT"):
+    for key in ("NFVI_ANALYTICS", "../RTRSCALEBGP", "CS_AUTODEPLOY_AGENTS", "DDOS"):
         with pytest.raises(ValueError):
             setting_specs(key)
         with pytest.raises(ValidationError):
@@ -115,3 +124,69 @@ def test_preview_and_vendor_json_keep_both_ports_offline(key):
         assert props["DhcpEncapsulation"] == "IPv4"
         assert "FrontEndDhcpv6ClientEmulationMode" not in props
         assert "FrontEndDhcpv6ServerEmulationMode" not in props
+
+
+def test_port_packages_round_trip_installed_scalar_collection_and_table_defaults():
+    keys = [key for key in inventory() if not exclusion(key)]
+    assert len(keys) == 61
+    for key in keys:
+        meta = metadata(key)
+        groups = meta["port_groups"]
+        count = sum(len(g["ports"]) for g in groups)
+        ports = [f"1/{i+1}" for i in range(count)]
+        settings = {k: default_value(spec) for k, spec in setting_specs(key).items()}
+        plan = MethodologyPlan(kind="methodology", methodology=key, ports=ports, settings=settings)
+        case = methodology.test_case(plan.model_dump(mode="json", exclude_none=True))
+        assert all(not g["bring_online"] for g in case["port_groups"])
+        assert [p["location"] for g in case["port_groups"] for p in g["ports"]] == [
+            f"//(Offline)/{port}" for port in ports
+        ]
+        assert not case.get("machine_groups")
+        assert not any(g["resource_list"] for g in case.get("resource_groups", []))
+        actual = {s["property"]: s for g in case["property_groups"] for s in g["test_properties"]}
+        assert all(default_value(actual[k]) == v for k, v in settings.items()), key
+
+
+def test_port_pool_tags_and_table_endpoints_survive_location_replacement():
+    key = "RFC6349"
+    table = "ConnectionConfigurationTable"
+    rows = default_value(setting_specs(key)[table])
+    plan = MethodologyPlan(kind="methodology", methodology=key, ports=["1/3", "1/1"],
+                           settings={table: rows})
+    case = methodology.test_case(plan.model_dump(mode="json"))
+    assert case["port_groups"][0]["ports"] == [
+        {"location": "//(Offline)/1/3", "tag_name": "Client"},
+        {"location": "//(Offline)/1/1", "tag_name": "Server"},
+    ]
+    rows[0][2] = "Missing"
+    with pytest.raises(ValidationError, match="ClientPortTag"):
+        MethodologyPlan(kind="methodology", methodology=key, ports=PORTS, settings={table: rows})
+    with pytest.raises(ValidationError, match="named endpoint"):
+        MethodologyPlan(kind="methodology", methodology=key, ports=["1/1"])
+
+
+def test_custom_port_groups_follow_declared_order_and_cannot_overlap():
+    request = dict(kind="methodology", methodology="DSCPQOSV4", ports=["1/4", "1/2", "1/1", "1/3"])
+    groups = {"DscpQosRxPortGroup": ["1/4", "1/2"], "DscpQosTxLoadPortGroup": ["1/1"],
+              "DscpQosTxTestPortGroup": ["1/3"]}
+    plan = MethodologyPlan(**request, port_groups=groups)
+    assert native_plan.preview("offline-demo", plan)["parameters"]["port_groups"] == groups
+    for invalid in (None, {}, {**groups, "DscpQosTxLoadPortGroup": ["1/2"]},
+                    {**groups, "DscpQosRxPortGroup": ["1/2", "1/4"]}):
+        with pytest.raises(ValidationError):
+            MethodologyPlan(**request, port_groups=invalid)
+
+
+def test_generic_overrides_are_typed_and_cannot_expose_execution_or_file_settings():
+    params = dict(kind="methodology", methodology="RFC2544THROUGHPUT", ports=PORTS)
+    for name in ("EnableUserScript", "EnableRunOnRemoteMachine", "RemoteMachineAddr",
+                 "ScriptFileName", "UserName", "Password", "Params", "Destdir"):
+        with pytest.raises(ValidationError, match="Unsupported"):
+            MethodologyPlan(**params, settings={name: True})
+    for invalid in ([64, True], ["64"], [], [[64]], 64):
+        with pytest.raises(ValidationError):
+            MethodologyPlan(**params, settings={"FrameSizeList": invalid})
+    for table in ([["192.0.2.1"]], [["not-an-ip", "192.0.2.3", 1, 1]], []):
+        with pytest.raises(ValidationError):
+            MethodologyPlan(kind="methodology", methodology="PING_TEST", ports=PORTS,
+                            settings={"PingConfiguration": table})

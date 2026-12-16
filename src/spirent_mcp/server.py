@@ -14,7 +14,15 @@ from .bench_models import RFC2544, RFC2889
 from .convergence import ConvergenceTest
 from .fib import FibSearch, FibTest
 from .http_test import HttpTest
-from .methodology_models import FIELDS, MethodologyPlan, default_value, setting_specs
+from .methodology_models import (
+    FIELDS,
+    MethodologyPlan,
+    describe_ports,
+    describe_setting,
+    exclusion,
+    inventory,
+    setting_specs,
+)
 from .report_docx import sanitize_docx_filename
 from .traffic_models import Protocol, Traffic
 from .vendor_runtime import discover_runtime
@@ -67,12 +75,10 @@ async def stc_labs(
 
 def _methodology_index(query: str) -> dict[str, Any]:
     """Read the reviewed inventory without loading vendor code or a TestCenter session."""
-    path = runs.ROOT / "capabilities/methodologies.json"
-    catalog = json.loads(path.read_text(encoding="utf-8"))
+    catalog = inventory()
     result = {
         "source": "TestCenter 5.18 Methodology/Packages · 2026-12-16",
         "scope": "清单查询只读。题号仅表示选型关联。仅 offline_plans 中的包可按原生计划离线导出。",
-        "offline_plans": list(FIELDS),
         "total": len(catalog),
     }
     term = query.strip().casefold()
@@ -80,22 +86,27 @@ def _methodology_index(query: str) -> dict[str, Any]:
         groups: dict[str, list[str]] = {}
         for key, item in catalog.items():
             groups.setdefault(item["group"], []).append(key)
-        return {**result, "groups": groups}
+        return {**result, "groups": groups,
+                "offline_plans": [k for k in catalog if not exclusion(k)],
+                "catalog_only": {k: reason for k in catalog if (reason := exclusion(k))}}
     if not term:
         raise ValueError("Specify a methodology key, topic, #NN or *")
     if term.upper() in catalog:
         key = term.upper()
         matches = {key: catalog[key]}
-        if key in FIELDS:
+        if reason := exclusion(key):
+            result["catalog_only"] = {key: reason}
+            result["offline_plans"] = []
+        else:
+            result["offline_plans"] = [key]
+            result["port_groups"] = describe_ports(key)
             result["offline_scope"] = (
                 "IPv4 BGP, west and east traffic disabled" if key == "RTRSCALEBGP"
                 else "DHCPv4, server emulation and traffic enabled, TrafficDuration > 0"
+                if key in FIELDS else "Offline vendor defaults with typed overrides"
             )
             result["settings"] = {
-                name: {"default": default_value(spec),
-                       **{k: spec[k] for k in ("minimum", "maximum", "acceptable_values")
-                          if k in spec}}
-                for name, spec in setting_specs(key).items()
+                name: describe_setting(spec) for name, spec in setting_specs(key).items()
             }
     else:
         matches = {
@@ -103,6 +114,7 @@ def _methodology_index(query: str) -> dict[str, Any]:
             if term in {f"#{case}" for case in item.get("cases", [])}
             or any(term in x.casefold() for x in (key, item["title"], item["group"], item["scope"]))
         }
+        result["offline_plans"] = [k for k in matches if not exclusion(k)]
     return {**result, "matches": matches}
 
 

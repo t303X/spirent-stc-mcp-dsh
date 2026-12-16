@@ -5,6 +5,8 @@ import math
 from collections import Counter
 from typing import Any
 
+from .methodology_models import FIELDS, metadata
+
 _METRIC_KEYS: dict[str, tuple[str, ...]] = {
     "throughput_pct": ("throughput_pct",),
     "latency_us": ("max_latency_us", "latency_max_us", "avg_latency_us", "latency_avg_us"),
@@ -386,10 +388,27 @@ def build_wiring_summary(
         if monitor:
             add_role(monitor, "Monitor (泛洪监听口)")
     elif method == "methodology":
-        labels = (("BGP 西侧", "BGP 东侧") if params["methodology"] == "RTRSCALEBGP"
-                  else ("DHCPv4 客户端", "DHCPv4 服务器"))
-        for port, role in zip(ports, labels, strict=True):
-            add_role(port, role)
+        key = params["methodology"]
+        if key in FIELDS:
+            labels = (("BGP 西侧", "BGP 东侧") if key == "RTRSCALEBGP"
+                      else ("DHCPv4 客户端", "DHCPv4 服务器"))
+            for port, role in zip(ports, labels, strict=True):
+                add_role(port, role)
+        else:
+            # Archived receipts retain group keys even if the package was later removed.
+            try:
+                groups = metadata(key)["port_groups"]
+            except (OSError, ValueError):
+                groups = []
+            names = {g["property"]: g["display_name"] for g in groups}
+            tags = {g["property"]: [p["tag_name"] for p in g["ports"]]
+                    for g in groups if g.get("enable_unique_tags")}
+            for name, members in params["port_groups"].items():
+                for i, port in enumerate(members):
+                    role = names.get(name) or name
+                    if i < len(tags.get(name, [])):
+                        role += " / " + tags[name][i]
+                    add_role(port, role)
     elif method in {"convergence", "fib", "http"}:
         labels = (("TX/RX (HTTP 客户端)", "TX/RX (HTTP 服务端)") if method == "http"
                   else ("TX (业务入口)", "RX (主出口)", "RX (备用出口)"))

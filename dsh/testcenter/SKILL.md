@@ -9,7 +9,7 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 
 ## 先确定方法，再一次收齐条件
 
-查询本机原厂方法包时用 `stc_methods(methodology="*")` 看分类，或传包名、主题、题号（如 `"#27"`）查看用途和限制。清单是 5.18 安装文件的静态记录。命中可能只是限制说明。仅 offline_plans 的三个包可用下述离线入口，不表示已获得实机许可。现有可用方法仍查无参 `stc_methods()`。只问清单时无需配参或导出。
+查询本机原厂方法包时用 `stc_methods(methodology="*")` 看分类，或传包名、主题、题号（如 `"#27"`）查看用途和限制。清单是 5.18 安装文件的静态记录。命中可能只是限制说明。以返回的 offline_plans 判定本机可生成的离线配置。catalog_only 给出限制，不表示已获得实机许可。现有可用方法仍查无参 `stc_methods()`。只问清单时无需配参或导出。
 
 | 用户想知道什么 | 方法 |
 | --- | --- |
@@ -37,10 +37,14 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 
 ## 原厂 Methodology 离线配置
 
-- 这三种计划直接按包名查 `stc_methods` 后提交 `plan`。包名和 Methodology 不属于原生对象目录，无需用 `search` 或 `describe` 查它们。DHCP 两包的二分搜索内置于原厂序列，没有 SearchMode 参数。所有 Expected 字段都属于原厂通过条件，预览和离线导出时照实列出，是否达标待测。
+- 用户指定方法包或高层工具无法完整表达目标时，先按目的或标准号查 `stc_methods(methodology="关键词")`，再只读候选包名。能用现有 RFC 工具完整处理时直接用。请核对测量对象、流量方向和判据，目录命中只表示相关。不要按包名猜能力、创建底层替代算法或把同类测试混用。
+- 按 `port_groups` 顺序给 `ports`。每组一口或原厂 default_count 分配时自动绑定。自定义数量时，另填 `port_groups` 字典（property 对应端口数组，拼接后与 ports 同序）。ordered_tags 固定对应组内端口顺序。口数不足时说明缺口，不能复用同一口。
+- 通用包仅传显式指定的 settings，默认值留在原厂模板。标量按 type，集合用数组，表格按 columns 顺序填二维数组，端口标签取 ordered_tags。未暴露的字段不猜、不补，明确说明限制。预览时结合查包结果写清实际负载、时长、关键默认和端口角色。回执区分已核对、未核对和与默认值不符的参数。遇到 different_defaults 必须列名提示复核。
+
+- 直接按包名查 `stc_methods` 后提交 `plan`。包名和 Methodology 不属于原生对象目录，无需用 `search` 或 `describe` 查它们。DHCP 两包的二分搜索内置于原厂序列，没有 SearchMode 参数。下列三项的 Expected 字段都属于原厂通过条件，预览和离线导出时照实列出，是否达标待测。
 - BGP IPv4 路由规模选 RTRSCALEBGP，西侧、东侧各一口，业务流关闭。固定邻居数 N 用 SessionsSearchMode="Fixed Minimum"、MinSessions=MaxSessions=ExpectedSessionsPerPort=N、BinarySearchStepValue=1。路由条数二分用 RoutesSearchMode="Binary Search"、MinRoutes、MaxRoutes、RoutesBinarySearchStepValue、ExpectedRoutesPerPort。不能由此推断 FIB 最大容量。
 - DHCPv4 接入速率选 DHCPRATE，固定 DhcpSessionCount，搜 MinRequestRate 到 MaxRequestRate，搜索收敛门槛 ExpectedSessionRate。单轮绑定速率的容差另看 ConfiguredBindRateToleranceForResults。百分比单位 "Percent (%)"。容量选 DHCPSCALE，固定 DhcpPortRequestRate，搜 MinDeviceCount 到 MaxDeviceCount，门槛 ExpectedSessionCount，fps 单位 "FRAMES_PER_SECOND"。两者按客户端、仿真服务器顺序，启用业务流，均使用 BenchmarkStabilityIteratorStepValue、TrafficDuration（大于 0 秒）、TrafficLoad、TrafficLoadUnit。
-- 查询 `stc_methods(methodology="具体包名")` 获取 settings 默认值。按下节原生流程提交 `stc_api`，request 为 `{"action":"plan","lab":"台架名","mode":"offline","plan":{"kind":"methodology","methodology":"包名","ports":["1/1","1/2"],"settings":{}}}`。settings 使用原厂字段名和数值、布尔值或枚举，补齐用户指定值。列出两口角色、固定量、搜索范围、步长、门槛、业务负载、原厂默认值和 plan_id 后等待确认。结果包含原厂用例 JSON、XML 和 Word。配置未启动，禁止把搜索上限、目标值或默认值说成实测成绩。
+- 查询 `stc_methods(methodology="具体包名")` 获取 settings 默认值。按下节原生流程提交 `stc_api`，request 为 `{"action":"plan","lab":"台架名","mode":"offline","plan":{"kind":"methodology","methodology":"包名","ports":["1/1","1/2"],"settings":{}}}`。settings 使用原厂字段名和数值、布尔值或枚举，补齐用户指定值。列出各口角色、固定量、搜索范围、步长、门槛、业务负载、原厂默认值和 plan_id 后等待确认。结果包含原厂用例 JSON、XML 和 Word。配置未启动，禁止把搜索上限、目标值或默认值说成实测成绩。
 
 ## 执行与确认
 

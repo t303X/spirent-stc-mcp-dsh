@@ -1,11 +1,14 @@
-"""Offline scalar overrides for three installed TestCenter 5.18 methodologies."""
+"""Read installed TestCenter 5.18 metadata and validate supported offline inputs."""
 from __future__ import annotations
 
 import json
 import os
+import re
+from functools import lru_cache
+from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from sys import float_info
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -13,8 +16,9 @@ from .traffic_models import Port
 
 PACKAGES = (Path(os.environ.get("ProgramData", "C:/ProgramData")) / "Spirent"
             / "TestCenter 5.18" / "Methodology" / "Packages")
-MethodologyKey = Literal["RTRSCALEBGP", "DHCPRATE", "DHCPSCALE"]
+INDEX = Path(__file__).resolve().parents[2] / "capabilities/methodologies.json"
 Scalar = int | float | bool | str
+Setting = Scalar | list[Scalar] | list[list[Scalar | list[Scalar]]]
 _DHCP = ("EnableTraffic", "TrafficDuration", "TrafficLoad", "TrafficLoadUnit",
          "BenchmarkStabilityIteratorStepValue", "EnableDhcpServerEmulation")
 FIELDS = {
@@ -32,28 +36,115 @@ FIELDS = {
 }
 
 
+@lru_cache(maxsize=1)
+def inventory() -> dict:
+    return json.loads(INDEX.read_text(encoding="utf-8"))
+
+
+def exclusion(key: str) -> str | None:
+    if key.startswith(("CLOUDSTRESS_", "CS_")):
+        return "需要 CloudStress 外部主机和代理，不适用离线端口会话"
+    if key == "NFVI_ANALYTICS":
+        return "依赖外部 MetricsService，无独立端口配置"
+    if key == "DDOS":
+        return "专项场景，仅提供目录信息"
+    if not (PACKAGES / key / "meta.json").is_file():
+        return "本机未安装该方法包"
+    return None
+
+
 def metadata(methodology: str) -> dict:
-    if methodology not in get_args(MethodologyKey):
+    if methodology not in inventory():
         raise ValueError("Unsupported methodology")
     path = PACKAGES / methodology / "meta.json"
     meta = json.loads(path.read_text(encoding="utf-8-sig"))
     if meta.get("methodology_key") != methodology:
         raise ValueError(f"Unexpected methodology key in {path}")
+    base = meta.get("base_methodology", {}).get("methodology_key")
+    if base != inventory()[methodology].get("base"):
+        raise ValueError(f"Unexpected parent for {methodology}")
+    if base and not (PACKAGES / base / "sequencer.xml").is_file():
+        raise ValueError(f"Missing parent sequence: {base}")
     return meta
 
 
+def _editable(spec: dict) -> bool:
+    # Never accept paths, scripts, credentials, remote execution or free-form commands.
+    name = spec["property"].lower()
+    if any(x in name for x in ("script", "password", "username", "file", "destdir",
+                               "methodname", "methodstatic", "remotemachine", "orchestrator",
+                               "appliance")):
+        return False
+    if "column_definitions" in spec:
+        return all(_editable(c) for c in spec["column_definitions"])
+    kind = spec["property_value_type"]
+    if kind == "STRING":
+        return name in {"framesizelist", "framesizevaluelist", "trafficframelength",
+                        "servicename", "svcname", "connectionname", "eastservicename",
+                        "westservicename"}
+    return kind in {"INTEGER", "FLOAT", "BOOLEAN", "ENUM", "IPV4", "IPV6", "MAC", "PORT_GROUP"}
+
+
 def setting_specs(methodology: str) -> dict[str, dict[str, Any]]:
+    if methodology not in inventory():
+        raise ValueError("Unsupported methodology")
+    if reason := exclusion(methodology):
+        raise ValueError(reason)
     meta = metadata(methodology)
     props = {s["property"]: s for group in meta["property_groups"]
              for s in group["test_properties"]}
-    return {key: props[key] for key in FIELDS[methodology]}
+    if methodology in FIELDS:
+        return {key: props[key] for key in FIELDS[methodology]}
+    labels = [p["tag_name"] for g in meta["port_groups"] for p in g["ports"] if "tag_name" in p]
+    for spec in props.values():
+        for col in spec.get("column_definitions", []):
+            if col["property_value_type"] == "PORT_GROUP":
+                col["acceptable_values"] = labels
+    return {key: spec for key, spec in props.items() if _editable(spec)}
 
 
-def default_value(spec: dict) -> Scalar:
-    value = spec["property_value"]
-    convert = {"INTEGER": int, "FLOAT": float, "BOOLEAN": lambda v: v.lower() == "true",
-               "ENUM": str}
-    return convert[spec["property_value_type"]](value)
+def _typed(spec: dict, value):
+    if isinstance(value, list):
+        return [_typed(spec, v) for v in value]
+    convert = {"INTEGER": int, "FLOAT": float, "BOOLEAN": lambda v: v.lower() == "true"}
+    return convert.get(spec["property_value_type"], str)(value)
+
+
+def default_value(spec: dict) -> Setting:
+    if "column_definitions" in spec:
+        cols = spec["column_definitions"]
+        return [[_typed(col, cell) for col, cell in zip(cols, row, strict=True)]
+                for row in spec["table"]]
+    return _typed(spec, spec["property_value"])
+
+
+def describe_setting(spec: dict, *, column=False) -> dict:
+    result = {"type": spec.get("property_value_type", "TABLE")}
+    if not column:
+        result["default"] = default_value(spec)
+    if spec.get("is_collection"):
+        result["is_collection"] = True
+    if "column_definitions" in spec:
+        result["columns"] = [
+            {"property": col["property"], **describe_setting(col, column=True)}
+            for col in spec["column_definitions"]
+        ]
+    for key in ("minimum", "maximum", "acceptable_values", "units"):
+        if key in spec:
+            result[key] = spec[key]
+    return result
+
+
+def describe_ports(key: str) -> list[dict]:
+    result = []
+    for group in metadata(key)["port_groups"]:
+        item = {k: group[k] for k in ("property", "display_name", "min_occurs", "max_occurs")
+                if k in group}
+        item["default_count"] = len(group["ports"])
+        if group.get("enable_unique_tags"):
+            item["ordered_tags"] = [p["tag_name"] for p in group["ports"]]
+        result.append(item)
+    return result
 
 
 def _check_scalar(spec: dict[str, Any], value: Scalar) -> None:
@@ -71,39 +162,88 @@ def _check_scalar(spec: dict[str, Any], value: Scalar) -> None:
     elif kind == "BOOLEAN":
         if not isinstance(value, bool):
             raise ValueError(f"{key} requires a boolean")
-    elif kind == "ENUM":
+    elif kind in {"ENUM", "PORT_GROUP"}:
         if value not in spec["acceptable_values"]:
             raise ValueError(f"{key} must be one of {spec['acceptable_values']}")
+    elif kind in {"IPV4", "IPV6"}:
+        if not isinstance(value, str) or "%" in value:
+            raise ValueError(f"{key} requires a plain {kind} address")
+        (IPv4Address if kind == "IPV4" else IPv6Address)(value)
+    elif kind == "MAC":
+        mac = r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}"
+        if not isinstance(value, str) or not re.fullmatch(mac, value):
+            raise ValueError(f"{key} requires a MAC address")
+    elif kind == "STRING":
+        pattern = r"[a-zA-Z0-9 ._-]{1,80}" if key.endswith("Name") else r"[0-9]{1,5}"
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise ValueError(f"Invalid string value for {key}")
     else:
         raise ValueError(f"Unsupported type {kind} for {key}")
+
+
+def vendor_value(spec: dict, value: Setting):
+    """Validate the declared shape, then retain the native JSON list/table layout."""
+    if "column_definitions" in spec:
+        cols = spec["column_definitions"]
+        if not isinstance(value, list) or not value:
+            raise ValueError(f"{spec['property']} requires a non-empty table")
+        result = []
+        for row in value:
+            if not isinstance(row, list) or len(row) != len(cols):
+                raise ValueError(f"{spec['property']} requires {len(cols)} columns")
+            result.append([vendor_value(c, v) for c, v in zip(cols, row, strict=True)])
+        return result
+    if spec.get("is_collection"):
+        if not isinstance(value, list) or not value:
+            raise ValueError(f"{spec['property']} requires a non-empty list")
+        for v in value:
+            if isinstance(v, list):
+                raise ValueError("Expected scalar list items")
+            _check_scalar(spec, v)
+        return [str(v) for v in value]
+    if isinstance(value, list):
+        raise ValueError(f"{spec['property']} must be scalar")
+    _check_scalar(spec, value)
+    return str(value)
 
 
 class MethodologyTest(BaseModel):
     """Use the package defaults for every omitted setting."""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-    methodology: MethodologyKey
+    methodology: str = Field(description="Exact installed package key from offline_plans")
     ports: list[Port] = Field(
-        min_length=2, max_length=2,
-        description="Ordered west/east for BGP, client/server or traffic host for DHCP.",
+        min_length=1, max_length=8,
+        description="Ports in vendor group order, or specify port_groups for custom assignments.",
     )
-    settings: dict[str, Scalar] = Field(
+    settings: dict[str, Setting] = Field(
         default_factory=dict,
-        description="Exact vendor scalar property names and typed values for this methodology.",
+        description="Overrides by vendor field name, including lists and tables in column order.",
     )
 
     @model_validator(mode="after")
     def validate_settings(self) -> MethodologyTest:
-        if self.ports[0] == self.ports[1]:
+        if len(set(self.ports)) != len(self.ports):
+            raise ValueError("Duplicate methodology ports")
+        if self.methodology in FIELDS and len(self.ports) != 2:
             raise ValueError("Methodology requires two distinct ports")
         specs = setting_specs(self.methodology)
         for key, value in self.settings.items():
             if key not in specs:
                 raise ValueError(f"Unsupported {self.methodology} setting: {key}")
-            _check_scalar(specs[key], value)
+            vendor_value(specs[key], value)
 
         def effective(key: str) -> Scalar:
             return self.settings.get(key, default_value(specs[key]))
+
+        if self.methodology not in FIELDS:
+            for name, spec in specs.items():
+                upper = "Max" + name[3:]
+                if (name.startswith("Min") and upper in specs
+                        and spec.get("property_value_type") in ("INTEGER", "FLOAT")
+                        and effective(name) > effective(upper)):
+                    raise ValueError(f"{name} cannot exceed {upper}")
+            return self
 
         def check_range(axis: str, expected: str, mode: str = "") -> None:
             low, high = int(effective("Min" + axis)), int(effective("Max" + axis))
@@ -141,10 +281,48 @@ class MethodologyTest(BaseModel):
                 raise ValueError(f"Invalid load for {unit}")
         return self
 
-    def effective_settings(self) -> dict[str, Scalar]:
+    def effective_settings(self) -> dict[str, Setting]:
+        if self.methodology not in FIELDS:
+            return self.settings.copy()
         defaults = {k: default_value(v) for k, v in setting_specs(self.methodology).items()}
         return defaults | self.settings
 
 
 class MethodologyPlan(MethodologyTest):
     kind: Literal["methodology"]
+    port_groups: dict[str, list[Port]] | None = None
+
+    @model_validator(mode="after")
+    def bind_ports(self) -> MethodologyPlan:
+        groups = metadata(self.methodology)["port_groups"]
+        if self.methodology in FIELDS:
+            if self.port_groups is not None:
+                raise ValueError("Use the ordered pair for this methodology")
+            return self
+        if self.port_groups is None:
+            widths = [len(g["ports"]) for g in groups]
+            if len(self.ports) == len(groups):
+                widths = [1] * len(groups)
+            if sum(widths) != len(self.ports):
+                raise ValueError("Provide port_groups for this number of ports")
+            self.port_groups = {}
+            start = 0
+            for group, width in zip(groups, widths, strict=True):
+                self.port_groups[group["property"]] = self.ports[start:start + width]
+                start += width
+        if set(self.port_groups) != {g["property"] for g in groups}:
+            raise ValueError("port_groups must contain exactly the vendor group names")
+        flat = []
+        for g in groups:
+            names = self.port_groups[g["property"]]
+            if g.get("enable_unique_tags") and len(names) != len(g["ports"]):
+                raise ValueError("Provide one port per named endpoint")
+            maximum = g.get("max_occurs", "unbounded")
+            if len(names) < int(g.get("min_occurs", 1)) or (
+                maximum != "unbounded" and len(names) > int(maximum)
+            ):
+                raise ValueError(f"Invalid port count for {g['property']}")
+            flat.extend(names)
+        if flat != self.ports:
+            raise ValueError("ports must equal all grouped ports in metadata order")
+        return self
