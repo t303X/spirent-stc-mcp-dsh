@@ -11,6 +11,13 @@
 - TestCenter 5.18 的 `HltAPI/SourceCode/bll.tcl` 中，`stclib::bll::reserve` 在上次释放后等待 2 秒，再给端口组最多 50 秒恢复。这里沿用相同的等待方式只读复核所选端口，不再次预约。停流或释放未确认按错误处理，保留原始信息。
 - #27 的撤路向导、单档前缀转发和 #29 的有状态 HTTP 仅支持导出。真机需另行接入协议控制、结果读取与停止确认，不能对这三种配置直接提交 live。#28 八口错帧与 #29 备选 IGMPv2 已有原生配方。
 
+## 真实路由器与协议许可复查（2026-12-16）
+
+- 路由器两口分别建立 eBGP 和广播型 OSPFv2 邻居。路由器与仪表分别读到 ESTABLISHED 和 FULL。首次收尾时两个接收分析器仍在运行。改为先停发生器、再停协议，最后停分析器。使用同样的两条链路复测，序列 IDLE、两个发生器与两个分析器均 STOPPED，释放成功。依据为 5.18 `HltAPI/SourceCode/bgpFunctions.tcl`、`ospfFunctions.tcl` 及 `SampleScripts/AnatomyUsingAttach.tcl`。
+- DHCPv4 与 OSPF 共用端口和单独占用端口时，原厂都拒绝 1 个客户端，设备数和会话数上限均为 0。单独测试未获得租约，停止与释放均确认。已恢复路由器配置。
+- `stc_labs(chassis=台架名, protocol_licenses=true)` 在原有只读盘点中调用 `GetChassisLicenseInfo`，按句柄去重，列出接入和路由相关许可及其支持的台架槽位。默认不查询许可。不调用会签出许可的 `LicenseCheck`。依据见 `capabilities/api_catalog.json` 的 `FeatureLicense` 和 `PhysicalTestModule`。
+- 此次 MX2-1G-S16 为 Default 档。5.18 的 `RcmDb/RCM.db` 在该型号默认档列有 DHCPv4 客户端能力，`feature-domains.yaml` 将会话数关联到 Access。机箱回报 12 个不同许可项，单播、组播路由包覆盖测试槽，未找到 DHCP 或 Access。需在机箱识别到覆盖该槽的 DHCPv4 客户端许可后复测实际绑定。其他台架单独核对。
+
 ## 双口真机复测（2026-12-16）
 
 - 同一交换机上两口均为 1 Gbps。每向 128 B、100 包/秒、5 秒，配置零丢包门槛。正向 523/523 帧，反向 512/512 帧，按测试流签名统计，回执为 PASS。

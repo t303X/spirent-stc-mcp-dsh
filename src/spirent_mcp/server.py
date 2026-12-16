@@ -61,6 +61,9 @@ async def stc_labs(
             ),
         ),
     ] = None,
+    protocol_licenses: Annotated[
+        StrictBool, Field(description="Read Access and routing licenses without checkout")
+    ] = False,
 ) -> dict[str, Any]:
     """Return configured labs, modes, and optional inventory of authorized live ports."""
     result: dict[str, Any] = {
@@ -72,8 +75,12 @@ async def stc_labs(
         result["runtime"] = await asyncio.to_thread(
             discover_runtime().check, verify_application=False)
         result["runtime"]["registered_revision"] = os.environ.get("STC_SERVICE_REVISION")
+    if protocol_licenses and chassis is None:
+        raise ValueError("protocol_licenses requires a configured live chassis")
     if chassis is not None:
-        result["chassis_inventory"] = await asyncio.to_thread(runs.probe_chassis, chassis)
+        result["chassis_inventory"] = await asyncio.to_thread(
+            runs.probe_chassis, chassis, protocol_licenses=protocol_licenses,
+        )
     return result
 
 

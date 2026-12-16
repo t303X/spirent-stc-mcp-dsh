@@ -176,6 +176,24 @@ proc stage2_stop_read {object attr} {
     return $value
 }
 
+proc stage2_stop_engines {ports kind} {
+    upvar 1 handles handles errors errors
+    set running {}
+    foreach p $ports {
+        set h [stage2_stop_read $p -children-$kind]
+        set handles($p,$kind) $h
+        if {$h ne "" && [stage2_stop_read $h -State] ne "STOPPED"} {
+            lappend running $h
+        }
+    }
+    if {[llength $running]} {
+        set cmd "${kind}Stop"
+        if {[catch {stc::perform $cmd -${kind}List $running} err]} {
+            lappend errors [stage2_json_str "$cmd: $err"]
+        }
+    }
+}
+
 proc stage2_live_stop {ports locations} {
     set errors {}
     set seq [stage2_stop_read system1 -children-Sequencer]
@@ -189,22 +207,7 @@ proc stage2_live_stop {ports locations} {
         || [llength [lsort -unique $ports]] != [llength $ports]} {
         lappend errors [stage2_json_str "Missing handles for selected ports: $locations"]
     }
-    foreach kind {Generator Analyzer} {
-        set running {}
-        foreach p $ports {
-            set h [stage2_stop_read $p -children-$kind]
-            set handles($p,$kind) $h
-            if {$h ne "" && [stage2_stop_read $h -State] ne "STOPPED"} {
-                lappend running $h
-            }
-        }
-        if {[llength $running]} {
-            set cmd "${kind}Stop"
-            if {[catch {stc::perform $cmd -${kind}List $running} err]} {
-                lappend errors [stage2_json_str "$cmd: $err"]
-            }
-        }
-    }
+    stage2_stop_engines $ports Generator
     set project [stage2_stop_read system1 -children-Project]
     foreach cls {BgpRouterConfig Ospfv2RouterConfig Dhcpv4BlockConfig} {
         if {[catch {
@@ -220,6 +223,8 @@ proc stage2_live_stop {ports locations} {
             lappend errors [stage2_json_str "$cls stop: $err"]
         }
     }
+    # Protocol controls can reapply the session. Stop analyzers after the last control.
+    stage2_stop_engines $ports Analyzer
     # Use the same observations for the boolean and the returned per-port states.
     for {set attempt 0} {$attempt < 10} {incr attempt} {
         set seqState [stage2_stop_read $seq -State]
@@ -331,7 +336,31 @@ proc stage2_sqlite_query {dbFile query colMap} {
     return $rows
 }
 
-proc stage2_probe_chassis {chassis scope {action inventory} {peers {}}} {
+proc stage2_protocol_licenses {ch slots} {
+    # GetChassisLicenseInfo is read-only. LicenseCheck may check out a license.
+    set info [stc::perform GetChassisLicenseInfo -Chassis $ch]
+    # 5.18 can report the same feature handle more than once.
+    set features [lsort -unique [dict get $info -FeatureList]]
+    set rows {}
+    foreach item $features {
+        set feature [stc::get $item -Feature]
+        set description [stc::get $item -Description]
+        set part [stc::get $item -PartNum]
+        if {![regexp -nocase {access|dhcp|rout|bgp|ospf|BPK-1077} "$feature $description $part"]} {continue}
+        set supported {}
+        foreach slot [stc::get $item -SupportedTestModuleList] {
+            if {$slot in $slots} {lappend supported [stage2_json_str $slot]}
+        }
+        lappend rows [stage2_json_obj [list feature [stage2_json_str $feature] \
+            description [stage2_json_str $description] part_number [stage2_json_str $part] \
+            expiration [stage2_json_str [stc::get $item -ExpirationDate]] \
+            supported_slots [stage2_json_arr $supported]]]
+    }
+    return [stage2_json_obj [list type [stage2_json_str [dict get $info -LicenseType]] \
+        total_features [llength $features] features [stage2_json_arr $rows]]]
+}
+
+proc stage2_probe_chassis {chassis scope {action inventory} {peers {}} {protocolLicenses 0}} {
     if {![llength $scope]} {error "Missing port scope"}
     if {$action ni {inventory reserve released}} {error "Invalid probe action"}
     set slots {}
@@ -345,12 +374,16 @@ proc stage2_probe_chassis {chassis scope {action inventory} {peers {}}} {
     stc::perform ChassisConnect -Hostname $chassis -TimeoutInSec 15
     set chassisInfo {}
     set modules {}
+    set extra {}
     set ports {}
     try {
         set pcm [lindex [stc::get system1 -children-PhysicalChassisManager] 0]
         set chassisList [stc::get $pcm -children-PhysicalChassis]
         if {[llength $chassisList] != 1} {error "Expected one chassis for $chassis"}
         foreach ch $chassisList {
+            if {$protocolLicenses && $action eq "inventory"} {
+                lappend extra protocol_licenses [stage2_protocol_licenses $ch $slots]
+            }
             set chHost ""; set chModel ""; set chSerial ""; set chFw ""; set chSlots ""; set chStatus ""
             catch {set chHost [stc::get $ch -Hostname]}
             catch {set chModel [stc::get $ch -Model]}
@@ -375,7 +408,16 @@ proc stage2_probe_chassis {chassis scope {action inventory} {peers {}}} {
                 catch {set mPorts [stc::get $mod -PortCount]}
                 catch {set mLicSpeeds [stc::get $mod -LicensedSpeeds]}
                 catch {set mStatus [stc::get $mod -Status]}
+                set profile {}
+                if {$protocolLicenses && $action eq "inventory"} {
+                    foreach {key attr} {active_profile ActiveProfile profile_description ActiveProfileDescription} {
+                        set value ""
+                        catch {set value [stc::get $mod -$attr]}
+                        lappend profile $key [stage2_json_str $value]
+                    }
+                }
                 lappend modules [stage2_json_obj [list \
+                    {*}$profile \
                     slot [stage2_json_str $mIdx] \
                     model [stage2_json_str $mModel] \
                     description [stage2_json_str $mDesc] \
@@ -459,6 +501,7 @@ proc stage2_probe_chassis {chassis scope {action inventory} {peers {}}} {
     }
     if {$action eq "released"} {return [expr {2 + $waited}]}
     return [stage2_json_obj [list \
+        {*}$extra \
         chassis [stage2_json_arr $chassisInfo] \
         modules [stage2_json_arr $modules] \
         ports [stage2_json_arr $ports] \

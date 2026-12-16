@@ -35,6 +35,8 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 
 ## 执行、状态与结果
 
+- 若真机 DHCP 客户端数或会话数上限为 0，可用 `stc_labs(chassis=台架名, protocol_licenses=true)` 只读核对板卡配置档和对应槽位的协议许可。速率许可或端口空闲不能证明协议可用。以实际绑定数判定接入结果。
+
 - 四个高层配置工具默认离线。所有 `stc_api` 原生计划先 plan，展示步骤、端口、负载、默认值、门槛、产物及 plan_id，用户确认该计划后再用同一个 ID confirm。更改后重新预览、确认。失败保留原厂错误并停止。
 - 真机仅用开放台架，按台架名调用 `stc_labs(chassis=台架名)` 只读盘点，只选 available_ports。列逐口接线、角色、速率、介质、帧长、负载、时长和通过条件，明确确认接线与方案后才用 live 和 confirmed_by_user=true。
 - 超时查 `stc_status()`，按台架、方法、端口和 run_id 识别活动或最近任务，无法确定时不猜、不重提。单任务用 stc_stop，全部停止用 stc_panic。stopping 或 cleanup 时继续查 run_id。分别依据 stopped_observed、ports_released 报告停流及释放。

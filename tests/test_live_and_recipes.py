@@ -1333,6 +1333,40 @@ def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
         assert parsed["stop"]["analyzer_states"] == {"1/1": "STOPPED"}
         assert parsed["poll"]["generator_states"] == {"1/1": "STOPPED"}
 
+        # Protocol stop can restart an idle analyzer. Verify the final state after AnalyzerStop.
+        protocol_stop = r"""
+        proc stage2_checked {result} {return $result}
+        namespace eval ::sth {
+            proc emulation_ospf_control {args} {
+                if {[dict get $args -mode] ne "stop"} {error "expected OSPF stop"}
+                set ::analyzer RUNNING
+            }
+        }
+        rename ::stc::get ::stc::get_idle
+        proc ::stc::get {h attr} {
+            if {"$h:$attr" eq "ana1:-State"} {return $::analyzer}
+            return [::stc::get_idle $h $attr]
+        }
+        proc ::stc::perform {cmd args} {
+            if {$cmd eq "GetObjectsCommand"} {
+                set ospf [expr {[dict get $args -ClassName] eq "Ospfv2RouterConfig"}]
+                return [dict create -ObjectList [expr {$ospf ? "ospf1" : ""}]]
+            }
+            if {$cmd ne "AnalyzerStop" || $args ne "-AnalyzerList ana1"} {error "unexpected $cmd"}
+            set ::analyzer $::readback
+        }
+        set results {}
+        foreach readback {STOPPED RUNNING} {
+            set analyzer STOPPED
+            lappend results [stage2_live_stop {port1} {1/1}]
+        }
+        stage2_json_arr $results
+        """
+        stopped, stuck = json.loads(bridge.eval(protocol_stop, timeout_s=15, start_if_needed=False))
+        assert stopped["stopped_observed"] and stopped["analyzer_states"] == {"1/1": "STOPPED"}
+        assert stuck["stopped_observed"] is False and stuck["analyzer_states"] == {"1/1": "RUNNING"}
+        assert not stuck["errors"]
+
         # Sequencer -State WAIT must be treated as running and stopped by stage2_live_stop.
         wait_stub = r"""
         namespace eval ::stc {
@@ -1489,7 +1523,7 @@ def test_private_lab_file_limits_inventory(monkeypatch, tmp_path):
     probe = Mock(return_value={"ports": [{"port": "2/13", "available_for_live": True}]})
     monkeypatch.setattr(runs, "_read_chassis", probe)
     assert runs.probe_chassis("local")["available_ports"] == ["2/13"]
-    probe.assert_called_once_with("192.0.2.25", ["2/13"], peers)
+    probe.assert_called_once_with("192.0.2.25", ["2/13"], peers, protocol_licenses=False)
     wiring = verdict.build_wiring_summary(profile, "traffic", {"ports": profile["ports"]})
     assert wiring["ports"][0]["expected_peer"] == peers["2/13"]
 

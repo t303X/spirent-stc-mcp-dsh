@@ -111,11 +111,14 @@ def validate_lab(lab: str, ports: list[str], mode: str = "offline") -> str:
     return resolve_lab_profile(lab, ports, mode)[1]
 
 
-def probe_chassis(chassis: str) -> dict:
+def probe_chassis(chassis: str, *, protocol_licenses: bool = False) -> dict:
     """Read-only chassis & port ownership inventory via ChassisConnect (never reserves ports)."""
     profile = _profile(chassis, "live")
     target = validate_chassis(profile["chassis"])
-    data = _read_chassis(target, profile["ports"], profile.get("expected_peers"))
+    data = _read_chassis(
+        target, profile["ports"], profile.get("expected_peers"),
+        protocol_licenses=protocol_licenses,
+    )
     ports = [p for p in data["ports"] if p["port"] in profile["ports"]]
     return {
         **data,
@@ -127,6 +130,7 @@ def probe_chassis(chassis: str) -> dict:
 
 def _read_chassis(
     target: str, ports: list[str], peers: dict | None = None,
+    *, protocol_licenses: bool = False,
 ) -> dict:
     RUNS.parent.mkdir(parents=True, exist_ok=True)
     runtime = discover_runtime()
@@ -143,7 +147,7 @@ def _read_chassis(
             script.append(f"source {literal((VENDOR / 'session.tcl').as_posix())}")
             script.append(
                 f"stage2_probe_chassis {literal(target)} {literal(ports)} "
-                f"inventory {literal(peers or {})}"
+                f"inventory {literal(peers or {})} {int(protocol_licenses)}"
             )
             raw = bridge.eval("\n".join(script), timeout_s=45, start_if_needed=False)
         finally:

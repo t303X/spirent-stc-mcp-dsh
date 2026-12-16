@@ -132,11 +132,15 @@ def test_live_preflight_checks_availability_again_before_reserving():
         set inventory {
             -children-PhysicalChassisManager manager -children-PhysicalChassis ch
             -children-PhysicalTestModule {otherModule module} -children-PhysicalPortGroup group
+            -ActiveProfile Default -ActiveProfileDescription Functional
+            -Feature UNICAST_ROUTING -Description Routing -PartNum BPK-1004B
+            -SupportedTestModuleList {1 9} -ExpirationDate permanent
             -children-PhysicalPort {otherPort port} -Index 1 -Status MODULE_STATUS_UP
             -GeneratorRunningStatus false -LinkStatus UP -LineSpeedStatus SPEED_100M
             -OwnershipState OWNERSHIP_STATE_AVAILABLE -ReservedByUser FALSE -PeerIsAlive 0
         }
         set outside {}
+        set license_reads 0
         set slept 0
         namespace eval stc {
             proc sleep {seconds} {incr ::slept $seconds}
@@ -152,6 +156,10 @@ def test_live_preflight_checks_availability_again_before_reserving():
             }
             proc perform {cmd args} {
                 if {$cmd eq "CSGetBllInfo"} {return {-Connected 1 -Description 127.0.0.1:1}}
+                if {$cmd eq "GetChassisLicenseInfo" && $args eq "-Chassis ch"} {
+                    incr ::license_reads
+                    return {-LicenseType CHASSIS_LICENSE -FeatureList {lic1 lic1}}
+                }
             }
         }
         namespace eval sth {proc connect {args} {incr ::reservations}}
@@ -160,6 +168,13 @@ def test_live_preflight_checks_availability_again_before_reserving():
     """)
     data = json.loads(tcl.eval("stage2_probe_chassis mock 1/1"))
     assert [m["slot"] for m in data["modules"]] == ["1"]
+    assert "protocol_licenses" not in data and tcl.eval("set license_reads") == "0"
+    scoped = json.loads(tcl.eval("stage2_probe_chassis mock 1/1 inventory {} 1"))
+    assert scoped["modules"][0]["active_profile"] == "Default"
+    assert scoped["protocol_licenses"]["total_features"] == 1
+    license_entry, = scoped["protocol_licenses"]["features"]
+    assert license_entry["supported_slots"] == ["1"]
+    assert tcl.eval("set reservations") == "0"
     port, = data["ports"]
     assert port["available_for_live"] and port["line_speed_status"] == "SPEED_100M"
     assert "owner_user" not in port and "owner_host" not in port
