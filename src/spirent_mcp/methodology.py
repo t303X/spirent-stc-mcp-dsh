@@ -119,6 +119,19 @@ def package_commands(root: Element, key: str) -> list[Element]:
     return commands
 
 
+def summarize_verification(sanity: dict) -> None:
+    """Summarize the checked scope, including older receipts with a blanket true flag."""
+    if sanity.get("different_defaults"):
+        state = "mismatch"
+    elif (sanity.get("unverified_settings") or sanity.get("unverified_defaults")
+          or sanity.get("unverified_default_count") or sanity.get("unverified_args")
+          or sanity.get("xml_fields_verified") is False):
+        state = "partial"
+    else:
+        state = "verified"
+    sanity.update(xml_verification=state, xml_fields_verified=state == "verified")
+
+
 def check_export(path, params: dict) -> dict:
     root = xml_root(path)
     key, settings = params["methodology"], params["settings"]
@@ -182,6 +195,7 @@ def check_export(path, params: dict) -> dict:
         scope = ["zero_ports"]
     else:
         scope = ["offline_ports", "port_group_tags"]
+    summarize_verification(details)
     return {
         **details,
         "verified_scope": [*scope, *details["verified_scope"]],

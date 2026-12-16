@@ -50,7 +50,11 @@ def test_real_stdio_surface_and_offline_guards():
             assert eight["port_speed_bps"] == dict.fromkeys(eight["ports"])
             methods = await call("stc_methods")
             assert methods["supports_custom_chassis_in_live"] is False
-            assert methods["methods"] == {name: tools[name] for name in BENCHMARK_TOOLS}
+            assert set(methods["methods"]) == BENCHMARK_TOOLS
+            assert "throughput" in methods["methods"]["stc_rfc2544"]
+            assert "$defs" not in str(methods)
+            detailed = await call("stc_methods", detail=True)
+            assert detailed["methods"] == {name: tools[name] for name in BENCHMARK_TOOLS}
             assert methods["broadcast"]["requires_user_confirmed_plan"] is True
             index = await call("stc_methods", methodology="*")
             keys = [k for group in index["groups"].values() for k in group]
@@ -63,6 +67,10 @@ def test_real_stdio_surface_and_offline_guards():
                 nfvi = await call("stc_methods", methodology="NFVI_ANALYTICS")
                 assert nfvi["port_groups"] == [] and nfvi["settings"] == {}
                 assert "ports=[]" in nfvi["offline_scope"]
+                assert nfvi["offline_controls"] == {
+                    "EnableResourceCheck": False, "EnableSequencerStart": False,
+                    "machine_bindings": [], "resource_bindings": [],
+                }
                 plan = await call("stc_api", request={
                     "action": "plan", "lab": "offline-demo", "mode": "offline",
                     "plan": {"kind": "methodology", "methodology": "NFVI_ANALYTICS",
@@ -70,6 +78,13 @@ def test_real_stdio_surface_and_offline_guards():
                 })
                 assert plan["parameters"]["ports"] == []
                 assert plan["steps"][0]["offline_session_ports"] == ["1/1"]
+            if "Y1564TEST" in index["offline_plans"]:
+                y = await call("stc_methods", methodology="Y1564TEST")
+                full = await call("stc_methods", methodology="Y1564TEST", fields=["SvcList"])
+                summary = y["settings"]["SvcList"]
+                spec = full["settings"]["SvcList"]
+                assert summary["default"] == spec["default"]
+                assert summary["column_names"] == [c["property"] for c in spec["columns"]]
             if "PING_TEST" in index["offline_plans"]:
                 ping = await call("stc_methods", methodology="PING_TEST")
                 assert ping["settings"]["PingConfiguration"]["type"] == "TABLE"
@@ -85,6 +100,24 @@ def test_real_stdio_surface_and_offline_guards():
                 assert m["parameters"]["ports"] == ["1/2", "1/1"]
             route = await call("stc_methods", methodology="#27")
             assert "methods" not in route and "state" not in route
+            assert route["routes"][0]["kind"] == "ospf_fib_search"
+            if "PPPOXRATE" in index["offline_plans"]:
+                head = await call("stc_methods", methodology="PPPOXRATE")
+                full = await call("stc_methods", methodology="PPPOXRATE", detail=True)
+                assert 0 < len(head["settings"]) < head["setting_count"] == len(full["settings"])
+                specs = await call("stc_methods", methodology="PPPOXRATE", fields=["IpVersion"])
+                assert specs["settings"] == {"IpVersion": full["settings"]["IpVersion"]}
+                pp = await call("stc_api", request={
+                    "action": "plan", "lab": "offline-demo",
+                    "plan": {"kind": "methodology", "methodology": "PPPOXRATE",
+                             "ports": ["1/1", "1/2"], "settings": {"TrafficLoad": 15}},
+                })
+                assert pp["effective_settings"]["TrafficLoad"] == 15
+                assert pp["effective_settings"]["IpVersion"] == "IPv4"
+                assert pp["parameters"]["settings"] == {"TrafficLoad": 15}
+                for args in ({"fields": ["IpVersion"]},
+                             {"fields": ["UnknownField"], "methodology": "PPPOXRATE"}):
+                    assert (await client.call_tool("stc_methods", args)).isError
             assert route["matches"]["RTRSCALEOSPFV2"]["base"] == "RTRSCALE"
             assert route["matches"]["RTRSCALEBGP"]["base"] == "RTR_ROUTE_SCALE"
             exact = await call("stc_methods", methodology="rtrscale")
@@ -114,7 +147,8 @@ def test_real_stdio_surface_and_offline_guards():
             assert plan["state"] == "awaiting_user_confirmation"
             params = plan["parameters"].copy()
             endpoints = params.pop("endpoints")
-            steps = params.pop("steps")
+            assert "steps" not in params
+            steps = plan["steps"]
             assert params == BROADCAST
             assert len(steps) == 4 * len(BROADCAST["ports"]) + 1
             assert steps[-1]["op"] == "perform"
@@ -165,7 +199,8 @@ def test_confirm_consumes_exact_preview_once(monkeypatch):
         runner.assert_not_called()
         assert await server.stc_api(request) == {"state": "exported"}
         runner.assert_called_once_with(
-            "native", "offline-demo", result["parameters"], "offline",
+            "native", "offline-demo", {**result["parameters"], "steps": result["steps"]},
+            "offline",
             include_charts=True, save_raw_results=True,
         )
         with pytest.raises(ValueError, match="already used"):
@@ -189,3 +224,21 @@ def test_native_plan_rejects_steps_outside_catalog(updates, error):
     ])
     with pytest.raises(ValueError, match=error):
         native_plan.preview("offline-demo", plan)
+
+
+def test_old_methodology_receipt_reconciles_conflicts_without_rewriting(monkeypatch, tmp_path):
+    monkeypatch.setattr(runs, "RUNS", tmp_path)
+    folder = tmp_path / "20261216T000000Z-123456abcdef"
+    folder.mkdir()
+    original = {"method": "methodology", "state": "exported", "sanity": {
+        "xml_fields_verified": True, "different_defaults": ["IpVersion"],
+    }}
+    path = folder / "results.json"
+    runs.save_json(path, original)
+    before = path.read_bytes()
+    result = server.stc_status(folder.name)
+    assert result["state"] == "exported"
+    assert result["sanity"]["xml_fields_verified"] is False
+    assert result["sanity"]["xml_verification"] == "mismatch"
+    assert result["sanity"]["different_defaults"] == ["IpVersion"]
+    assert path.read_bytes() == before

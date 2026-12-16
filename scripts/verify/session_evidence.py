@@ -141,6 +141,7 @@ def receipt(message, name, prompts):
             "run_id", "xml", "docx", "test_case_json", "directory", "state", "mode", "method",
             "verdict", "params", "sanity", "error", "message", "code", "status", "retry_after",
             "plan_id", "expires_at", "lab", "parameters", "steps",
+            "effective_settings", "fixed_settings",
         )
         result.update(redact({key: payload[key] for key in fields if key in payload}))
         if name == "ask_user_question":

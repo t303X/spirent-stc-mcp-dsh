@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock
@@ -196,12 +199,13 @@ def test_duplicate_gets_owner_receipt_after_completion():
     assert result is not owner_receipt
 
 
-def test_duplicate_reraises_owner_failure():
+@pytest.mark.parametrize("error", [OSError, FutureTimeout])
+def test_duplicate_reraises_owner_failure(error):
     params = {"ports": ["1/1", "1/2"]}
     owner = runs.Job(run_id=RUN_ID)
-    owner.receipt.set_exception(OSError("owner failed"))
+    owner.receipt.set_exception(error("owner failed"))
     runs._inflight[_manifest_key("traffic", "offline-demo", params)] = owner
-    with pytest.raises(OSError, match="owner failed"):
+    with pytest.raises(error, match="owner failed"):
         runs.run("traffic", "offline-demo", params, "offline")
 
 
@@ -213,4 +217,74 @@ def test_stop_interrupts_again_when_receipt_stays_pending(monkeypatch):
     monkeypatch.setattr(runs, "wait", lambda futures, timeout: (set(), set()))
     receipt = runs.stop(RUN_ID)
     assert bridge.interrupt.call_count == 2
-    assert receipt == {"run_id": RUN_ID, "state": "stopping"}
+    assert receipt == {"run_id": RUN_ID, "state": "stopping", "mode": "offline", "phase": "running"}
+
+
+def test_live_stop_timeout_keeps_cleanup_session_for_original_receipt(
+    monkeypatch, vendor_bridge, traffic_params, docs,
+):
+    # Reuse the recorded export and stall only the stop/release reply.
+    source = docs / "stage2" / "vlan-broadcast.xml"
+    lab = dict(runs.labs()["offline-demo"], mode="live")
+    monkeypatch.setattr(runs, "labs", lambda: {"lab": lab})
+    started, cleanup, release = threading.Event(), threading.Event(), threading.Event()
+
+    def evaluate(command, **kwargs):
+        if "stage2_save" in command:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(source.read_bytes())
+        if "stage2_live_attach_and_status" in command:
+            return "[]"
+        if "stage2_traffic_live_start" in command:
+            started.set()
+        if "stage2_live_release" in command:
+            assert "stage2_live_stop" in command
+            cleanup.set()
+            assert release.wait(5)
+            return json.dumps({
+                "stop": {"stopped_observed": True}, "release": {"ports_released": True},
+            })
+        return "OK"
+
+    def timeout_during_cleanup(futures, timeout):
+        assert cleanup.wait(5)
+        return set(), set(futures)
+
+    vendor_bridge.eval.side_effect = evaluate
+    monkeypatch.setattr(runs, "wait", timeout_during_cleanup)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        params = {**traffic_params, "duration_sec": 60}
+        worker = pool.submit(runs.run, "traffic", "lab", params, "live")
+        try:
+            assert started.wait(5)
+            (run_id,) = runs.status()["active_in_this_service"]
+            pending = runs.stop(run_id)
+            assert pending["state"] == "stopping" and pending["phase"] == "cleanup"
+            assert "sanity" not in pending
+            assert runs.panic()["runs"] == [pending]
+            vendor_bridge.interrupt.assert_not_called()
+        finally:
+            release.set()
+        result = worker.result(timeout=5)
+    assert runs.status(run_id) == result
+    assert result["state"] == "stopped"
+    assert result["sanity"]["stopped_observed"] and result["sanity"]["ports_released"]
+
+
+def test_stop_during_receipt_write_leaves_settled_export_intact(
+    monkeypatch, vendor_bridge, traffic_params, docs,
+):
+    _publish_pending(vendor_bridge, docs / "stage2" / "vlan-broadcast.xml")
+    save_results = runs._save_results
+
+    def stop_while_writing(path, result, log):
+        pending = runs.stop(result["run_id"])
+        assert pending["phase"] == "finalizing" and pending["state"] == "running"
+        assert not runs._jobs[result["run_id"]].cancelled
+        save_results(path, result, log)
+
+    monkeypatch.setattr(runs, "_save_results", stop_while_writing)
+    monkeypatch.setattr(runs, "wait", lambda futures, timeout: (set(), set()))
+    result = runs.run("traffic", "offline-demo", traffic_params, "offline")
+    assert result["state"] == "exported"
+    vendor_bridge.interrupt.assert_not_called()

@@ -1446,6 +1446,8 @@ def _build_actual(result: dict[str, Any]) -> str:
             if "verified_default_count" in sanity:
                 lines.append(f"原厂默认参数已核对 {sanity['verified_default_count']} 项，"
                              f"未能核对 {sanity['unverified_default_count']} 项。")
+            if missing := sanity.get("unverified_defaults"):
+                lines.append(f"未核实的原厂默认值包括 {'、'.join(missing)}。")
             if differences := sanity.get("different_defaults"):
                 lines.append(f"与原厂默认值有差异，使用前需复核 {'、'.join(differences)}。")
             lines.append("未执行原厂测试序列，无实测结果，未判定是否达标。")

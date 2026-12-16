@@ -4,9 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
-from mcp.server.fastmcp import FastMCP
 from pydantic import Field, StrictBool
 
 from . import native_plan, runs
@@ -14,6 +13,7 @@ from .bench_models import RFC2544, RFC2889
 from .convergence import ConvergenceTest
 from .fib import FibSearch, FibTest
 from .http_test import HttpTest
+from .method_discovery import fixed_settings, key_settings, search_packages
 from .methodology_models import (
     FIELDS,
     PACKAGES,
@@ -27,11 +27,12 @@ from .methodology_models import (
     setting_specs,
 )
 from .report_docx import sanitize_docx_filename
+from .tool_schema import TestCenterMCP
 from .traffic_models import Protocol, Traffic
 from .vendor_runtime import discover_runtime
 from .verdict import build_wiring_summary
 
-mcp = FastMCP("stc")
+mcp = TestCenterMCP("stc")
 Mode = Literal["offline", "live"]
 LiveConfirmation = Annotated[StrictBool, Field(
     description="True for live runs after the user confirms wiring and criteria.",
@@ -76,7 +77,9 @@ async def stc_labs(
     return result
 
 
-def _methodology_index(query: str) -> dict[str, Any]:
+def _methodology_index(
+    query: str, *, detail: bool = False, fields: list[str] | None = None,
+) -> dict[str, Any]:
     """Read the reviewed inventory without loading vendor code or a TestCenter session."""
     catalog = inventory()
     result = {
@@ -85,6 +88,8 @@ def _methodology_index(query: str) -> dict[str, Any]:
         "total": len(catalog),
     }
     term = query.strip().casefold()
+    if fields is not None and term.upper() not in catalog:
+        raise ValueError("fields requires an exact methodology package key")
     if term == "*":
         groups: dict[str, list[str]] = {}
         for key, item in catalog.items():
@@ -97,6 +102,7 @@ def _methodology_index(query: str) -> dict[str, Any]:
     if term.upper() in catalog:
         key = term.upper()
         matches = {key: catalog[key]}
+        result["routes"] = search_packages(key)["routes"]
         if reason := exclusion(key):
             result["catalog_only"] = {key: reason}
             result["offline_plans"] = []
@@ -111,22 +117,43 @@ def _methodology_index(query: str) -> dict[str, Any]:
                 else "DHCPv4, server emulation and traffic enabled, TrafficDuration > 0"
                 if key in FIELDS else "Offline vendor defaults with typed overrides"
             )
-            result["settings"] = {
-                name: describe_setting(spec) for name, spec in setting_specs(key).items()
-            }
+            specs = setting_specs(key)
+            if fields is not None:
+                unknown = set(fields) - specs.keys()
+                if unknown:
+                    raise ValueError(f"Unknown {key} settings: {', '.join(sorted(unknown))}")
+                selected = fields
+            elif detail:
+                selected = list(specs)
+            else:
+                selected = list(key_settings(key))
+            settings = {name: describe_setting(specs[name]) for name in selected}
+            if not detail and fields is None:
+                # Large service tables need their column order, not every column's enum.
+                for item in settings.values():
+                    if len(item.get("columns", [])) > 10:
+                        item["column_names"] = [col["property"] for col in item.pop("columns")]
+            result["settings"] = settings
+            result["setting_count"] = len(specs)
+            if fixed := fixed_settings(key):
+                result["fixed_settings"] = fixed
+            if len(settings) < len(specs) or any("column_names" in v for v in settings.values()):
+                result["more"] = "传 fields 查指定字段，或 detail=true 查完整参数表。"
             if resource_only(key):
+                result["offline_controls"] = {
+                    "EnableResourceCheck": False, "EnableSequencerStart": False,
+                    "machine_bindings": [], "resource_bindings": [],
+                }
                 result["offline_scope"] = (
                     "零测试端口，ports=[]。仅用 1/1 初始化离线会话。"
-                    + ("外部指标服务列表为空，保留本地默认端点，未采集数据。"
+                    + ("无可调字段，settings={}。指标服务列表为空，保留本地默认端点，未采集数据。"
                        if key == "NFVI_ANALYTICS" else
                        "主机组留空，禁止实例删除，不执行代理部署。实测需要主机和代理。")
                 )
     else:
-        matches = {
-            key: item for key, item in catalog.items()
-            if term in {f"#{case}" for case in item.get("cases", [])}
-            or any(term in x.casefold() for x in (key, item["title"], item["group"], item["scope"]))
-        }
+        found = search_packages(term)
+        matches = found["matches"]
+        result["routes"] = found["routes"]
         result["offline_plans"] = [k for k in matches if not exclusion(k)]
     return {**result, "matches": matches}
 
@@ -136,13 +163,28 @@ async def stc_methods(
     methodology: Annotated[str | None, Field(
         max_length=96, description="Read-only 5.18 inventory: *, package key, topic or #NN."
     )] = None,
+    detail: Annotated[bool, Field(
+        description="All settings for an exact package, or full service schemas without a query.",
+    )] = False,
+    fields: Annotated[list[str] | None, Field(
+        min_length=1, description="Specific setting names for an exact package.",
+    )] = None,
 ) -> dict[str, Any]:
-    """Return service schemas or query the separate, read-only vendor methodology inventory."""
+    """List capabilities, search by topic, or read key defaults and port roles for a package."""
     if methodology is not None:
-        return _methodology_index(methodology)
-    tools = await mcp.list_tools()
-    return {"methods": {t.name: t.inputSchema for t in tools if t.name in
-                        {"stc_rfc2544", "stc_rfc2889", "stc_traffic", "stc_protocol"}},
+        return _methodology_index(methodology, detail=detail, fields=fields)
+    if fields is not None:
+        raise ValueError("fields requires an exact methodology package key")
+    methods = {
+        "stc_rfc2544": list(get_args(RFC2544.model_fields["test_type"].annotation)),
+        "stc_rfc2889": list(get_args(RFC2889.model_fields["test_type"].annotation)),
+        "stc_traffic": "Fixed streams, L2/VLAN/IP, QoS, reception and isolation",
+        "stc_protocol": ["bgp", "ospf", "dhcp", "ospf_convergence", "ospf_fib", "http"],
+    }
+    if detail:
+        methods = {t.name: t.inputSchema for t in await mcp.list_tools() if t.name in methods}
+    return {"methods": methods,
+            "methodology": "stc_methods(methodology=topic or package key), stc_api plan offline",
             "broadcast": {"functional": "stc_traffic", "rfc2889_rate": "stc_api",
                           "native_object": "Rfc2889BroadcastFrameForwardingConfig",
                           "requires_user_confirmed_plan": True},
@@ -260,7 +302,7 @@ async def stc_protocol(
 
 @mcp.tool()
 def stc_status(run_id: str | None = None) -> dict[str, Any]:
-    """Look up a run by run_id (offline export or live test), or omit it to list active runs."""
+    """Get a receipt by run_id or list active and recent runs in this service."""
     return runs.status(run_id)
 
 
@@ -343,7 +385,7 @@ class ExportDocx(native_plan.StrictModel):
 async def stc_api(
     request: Annotated[Lookup | Preview | Confirm | ExportDocx, Field(discriminator="action")],
 ) -> dict[str, Any]:
-    """Query catalog, preview/confirm native plans, or export Word .docx case reports."""
+    """Search native objects, plan/confirm recipes or Methodology, or export Word reports."""
     if isinstance(request, Lookup):
         return native_plan.lookup(request.query, request.action == "describe")
     if isinstance(request, ExportDocx):

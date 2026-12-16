@@ -30,7 +30,7 @@ py -3.10 -m venv .venv
 
 [原厂方法包清单与 30 题对照](docs/methodology-5.18.md)收录 TestCenter 5.18 的 75 个包。已有 RFC 工具能完整处理时直接调用。需要原厂包时按目的检索，再按包名读取该包的参数，使用已有 `stc_api` 预览和确认。61 个端口类包和 13 个零端口模板可离线导出。CloudStress 和 NFVI 的外部资源留空。DDOS 仅核对安装信息。详见[逐包验收结果](docs/methodology-acceptance.md)。
 
-例如，在 TestCenter 模式中说“用 RFC 6349 的原厂方法配置 TCP 吞吐测试，offline-demo 的 1/1 当客户端，1/2 当服务器，沿用原厂默认值，先给我看计划”。也可用 `stc_methods(methodology="*")` 查分类，传具体包名查端口角色、参数类型、表格列顺序和原厂默认值。
+例如，在 TestCenter 模式中说“用 RFC 6349 的原厂方法配置 TCP 吞吐测试，offline-demo 的 1/1 当客户端，1/2 当服务器，沿用原厂默认值，先给我看计划”。也可用 `stc_methods(methodology="*")` 查分类，传具体包名查端口角色和关键默认值。使用 `fields=["IpVersion"]` 查指定字段，`detail=true` 查看完整参数表。无参 `stc_methods()` 返回能力摘要，原有四个高层工具的完整参数定义改用 `stc_methods(detail=true)`。
 
 | 需求 | 工具 |
 | --- | --- |
@@ -41,7 +41,11 @@ py -3.10 -m venv .venv
 | 单/多端口 BGP、OSPFv2、DHCPv4 仿真与伴随流配置 | `stc_protocol` |
 | OSPFv2 撤路收敛、指定数量的前缀转发、有状态 HTTP/1.1 | `stc_protocol`（仅离线） |
 | 查询、停止单次任务、停止本服务所有活动任务 | `stc_status`、`stc_stop`、`stc_panic` |
-| 查询原生 API、预览或确认原生计划/配方，以及多用例 `.docx` 汇总 | `stc_api`（`broadcast_forwarding`、`errored_frames_filtering`、`igmpv2_join_leave`、通用 `objects` 与 `export_docx`） |
+| 查询原生 API、预览或确认原生计划/配方，以及多用例 `.docx` 汇总 | `stc_api`（`methodology`、`ospf_fib_search`、广播、错帧、加退组配方、通用 `objects` 与 `export_docx`） |
+
+原生计划预览在顶层 `steps` 返回一次完整步骤，客户端原来读取 `parameters.steps` 时应改读 `steps`。服务端仍保存完整待确认参数。Methodology 预览另有 `effective_settings`，列出实际生效的关键设置和全部显式覆盖。核对结果见 `sanity.xml_verification`。有差异或未核实字段时 `xml_fields_verified` 为 false。
+
+`stc_status()` 列出本服务的活动任务和最近 5 个结束任务，按台架、方法、端口与运行 ID 找回回执。停止请求返回 `stopping` 时继续用 `stc_status(run_id=...)` 查询。真机清理阶段保留原会话，分别核实停流与端口释放。
 
 [labs.json](config/labs.json) 预置四口 `offline-demo`（1/1–1/4）和八口 `offline-8`（1/1–1/8）。未指定台架时，选能覆盖请求的最小离线台架。八口真机的接线和分批方案见[真机清单](docs/real-device-checklist.md#八口固定接线)。端口角色由需求指定，物理速率未知。离线使用 `sth::connect -offline 1` 和 `SaveAsXml`。每次成功运行在 `output/runs/<run_id>/` 保存参数、日志、原厂 XML、回执和 `testcase.docx`。合并报告在 `output/reports/`。
 

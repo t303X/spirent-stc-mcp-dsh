@@ -775,8 +775,9 @@ async def test_live_confirmation_gate_and_methods(monkeypatch):
             },
         })
         assert not conf.isError
-        assert dispatched.call_args.args == ("native", "live-demo",
-                                             pv.structuredContent["parameters"], "live")
+        assert "steps" not in pv.structuredContent["parameters"]
+        expected = {**pv.structuredContent["parameters"], "steps": pv.structuredContent["steps"]}
+        assert dispatched.call_args.args == ("native", "live-demo", expected, "live")
 
 
 def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):

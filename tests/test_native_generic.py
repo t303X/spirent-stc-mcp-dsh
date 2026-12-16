@@ -109,8 +109,8 @@ def test_enum_validation_handles_mixed_case_and_canonicalizes() -> None:
         ],
     })
     preview = native_plan.preview("offline-demo", plan)
-    assert preview["parameters"]["steps"][2]["attributes"]["AssociatedIpType"] == "Ipv6"
-    assert preview["parameters"]["steps"][3]["args"]["DeleteExisting"] == "NO"
+    assert preview["steps"][2]["attributes"]["AssociatedIpType"] == "Ipv6"
+    assert preview["steps"][3]["args"]["DeleteExisting"] == "NO"
 
 
 def test_enum_out_of_range_gives_allowed_values() -> None:
@@ -186,7 +186,7 @@ def test_numeric_float_for_integer_is_normalized_and_width_bounded() -> None:
         }],
     })
     preview = native_plan.preview("offline-demo", plan)
-    count = preview["parameters"]["steps"][0]["attributes"]["Count"]
+    count = preview["steps"][0]["attributes"]["Count"]
     assert count == 2 and isinstance(count, int)
 
     bad = native_plan.Objects.model_validate({
@@ -331,9 +331,11 @@ def test_legacy_create_without_op_and_broadcast_expansion_pass_validation() -> N
         max_pct=100,
     )
     b_preview = native_plan.preview("offline-demo", broadcast)
-    steps = b_preview["parameters"]["steps"]
+    steps = b_preview["steps"]
     assert len(steps) == 4 * 3 + 1
-    assert steps == b_preview["steps"]
+    assert "steps" not in b_preview["parameters"]
+    _, saved = native_plan.claim(b_preview["plan_id"], True)
+    assert saved["steps"] == steps
     assert steps[-1]["op"] == "perform"
     assert steps[-1]["command"] == "Rfc2889SetupBroadcastFrameForwardingTest"
 

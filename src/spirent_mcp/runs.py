@@ -9,7 +9,9 @@ import shutil
 import tempfile
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, wait
+from concurrent.futures import TimeoutError as FutureTimeout
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -172,9 +174,20 @@ class Job:
     run_id: str = ""
     mode: str = "offline"
     receipt: Future[dict] = field(default_factory=Future)
+    details: dict = field(default_factory=dict)
+
+    def summary(self, state: str | None = None) -> dict:
+        item = {"run_id": self.run_id, "mode": self.mode, **deepcopy(self.details)}
+        if state is None:
+            item["phase"] = self.phase
+            state = "stopping" if self.cancelled else (
+                "queued" if self.phase == "queued" else "running"
+            )
+        return {**item, "state": state}
 
 
 _jobs: dict[str, Job] = {}
+_recent_runs: deque[dict] = deque(maxlen=5)
 _lock = threading.RLock()
 _changed = threading.Condition(_lock)
 _inflight: dict[str, Job] = {}
@@ -216,22 +229,32 @@ def _recover_receipt(run_id: str, folder: Path) -> dict:
 def status(run_id: str | None = None) -> dict:
     if run_id is None:
         with _lock:
-            return {"active_in_this_service": list(_jobs)}
+            listing = {"active_in_this_service": list(_jobs)}
+            if _jobs:
+                listing["active_runs"] = [job.summary() for job in _jobs.values()]
+            if _recent_runs:
+                listing["recent_runs"] = deepcopy(list(_recent_runs))
+            return listing
     if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}", run_id):
         raise ValueError("Invalid run ID")
     with _lock:
         if run_id in _jobs:
-            job = _jobs[run_id]
-            return {"run_id": run_id, "state": "stopping" if job.cancelled else job.phase}
+            return _jobs[run_id].summary()
     result = RUNS / run_id / "results.json"
     if result.exists():
-        return json.loads(result.read_text(encoding="utf-8"))
+        receipt = json.loads(result.read_text(encoding="utf-8"))
+        sanity = receipt.get("sanity") or {}
+        if receipt.get("method") == "methodology" and "xml_fields_verified" in sanity:
+            methodology.summarize_verification(sanity)
+        return receipt
     if (result.parent / "params.json").exists():
         return _recover_receipt(run_id, result.parent)
     raise ValueError("Unknown run ID")
 
 
 def _mark_cancelled(job: Job) -> TclBridge | None:
+    if job.phase == "finalizing":
+        return None  # The result is settled. Finish writing its files.
     job.cancelled = True
     _changed.notify_all()
     return job.bridge
@@ -246,13 +269,13 @@ def stop(run_id: str) -> dict:
         bridge = _mark_cancelled(job)
     if bridge and not is_live:
         bridge.interrupt()
-    if not wait([job.receipt], timeout=12 if is_live else 8)[0]:
+    # A live stop must keep the original session for the stop/release readback.
+    # Each vendor call has its own deadline. This wait only limits the MCP reply.
+    done, _ = wait([job.receipt], timeout=12 if is_live else 8)
+    if not done and not is_live and bridge:
         _append_log(RUNS / run_id / "run.log",
                     "receipt still pending after stop; interrupting the tcl session")
-        with _lock:
-            bridge = job.bridge
-        if bridge:
-            bridge.interrupt()
+        bridge.interrupt()
     if job.receipt.done() and job.receipt.exception() is None:
         return deepcopy(job.receipt.result())
     return status(run_id)
@@ -276,25 +299,15 @@ def panic() -> dict:
 
 def _shared_receipt(job: Job, method: str) -> dict:
     """Join the owner's receipt with a bound; report a running placeholder on timeout."""
-    box: dict = {}
-    done = threading.Event()
-
-    def await_receipt() -> None:
-        try:
-            box["result"] = job.receipt.result()
-        except BaseException as exc:
-            box["error"] = exc
-        finally:
-            done.set()
-
-    threading.Thread(target=await_receipt, name="stc-duplicate-wait", daemon=True).start()
-    if not done.wait(timeout=DUPLICATE_WAIT_SECONDS):
-        return {"run_id": job.run_id, "method": method, "state": "running",
-                "shared": True,
-                "note": "identical run in progress; poll stc_status with run_id"}
-    if "error" in box:
-        raise box["error"]
-    return deepcopy(box["result"])
+    try:
+        result = job.receipt.result(timeout=DUPLICATE_WAIT_SECONDS)
+    except FutureTimeout:
+        if not job.receipt.done():
+            return {"run_id": job.run_id, "method": method, "state": "running",
+                    "shared": True,
+                    "note": "identical run in progress; poll stc_status with run_id"}
+        result = job.receipt.result()  # Preserve a timeout raised by the owner itself.
+    return deepcopy(result)
 
 
 def _export_csv(path: Path, rows: list[dict]) -> Path | None:
@@ -384,7 +397,13 @@ def run(
             folder.mkdir(parents=True)
             save_json(folder / "params.json", manifest)
             (folder / "run.log").touch()
-            job = _jobs[run_id] = _inflight[key] = Job(run_id=run_id, mode=mode)
+            fields = ("ports", "test_type", "kind", "methodology", "protocol", "duration_sec")
+            details = {k: params[k] for k in fields if k in params}
+            if params.get("sessions"):
+                details["protocols"] = sorted({s["protocol"] for s in params["sessions"]})
+            job = _jobs[run_id] = _inflight[key] = Job(
+                run_id=run_id, mode=mode, details={"method": method, "lab": lab, **details},
+            )
     if not owner:
         return _shared_receipt(job, method)
 
@@ -412,6 +431,8 @@ def run(
             _jobs.pop(run_id)
             if _inflight.get(key) is job:
                 del _inflight[key]
+            state = shared_result["state"] if error is None else "error"
+            _recent_runs.appendleft(job.summary(state))
             if error is None:
                 job.receipt.set_result(shared_result)
             else:
@@ -897,6 +918,8 @@ def _execute(
         failure = exc
     finally:
         if session_opened:
+            with _lock:
+                job.phase = "cleanup"
             rel_err = _release_live_session(
                 bridge, runtime, chassis, params["ports"], cwd, result["sanity"], log,
             )
@@ -918,6 +941,7 @@ def _execute(
         if scratch is not None:
             _clean_scratch(scratch, log)
         with _lock:
+            job.phase = "finalizing"
             if job.cancelled:
                 result.update(state="stopped", cancelled=True, rows=rows)
                 if mode == "live" and not live_open_attempted:

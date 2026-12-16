@@ -5,7 +5,7 @@ import json
 import pytest
 
 from spirent_mcp.benchmark_xml import targets, xml_root
-from spirent_mcp.methodology import linked_nodes, package_commands
+from spirent_mcp.methodology import linked_nodes, package_commands, summarize_verification
 from spirent_mcp.methodology_models import PACKAGES
 from spirent_mcp.methodology_readback import check_generic
 
@@ -173,3 +173,17 @@ def test_unspecialized_parent_cannot_confirm_ospf():
     root, steps = template("RTRSCALE")
     with pytest.raises(ValueError, match="parent override"):
         check_generic(root, steps, {"methodology": "RTRSCALEOSPFV2", "settings": {}})
+
+
+@pytest.mark.parametrize(("detail", "expected"), [
+    ({"verified_default_count": 2}, "verified"),
+    ({"unverified_settings": ["Duration"]}, "partial"),
+    ({"unverified_defaults": ["Learning"]}, "partial"),
+    ({"different_defaults": ["IpVersion"], "unverified_settings": ["Duration"]}, "mismatch"),
+    ({"xml_fields_verified": False}, "partial"),
+])
+def test_methodology_verification_respects_unverified_and_conflicting_fields(detail, expected):
+    result = {"xml_fields_verified": True, **detail}
+    summarize_verification(result)
+    assert result["xml_verification"] == expected
+    assert result["xml_fields_verified"] is (expected == "verified")

@@ -262,7 +262,14 @@ def test_stop_queued_export_and_panic_running_export(vendor_bridge, docs, vlan_b
                 time.sleep(0.01)
             assert len(queued_ids) == 1
             (queued_id,) = queued_ids
-            assert runs.status(queued_id)["state"] == "queued"
+            active, waiting = runs.status()["active_runs"]
+            assert active == runs.status(running_id) and waiting == runs.status(queued_id)
+            assert active["ports"] == params["ports"] and waiting["ports"] == queued_params["ports"]
+            assert waiting["state"] == "queued" and active["state"] == "running"
+            assert active["lab"] == "offline-demo" and active["mode"] == "offline"
+            assert active["method"] == "traffic" and "streams" not in active
+            active["ports"].clear()
+            assert runs.status(running_id)["ports"] == params["ports"]
             queued_receipt = runs.stop(queued_id)
             assert queued_receipt == queued.result(timeout=5)
             assert queued_receipt["state"] == "stopped"
@@ -277,6 +284,9 @@ def test_stop_queued_export_and_panic_running_export(vendor_bridge, docs, vlan_b
     vendor_bridge.close.assert_called_once()
     assert not list(runs.RUNS.glob("*/*.xml"))
     assert runs.status()["active_in_this_service"] == []
+    latest = runs.status()["recent_runs"][:2]
+    assert [s["run_id"] for s in latest] == [running_id, queued_id]
+    assert all(s["state"] == "stopped" and "phase" not in s for s in latest)
 
 @pytest.mark.parametrize("stop_shared", [False, True], ids=["error", "stop"])
 def test_inflight_duplicates_share_one_run(
@@ -302,9 +312,9 @@ def test_inflight_duplicates_share_one_run(
             receipt = runs._jobs[run_id].receipt
             original_result = receipt.result
 
-            def await_shared_result():
+            def await_shared_result(timeout=None):
                 joined.set()
-                return original_result()
+                return original_result(timeout=timeout)
 
             monkeypatch.setattr(receipt, "result", await_shared_result)
             reordered = dict(reversed(tuple(params.items())))

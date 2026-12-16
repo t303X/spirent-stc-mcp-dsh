@@ -49,7 +49,7 @@ def test_native_unconfirmed_claim_raises_without_popping_plan():
         native_plan.claim(plan["plan_id"], False)
     lab, parameters = native_plan.claim(plan["plan_id"], True)
     assert lab == "offline-demo"
-    assert parameters == plan["parameters"]
+    assert parameters == {**plan["parameters"], "steps": plan["steps"]}
 
 
 def test_native_expired_plan_is_popped_and_must_be_previewed_again(monkeypatch):
@@ -155,7 +155,8 @@ def test_native_failure_keeps_original_receipt_and_requires_fresh_confirmation(m
                 update={"plan_id": revised["plan_id"], "confirmed_by_user": False},
             ))
         runner.assert_called_once_with(
-            "native", "offline-demo", original["parameters"], "offline",
+            "native", "offline-demo", {**original["parameters"], "steps": original["steps"]},
+            "offline",
             include_charts=True, save_raw_results=True,
         )
 

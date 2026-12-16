@@ -2,7 +2,7 @@
 
 2026-12-16 在本机 5.18.0296 清点。共 **75 个方法包、14 类、61 份独立执行序列、14 个继承项**。按题目与方法的关系归类，10 个包与现有基准同类，22 个只覆盖部分要求，21 个可进一步评估，22 个面向专项环境。数量按包统计，不能换算成题目通过率。
 
-- 在 DSH 中说“查第 27 题有关的原厂方法包”或“查 RTRSCALEBGP 与 RTRSCALEOSPFV2 的差别”。`stc_methods(methodology="*")` 列分类，包名精确匹配优先，`#27` 查题目，其他关键词检索名称和限制说明。无参调用仍列助手的可用方法。
+- 在 DSH 中说“查第 27 题有关的原厂方法包”或“查 RTRSCALEBGP 与 RTRSCALEOSPFV2 的差别”。`stc_methods(methodology="*")` 列分类，包名精确匹配优先，`#27` 查题目，其他关键词检索名称和限制说明。无参返回四个高层工具和原生配方的能力摘要。请求完整高层参数定义时用 `stc_methods(detail=true)`。
 - [逐包索引](../capabilities/methodologies.json)是人工核对过的静态记录。运行 `.venv\Scripts\python scripts/inventory_methodologies.py` 可按本机文件生成 [可筛选清单](../output/verify/methodologies.html)。HTML 含本机绝对链接，只保存在 output 中。换安装目录时使用 `--packages` 指向 Packages 文件夹。
 - 读 `C:\ProgramData\Spirent\TestCenter 5.18\Methodology\Packages` 下各包的 `meta.json`，沿 `base_methodology` 找父包，读取对应的 `sequencer.xml`。从主序列沿 `CommandList` 与 `ExpressionCommand` 查迭代器，跳过禁用项及注释。结果包含条件分支，未运行厂商脚本。18 份独立序列含显式二分迭代，11 份含速率迭代，1 份含稳定性回退。其他序列可能另有循环。
 - 60 个包的端口占位值重复。查看 `manifest.json` 时需区分参数映射、基包默认值、子包覆盖值与最终配置。包内静态文件无法确认授权、端口绑定、实际执行或指标达标。
@@ -13,12 +13,25 @@
 
 ### 选型和参数
 
-对已有 RFC 2544、2889 接口能完整表达的需求，优先直接调用。指定原厂包、希望使用包内流程或高层接口不能覆盖时，先按关键词查 `stc_methods`，再按候选键查本机字段。查询 `"*"` 只列分类、离线计划键及限制，不会把全库参数装进对话。查具体包时按安装的 `meta.json` 返回端口角色和可设置的属性。子包通过原厂父模板展开，在导出的 XML 复核父包及覆盖值。
+对已有 RFC 2544、2889 接口能完整表达的需求，优先直接调用。指定原厂包、希望使用包内流程或高层接口不能覆盖时，先按关键词查 `stc_methods`，再按候选键查本机字段。查询 `"*"` 只列分类、离线计划键及限制，不会把全库参数装进对话。查具体包时按安装的 `meta.json` 返回端口角色和关键默认值。子包通过原厂父模板展开，在导出的 XML 复核父包及覆盖值。
+
+| 想查询的内容 | 调用与主要返回值 |
+|---|---|
+| 吞吐量基准 | `stc_methods(methodology="RFC 2544 吞吐量")` 在 `routes` 给出 `stc_rfc2544` 的 throughput |
+| PPPoE 接入速率 | `stc_methods(methodology="PPPoE 接入速率")` 按关键词交集排序，首项 PPPOXRATE |
+| 包的关键默认值 | `stc_methods(methodology="PPPOXRATE")` 给出摘要及 `setting_count`。大型表格简表只列 `column_names` 和默认数据 |
+| 指定字段 | `stc_methods(methodology="PPPOXRATE", fields=["TrafficLoad","IpVersion"])` 给出指定字段的完整定义 |
+| 完整参数 | `stc_methods(methodology="PPPOXRATE", detail=true)` 展开该包的全部可用字段及表格列定义 |
+| FIB 搜索 | `stc_methods(methodology="FIB")` 在 `routes` 指向 `ospf_fib_search` 和固定档验证，包名列表可为空 |
+
+搜索面向包键、标准号和简短主题词。多词用空格分隔。核实测量目标时仍要看用途和限制说明。可生成配置的包以 `offline_plans` 为准。
 
 - `ports` 按原厂端口组顺序填写。可以每组一口，也可按 `default_count` 分配。自定义时填写 `port_groups`，以原厂 property 为键、端口数组为值。各组依次拼接须和 `ports` 完全一致。端口池的 `ordered_tags` 顺序固定，RFC 6349 为 Client、Server，Y.1564 两个端口池包为 West、East。
 - 通用包只在 `settings` 传显式覆盖，留空时保留厂商默认，预览需结合查询结果给出具体数值。布尔值和数字按类型输入，集合传数组，表格按 `columns` 的次序传二维数组。只允许已声明的可编辑项，用户脚本、远程执行、账户口令和文件路径没有覆盖入口。
-- 确认前检查端口、业务负载、时长、目标与序列。确认后从真实的 `SaveAsXml` 配置沿活动命令链回读。显式覆盖留在 `verified_settings` 或 `unverified_settings`，有确定冲突则返回错误。原厂默认按 `verified_default_count`、`unverified_defaults` 和 `different_defaults` 区分，一律保留差异。未命中活动命令的设置仍待复核。
+- 确认前检查端口、业务负载、时长、目标与序列。预览的 `parameters.settings` 保存提交参数，`effective_settings` 合并关键默认和显式覆盖。`fixed_settings` 仅展示只读值。`offline_controls` 列出零端口模板的资源限制。确认后从真实的 `SaveAsXml` 配置沿活动命令链回读。显式覆盖留在 `verified_settings` 或 `unverified_settings`，有确定冲突则返回错误。原厂默认按 `verified_default_count`、`unverified_defaults` 和 `different_defaults` 区分，一律保留差异。核对独立清理分支和明确禁用的广播学习开关后，其余未命中项仍待复核。
 - 实际验收使用各包原厂默认参数。参数的类型校验和 XML 回读无法证明所有组合均可用。未执行序列，无法据此确认授权、设备性能或实验是否通过。
+
+Methodology 的 XML 核对结论与测试判定分开。只有范围内全部匹配时，`sanity.xml_verification` 为 `verified` 且 `xml_fields_verified=true`。未能核实的字段记为 `partial`，与默认值不一致记为 `mismatch`，冲突优先。显式覆盖确定不符仍报错。查询历史回执时只按已有明细重新汇总，不改写原文件或宣称重新读取过 XML。
 
 以下为六口 DSCP QoS 的 `stc_api` 预览请求。两口接收，两口发送背景负载，另两口发送测试流。保持原厂默认参数。
 

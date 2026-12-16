@@ -27,6 +27,7 @@ from pydantic import (
 )
 
 from .fib import FibSearch
+from .method_discovery import fixed_settings, key_settings
 from .methodology_models import MethodologyPlan, session_ports
 from .runs import ROOT, validate_lab
 
@@ -1035,6 +1036,7 @@ def preview(
 ) -> dict:
     parameters = plan.model_dump(mode="json", exclude_none=True)
     validate_lab(lab, session_ports(parameters), mode)
+    summary = {}
     if isinstance(plan, FibSearch):
         if mode != "offline":
             raise ValueError("OSPF FIB search is offline only")
@@ -1043,6 +1045,9 @@ def preview(
         if mode != "offline":
             raise ValueError("Methodologies support offline configuration only")
         parameters["settings"] = plan.effective_settings()
+        summary["effective_settings"] = key_settings(plan.methodology, parameters["settings"])
+        if fixed := fixed_settings(plan.methodology):
+            summary["fixed_settings"] = fixed
         steps = [
             {"op": "configure", "methodology": plan.methodology,
              "ports": plan.ports, "bring_online": False},
@@ -1056,7 +1061,7 @@ def preview(
     elif isinstance(plan, Objects):
         _validate_steps(plan.ports, plan.steps)
         steps = [step.model_dump(mode="json", exclude_none=True) for step in plan.steps]
-        parameters["steps"] = deepcopy(steps)
+        parameters["steps"] = steps
     else:
         endpoints = _recipe_endpoints(
             plan.ports, per_port_subnet=isinstance(plan, Igmpv2JoinLeave),
@@ -1075,14 +1080,16 @@ def preview(
         })
         _validate_steps(expanded.ports, expanded.steps)
         steps = [step.model_dump(mode="json", exclude_none=True) for step in expanded.steps]
-        parameters["steps"] = deepcopy(steps)
+        parameters["steps"] = steps
     key = uuid4().hex
     now = monotonic()
     with _lock:
         _prune_pending(now)
         _pending[key] = PlanEntry(now, lab, deepcopy(parameters), mode=mode)
+    # Retain the executable plan on the server. Publish the expanded steps once.
+    parameters.pop("steps", None)
     return {"state": "awaiting_user_confirmation", "plan_id": key, "lab": lab, "mode": mode,
-            "parameters": parameters, "steps": steps,
+            "parameters": parameters, "steps": steps, **summary,
             "confirmation_guidance": f"{CONFIRMATION_GUIDANCE} {CONFIRMATION_FAILURE_GUIDANCE}"}
 
 
