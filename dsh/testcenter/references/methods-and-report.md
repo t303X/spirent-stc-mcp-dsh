@@ -31,7 +31,9 @@
 | ospf | intf_ip_addr、gateway_ip_addr、intf_prefix_length、router_id、area_id、network_type（broadcast/ptop/native） |
 | dhcp | mac_addr、num_sessions、request_rate、release_rate |
 
-下列高层方案仅离线，不带 streams 或 require_protocol_up。
+下列高层方案不带 streams 或 require_protocol_up。HTTP 仅离线。
+
+- 真机两口撤路不代表备用路径恢复，收敛时间只读原厂有效结果。固定档 FIB 建邻后等待 5 秒、发流 10 秒，先确保总包数能覆盖全部前缀。搜索按实测各档报告上下界，缺邻接或逐流结果时不推断容量。
 
 - OSPFv2 用 ports、按口排序的完整 ospf sessions、prefix_start（不带斜线）、prefix_length、route_count。链路分网段，Router ID 各异。ospf_convergence 按入口、主出口、可选备用出口排序，区域和网络类型一致。默认 128 字节、10%、等待上限 70 秒。两口只可观察撤路影响。
 - ospf_fib 两口，第二口通告 Summary LSA，第一口逐前缀发包，另需 frame_size、总速率 rate_pps。FIB 最大容量走单独的 stc_api 计划 ospf_fib_search，平铺上述字段，route_count 作上限，另给 duration_s。默认 min_routes=1、settle_s=5 秒，原厂二分精度 1 条。每前缀收发相等且无重复。上限全通过只能说明至少达到该值，还须实查入表、聚合和默认路由。BGP 通告数不能证明 FIB 容量。

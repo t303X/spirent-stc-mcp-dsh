@@ -593,6 +593,8 @@ def verified_scope(method: str, params: dict) -> list[str]:
         "sequencer",
     ]
     topology = params.get("topology", "pair")
+    if "src_gateway" in params.get("stream", {}):
+        scope.append("ipv4_next_hops")
     has_monitor = "monitor_port" in params or (topology == "pair" and len(params["ports"]) == 3)
     if method == "rfc2889" and has_monitor:
         scope.append("monitor_port")
@@ -769,6 +771,8 @@ def check_supplied_streams(command: ET.Element, clone: ET.Element, ports: list[E
 
 def check_frame(stream: ET.Element, params: dict, src: str, dst: str) -> None:
     row = dict(mac_src=params[f"{src}_mac"], mac_dst=params[f"{dst}_mac"])
+    if gateway := params.get(f"{src}_gateway"):
+        row.update(mac_dst=gateway["mac"], gateway=gateway["ip"])
     if "src_ip" in params:
         row.update(l3_protocol="ipv4",
                    ip_src_addr=params[f"{src}_ip"], ip_dst_addr=params[f"{dst}_ip"])

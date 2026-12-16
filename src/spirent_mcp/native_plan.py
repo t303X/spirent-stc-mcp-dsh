@@ -1038,9 +1038,14 @@ def preview(
     validate_lab(lab, session_ports(parameters), mode)
     summary = {}
     if isinstance(plan, FibSearch):
-        if mode != "offline":
-            raise ValueError("OSPF FIB search is offline only")
         steps = plan.steps()
+        if mode == "live":
+            steps.extend([
+                {"op": "verify_links_and_start_sequencer", "ospf_timeout_s": 60,
+                 "arp_timeout_s": 30, "traffic_per_trial_s": plan.duration_s},
+                {"op": "read_per_prefix_results", "upper_bound_is_lower_limit": True},
+                {"op": "stop_and_release", "ports": plan.ports},
+            ])
     elif isinstance(plan, MethodologyPlan):
         if mode != "offline":
             raise ValueError("Methodologies support offline configuration only")

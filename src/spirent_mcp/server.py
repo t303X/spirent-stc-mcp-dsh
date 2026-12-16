@@ -196,7 +196,7 @@ async def stc_methods(
                           "native_object": "Rfc2889BroadcastFrameForwardingConfig",
                           "requires_user_confirmed_plan": True},
             "native_recipes": {
-                "ospf_fib_search": "OSPFv2 per-prefix binary search (offline)",
+                "ospf_fib_search": "OSPFv2 per-prefix binary search",
                 "broadcast_forwarding": "Rfc2889SetupBroadcastFrameForwardingTest",
                 "errored_frames_filtering": "Rfc2889SetupErroredFramesFilteringTest",
                 "igmpv2_join_leave": "Rfc3918SetupJoinLeaveLatencyTest",
@@ -296,11 +296,11 @@ async def stc_protocol(
     include_charts: IncludeCharts = True,
     save_raw_results: SaveRawResults = True,
 ) -> dict[str, Any]:
-    """BGP, OSPFv2 or DHCPv4. Offline only: ospf_convergence, ospf_fib and HTTP load profiles."""
+    """Run or export BGP, OSPFv2, OSPF withdrawal, fixed FIB or DHCPv4. HTTP is offline only."""
     method = {ConvergenceTest: "convergence", FibTest: "fib", HttpTest: "http"}.get(
         type(params), "protocol"
     )
-    if method in runs.OFFLINE_PROTOCOLS and mode != "offline":
+    if method in runs.OFFLINE_ONLY and mode != "offline":
         raise ValueError(f"{method} supports offline configuration only")
     return await export(
         method, lab, params, mode, confirmed_by_user, include_charts, save_raw_results,
@@ -409,7 +409,8 @@ async def stc_api(
             profile, _ = runs.resolve_lab_profile(
                 request.lab, receipt["parameters"]["ports"], request.mode,
             )
-            receipt["wiring"] = build_wiring_summary(profile, "native", receipt["parameters"])
+            kind = "fib" if isinstance(request.plan, FibSearch) else "native"
+            receipt["wiring"] = build_wiring_summary(profile, kind, receipt["parameters"])
         return receipt
     lab, params, mode = native_plan.claim_entry(request.plan_id, request.confirmed_by_user)
     failure_guidance = (

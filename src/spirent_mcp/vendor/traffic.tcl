@@ -56,6 +56,14 @@ proc stage2_traffic {params ports} {
     set ::stage2_traffic_arp_streams {}
     set ::stage2_traffic_arp_resolve 0
     set handles [stage2_traffic_ports $params $ports]
+    set ::stage2_silent_ports {}
+    if {[dict exists $params expect]} {
+        dict for {location role} [dict get $params expect] {
+            if {$role eq "silent"} {
+                dict set ::stage2_silent_ports $location [dict get $handles $location]
+            }
+        }
+    }
     set hostReceipts [stage2_traffic_hosts $params $handles]
     set receipts {}
     foreach stream [dict get $params streams] {
@@ -111,7 +119,7 @@ proc stage2_traffic {params ports} {
     return $receipts
 }
 
-proc stage2_protocol_session {session handles} {
+proc stage2_protocol_session {session handles {streams {}}} {
     set portLoc [dict get $session port]
     set port [dict get $handles $portLoc]
     set protocol [dict get $session protocol]
@@ -130,6 +138,22 @@ proc stage2_protocol_session {session handles} {
             set options [stage2_traffic_options $session {
                 intf_ip_addr gateway_ip_addr intf_prefix_length router_id area_id network_type
             }]
+            # Keep unicast OSPF replies on the MAC already used by raw IPv4 traffic.
+            # HltAPI/SourceCode/ospfFunctions.tcl:145; HLTAPI_ScaleOSPF.tcl:317.
+            set ip [dict get $session intf_ip_addr]
+            set macs {}
+            foreach stream $streams {
+                if {[dict get $stream tx_port] eq $portLoc && [dict exists $stream ip_src_addr]
+                        && [dict get $stream ip_src_addr] eq $ip} {
+                    dict set macs [string tolower [dict get $stream mac_src]] 1
+                }
+            }
+            if {[dict size $macs] > 1} {
+                error "OSPF $portLoc $ip has conflicting stream source MACs: [join [dict keys $macs] {, }]"
+            }
+            if {[dict size $macs]} {
+                lappend options -mac_address_start [lindex [dict keys $macs] 0]
+            }
             set result [stage2_checked [sth::emulation_ospf_config -mode create -port_handle $port \
                 -count 1 -session_type ospfv2 {*}$options]]
             set devHandle [lindex [keylget result handles] 0]
@@ -158,18 +182,19 @@ proc stage2_protocol_session {session handles} {
 proc stage2_protocol {params ports} {
     set ::stage2_proto_sessions {}
     set handles [stage2_traffic_ports $params $ports]
+    set streams [expr {[dict exists $params streams] ? [dict get $params streams] : {}}]
     set receipts {}
     if {[dict exists $params sessions]} {
         set sessionReceipts {}
         foreach session [dict get $params sessions] {
-            lappend sessionReceipts [stage2_protocol_session $session $handles]
+            lappend sessionReceipts [stage2_protocol_session $session $handles $streams]
         }
         dict set receipts sessions $sessionReceipts
     } else {
-        set one [stage2_protocol_session $params $handles]
+        set one [stage2_protocol_session $params $handles $streams]
         dict set receipts [dict get $one protocol] [dict get $one result]
     }
-    if {[dict exists $params streams] && [llength [dict get $params streams]]} {
+    if {[llength $streams]} {
         dict set receipts traffic [stage2_traffic $params $ports]
     }
     return $receipts
@@ -314,8 +339,22 @@ proc stage2_traffic_live_poll {ports} {
             lappend genItems [dict get $locMap $p] [stage2_json_str $gs]
         }
     }
+    # Sample existing analyzer counters without resetting the full-run verdict.
+    set silent {}
+    if {[info exists ::stage2_silent_ports]} {
+        dict for {location p} $::stage2_silent_ports {
+            set count ""
+            catch {
+                set a [stc::get $p -children-Analyzer]
+                set result [lindex [stc::get $a -children-AnalyzerPortResults] 0]
+                set count [stc::get $result -SigFrameCount]
+            }
+            lappend silent $location [stage2_json_num $count]
+        }
+    }
     return [stage2_json_obj [list \
         running [stage2_json_bool $running] \
+        silent_rx_sig_frames [stage2_json_obj $silent] \
         generator_states [stage2_json_obj $genItems] \
     ]]
 }
@@ -531,6 +570,17 @@ proc stage2_traffic_live_rows {ports} {
 proc stage2_traffic_live_collect {ports} {
     stage2_traffic_live_stop_streams $ports
     return [stage2_json_arr [stage2_traffic_live_rows $ports]]
+}
+
+# HLTAPI 5.18 traffic.tcl clear_stats preserves stream blocks and port ownership.
+proc stage2_prepare_repeat {ports} {
+    foreach p $ports {
+        set gen [stc::get $p -children-Generator]
+        if {$gen eq "" || [stc::get $gen -State] ne "STOPPED"} {
+            error "Cannot repeat before generator stop is confirmed on $p"
+        }
+    }
+    stage2_checked [sth::traffic_control -action clear_stats -port_handle $ports]
 }
 
 proc stage2_protocol_live_start {} {

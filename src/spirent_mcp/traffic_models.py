@@ -293,6 +293,11 @@ class Traffic(_TrafficObservation):
 
     ports: list[Port] = Field(min_length=2)
     streams: list[Stream] = Field(min_length=1)
+    prelearn: StrictBool | None = Field(
+        default=None,
+        description="Live only. Repeat the exact streams for duration_sec before measurement. "
+                    "Keep the first counters separately and clear stats before the second run.",
+    )
     hosts: list[TrafficHost] | None = Field(
         default=None, max_length=64,
         description="Optional L3 IPv4 hosts on ports for gateway ARP/ping response.",

@@ -1,8 +1,11 @@
-"""OSPFv2 prefix forwarding, fixed size or an offline TestCenter binary search."""
+"""OSPFv2 prefix forwarding, fixed size or a TestCenter binary search."""
 from __future__ import annotations
 
 import json
+import sqlite3
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from contextlib import closing
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Literal
@@ -56,7 +59,7 @@ class FibSearch(FibTest):
         ]
 
 
-def check_export(path: Path, params: dict) -> dict:
+def check_export(path: Path, params: dict, *, live: bool = False) -> dict:
     """Match port affiliations, the egress LSA pool and the ingress IP modifier."""
     root = xml_root(path)
     ids = {e.attrib["id"]: e for e in root.iter() if "id" in e.attrib}
@@ -76,6 +79,10 @@ def check_export(path: Path, params: dict) -> dict:
             verify_active(node)
         routers.append(owner)
 
+    abr = _one(routers[1].findall("Ospfv2RouterConfig/RouterLsa"), "egress ABR")
+    _attrs(abr, {"AdvertisingRouterId": dst["router_id"], "LinkStateId": dst["router_id"],
+                 "Abr": "TRUE"})
+    verify_active(abr)
     lsa = _one(list(root.iter("SummaryLsaBlock")), "Summary LSA pool")
     _match(routers[1].find("Ospfv2RouterConfig/SummaryLsaBlock"), lsa, "egress Summary LSA")
     _attrs(lsa, {"AdvertisingRouterId": dst["router_id"], "Metric": params["metric"]})
@@ -111,7 +118,7 @@ def check_export(path: Path, params: dict) -> dict:
     for node in (lsa, block, stream, modifier):
         verify_active(node)
     result = {
-        "verified_scope": ["ports", "ospf", "summary_lsa", "ipv4_range", "gateway",
+        "verified_scope": ["ports", "ospf", "egress_abr", "summary_lsa", "ipv4_range", "gateway",
                            "frame_size", "rate_pps", "expected_rx"],
         "traffic_paths": [f"{ingress} -> {egress}"],
         "advertising_port": egress,
@@ -123,8 +130,17 @@ def check_export(path: Path, params: dict) -> dict:
         _check_search(root, params, ports, routers, block, modifier, stream)
         result["verified_scope"].extend(["binary_search", "iteration_bindings",
                                          "traffic_duration", "per_stream_verdict"])
-        result.update(search_range=[params["min_routes"], count], step=1,
-                      ports_online=False, sequencer_state="IDLE")
+        result.update(search_range=[params["min_routes"], count], step=1)
+        if not live:
+            result.update(ports_online=False, sequencer_state="IDLE")
+    elif live:
+        if params["rate_pps"] * 10 < count:
+            raise ValueError("10 seconds of fixed FIB traffic must cover every prefix")
+        seq = _one(root.findall("Sequencer"), "FIB sequencer")
+        verify_active(seq)
+        _check_trial(list(linked_nodes(seq)), ports, routers, stream, params, search=False)
+        result.update(duration_s=10, settle_s=5)
+        result["verified_scope"].append("fixed_trial")
     return result
 
 
@@ -133,17 +149,14 @@ def _check_search(root, p, ports, routers, block, modifier, stream):
     seq = _one(root.findall("Sequencer"), "FIB sequencer")
     verify_active(seq)
     steps = list(linked_nodes(seq))
-    for node in steps:
+    for node in steps[:11]:
         verify_active(node)
     prefix = "spirent.methodology."
-    tags = [n.tag.removeprefix(prefix).removesuffix("Command") for n in steps]
+    tags = [n.tag.removeprefix(prefix).removesuffix("Command") for n in steps[:11]]
     _match(tags, [
         "manager.MethodologyGroup", "InitGroup", "StartOfTest", "SaveResults", "TestGroup",
         "IterationWhile", "ObjectIterator", "IteratorConfigPropertyValue",
         "IteratorConfigPropertyValue", "IteratorConfigJsonPropertyValue", "ApplyToIL",
-        "DeviceStart", "WaitForRouterState", "Wait", "ArpNdStartOnAllStreamBlocks",
-        "StreamBlockWaitForResolve", "ResultsClearAll", "AnalyzerStart", "GeneratorStart",
-        "Wait", "GeneratorStop", "Wait", "AnalyzerStop", "SaveResults", "RunSql", "DeviceStop",
     ], "FIB active sequence")
     loop, iterator, *body = steps[5:]
     _attrs(loop, {"IterationName": "PrefixCount", "Condition": "PASSED",
@@ -153,6 +166,7 @@ def _check_search(root, p, ports, routers, block, modifier, stream):
     _attrs(iterator, {"IterMode": "BINARY", "MinVal": p["min_routes"], "MaxVal": p["route_count"],
                       "ValueType": "RANGE", "StepMode": "ABSOLUTE", "StepVal": "1",
                       "EnableInitialVal": "FALSE", "BreakOnFail": "FALSE"})
+    _check_trial(body[4:], ports, routers, stream, p, search=True)
     chains = []
     for link in iterator.findall("PropertyChainingConfig"):
         verify_active(link)
@@ -171,10 +185,27 @@ def _check_search(root, p, ports, routers, block, modifier, stream):
     _match(sorted(chains), sorted(expected), "FIB iterator bindings")
     _attrs(body[2], {"KeyList": "sql_operations[0].sql_statement[1].dynamic",
                      "UseIterationNum": "FALSE"})
+    _attrs(steps[3], {"SaveDetailedResults": "TRUE", "CollectResult": "TRUE",
+                      "LoopMode": "APPEND", "ResultFileName": "OspfFib.db"})
+    _attrs(query, {"EnableLoadFromFileName": "FALSE", "ErrorOnFailure": "TRUE"})
+    _match(json.loads(query.attrib["DbJsonString"]), judgment(p["route_count"]), "FIB verdict")
+
+
+def _check_trial(steps, ports, routers, stream, p, *, search):
+    tags = [n.tag.removeprefix("spirent.methodology.").removesuffix("Command") for n in steps]
+    expected = [
+        "DeviceStart", "WaitForRouterState", "Wait", "ArpNdStartOnAllStreamBlocks",
+        "StreamBlockWaitForResolve", "ResultsClearAll", "AnalyzerStart", "GeneratorStart",
+        "Wait", "GeneratorStop", "Wait", "AnalyzerStop", "SaveResults",
+    ]
+    if search:
+        expected.append("RunSql")
+    _match(tags, [*expected, "DeviceStop"], "FIB trial")
     tx, rx = (ports[name] for name in p["ports"])
     port_ids = tx.attrib["id"] + " " + rx.attrib["id"]
     router_ids = " ".join(r.attrib["id"] for r in routers)
     for name, node in zip(tags, steps, strict=True):
+        verify_active(node)
         if name in ("DeviceStart", "DeviceStop"):
             _attrs(node, {"DeviceList": router_ids})
         elif name in ("GeneratorStart", "GeneratorStop"):
@@ -184,12 +215,110 @@ def _check_search(root, p, ports, routers, block, modifier, stream):
         elif name == "SaveResults":
             _attrs(node, {"SaveDetailedResults": "TRUE", "CollectResult": "TRUE",
                           "LoopMode": "APPEND", "ResultFileName": "OspfFib.db"})
-    _attrs(body[5], {"WaitRouterState": "PROTOCOL_UP", "ObjectList": port_ids,
-                     "ErrorOnFailure": "TRUE", "WaitTime": 60})
-    _attrs(body[7], {"PortList": tx.attrib["id"], "WaitForArpToFinish": "TRUE"})
-    _attrs(body[8], {"ObjectList": stream.attrib["id"], "ErrorOnFailure": "TRUE"})
-    _attrs(body[9], {"PortList": port_ids})
-    _match([int(e.attrib["WaitTime"]) for e in body if e.tag == "WaitCommand"],
-           [p["settle_s"], p["duration_s"], 2], "FIB wait/traffic/drain times")
-    _attrs(query, {"EnableLoadFromFileName": "FALSE", "ErrorOnFailure": "TRUE"})
-    _match(json.loads(query.attrib["DbJsonString"]), judgment(p["route_count"]), "FIB verdict")
+    _attrs(steps[1], {"WaitRouterState": "PROTOCOL_UP", "ObjectList": router_ids,
+                      "ErrorOnFailure": "TRUE", "WaitTime": 60})
+    _attrs(steps[3], {"PortList": tx.attrib["id"], "WaitForArpToFinish": "TRUE"})
+    _attrs(steps[4], {"ObjectList": stream.attrib["id"], "ErrorOnFailure": "TRUE", "WaitTime": 30})
+    _attrs(steps[5], {"PortList": port_ids})
+    _match([int(e.attrib["WaitTime"]) for e in steps if e.tag == "WaitCommand"],
+           [p.get("settle_s", 5), p.get("duration_s", 10), 2], "FIB wait/traffic/drain times")
+
+
+def _read_trial(db: sqlite3.Connection, params: dict) -> dict | None:
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"TxEotStreamResults", "RxEotStreamResults"} <= tables:
+        return None
+    count = params["route_count"]
+    recorded = None
+    if params.get("kind") == "ospf_fib_search":
+        if "FibPrefixResults" not in tables:
+            return None
+        recorded = db.execute(
+            "SELECT PrefixCount, TxRows, RxRows, TxStreams, PassedStreams "
+            "FROM FibPrefixResults ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        if not recorded:
+            return None
+        count = int(recorded[0])
+        if not params["min_routes"] <= count <= params["route_count"]:
+            raise ValueError("FIB iterator reported a count outside the configured range")
+    # Use exactly the per-signature predicate bound to the TestCenter RunSql step.
+    statement = judgment(count)["sql_operations"][0]["sql_statement"]
+    sql = "".join(part.get("static", part.get("dynamic", "")) for part in statement)
+    counts = db.execute(sql).fetchone()
+    if recorded and tuple(map(int, recorded)) != counts:
+        raise ValueError("FIB iteration verdict disagrees with the detailed stream results")
+    tx, rx = db.execute(
+        "SELECT (SELECT SUM(FrameCount) FROM TxEotStreamResults), "
+        "(SELECT SUM(SigFrameCount) FROM RxEotStreamResults)"
+    ).fetchone()
+    # 5.18 stores the applied values with every detailed result. Check actual
+    # iteration sizes independently of the iterator's requested prefix count.
+    pools = db.execute(
+        "SELECT n.NetworkCount FROM SummaryLsaBlock s JOIN Ipv4NetworkBlock n "
+        "ON s.Handle = n.ParentHnd"
+    ).fetchall()
+    repeats = db.execute("SELECT RecycleCount FROM RangeModifier").fetchall()
+    if pools != [(count,)] or repeats != [(count,)]:
+        raise ValueError(f"Applied FIB sizes disagree: {count=}, {pools=}, {repeats=}")
+    offsets = db.execute(
+        "SELECT COUNT(DISTINCT OffsetInStreamBlock), MIN(OffsetInStreamBlock), "
+        "MAX(OffsetInStreamBlock) FROM TxEotStreamResults"
+    ).fetchone()
+    adjacencies = [r[0] for r in db.execute(
+        "SELECT AdjacencyStatus FROM Ospfv2RouterConfig ORDER BY Handle"
+    )]
+    return {
+        "row_type": "fib", "prefix_count": count, "tx_rows": counts[1], "rx_rows": counts[2],
+        "tx_streams": counts[3], "passed_streams": counts[4], "tx_frames": tx or 0,
+        "rx_frames": rx or 0, "ospf_adjacencies": adjacencies, "prefix_offsets": offsets[0],
+        "passed": all(n == count for n in counts[1:]) and offsets == (count, 0, count - 1),
+    }
+
+
+def run_live(bridge, params: dict, sanity: dict, cwd: Path, job, poll: Callable[[], None]) -> list:
+    if not cwd or not cwd.is_dir():
+        raise ValueError("FIB needs a local results directory")
+    try:
+        bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
+        poll()
+    finally:
+        files = sorted(p for p in cwd.rglob("*.db") if p.name != "FileEntry.db"
+                       and p.resolve().is_relative_to(cwd.resolve()))
+        sanity["fib_dbs"] = [str(p.relative_to(cwd)) for p in files]
+    if job.cancelled:
+        return []
+    rows = []
+    for path in files:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = _read_trial(db, params)
+        if row:
+            row["database"] = str(path.relative_to(cwd))
+            rows.append(row)
+    if not rows:
+        raise ValueError("No FIB detailed stream results found in the TestCenter databases")
+    sanity["traffic_sent"] = any(row["tx_frames"] > 0 for row in rows)
+    return rows
+
+
+def evaluate(params: dict, rows: list[dict]) -> tuple[str, dict]:
+    if not rows or any(not row.get("tx_frames") for row in rows):
+        return "NOT_EVALUATED", {"reason": "missing transmitted stream evidence"}
+    if any(row["ospf_adjacencies"] != ["FULL", "FULL"] for row in rows):
+        return "NOT_EVALUATED", {"reason": "both OSPF adjacencies must remain FULL"}
+    if params.get("kind") != "ospf_fib_search":
+        if any(row["prefix_count"] != params["route_count"] for row in rows):
+            return "NOT_EVALUATED", {"reason": "unexpected fixed FIB prefix count"}
+        return ("PASS" if all(row["passed"] for row in rows) else "FAIL"), {
+            "evaluated": True, "prefix_count": params["route_count"],
+            "criterion": "every prefix received once per transmitted frame, without loss",
+        }
+    passed = [r["prefix_count"] for r in rows if r["passed"]]
+    failed = [r["prefix_count"] for r in rows if not r["passed"]]
+    best, first_fail = max(passed, default=None), min(failed, default=None)
+    return "OBSERVED", {
+        "evaluated": False, "largest_passing_count": best, "smallest_failing_count": first_fail,
+        "upper_bound_passed": best == params["route_count"],
+        "conflicting_trials": bool(passed and failed and best >= first_fail),
+        "scope": "observed forwarding at tested sizes only",
+    }

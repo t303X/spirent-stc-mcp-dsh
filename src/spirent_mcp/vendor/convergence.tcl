@@ -1,5 +1,4 @@
-# HltAPI/SourceCode/rtgconvergence{,Functions,Table}.tcl. Configure the vendor
-# wizard only. No control, protocol start, sequencer start or traffic start.
+# HltAPI/SourceCode/rtgconvergence{,Functions,Table}.tcl. Configuration only.
 proc stage2_convergence {params ports} {
     set sessions [dict get $params sessions]
     set i 0
@@ -23,7 +22,7 @@ proc stage2_convergence {params ports} {
     set step [expr {1 << (32 - $prefix)}]
     set increment [format %d.%d.%d.%d [expr {$step >> 24}] [expr {($step >> 16) & 255}] \
         [expr {($step >> 8) & 255}] [expr {$step & 255}]]
-    return [stage2_checked [sth::emulation_rtgconvergence_config -mode create \
+    set result [stage2_checked [sth::emulation_rtgconvergence_config -mode create \
         -protocol ospfv2 -ip_version ipv4 -test_type route_withdrawal \
         -ospfv2_network_type $network -ospfv2_area_id [dict get $first area_id] \
         -ospfv2_simulated_topology_type tree -num_simulated_routers 1 \
@@ -34,4 +33,27 @@ proc stage2_convergence {params ports} {
         -route_end_ipv4_prefix_length $prefix -load_percentage [dict get $params load_pct] \
         -frame_size [dict get $params frame_size] \
         -max_convergence_time [dict get $params max_convergence_sec]]]
+    if {$::stage2_mode eq "live"} {stage2_convergence_bound_waits}
+    return $result
+}
+
+# HLT 5.18 does not expose the wizard's 600-second non-failing waits.
+proc stage2_convergence_bound_waits {} {
+    set seq [stc::get system1 -children-Sequencer]
+    set waits [stc::get $seq -children-WaitForRouterStateCommand]
+    set group [stc::get $seq -children-SequencerGroupCommand]
+    set samples [stc::get $group -children-WaitForDataPlaneSamplesCommand]
+    if {[llength $waits] != 2 || [llength $samples] != 1} {
+        error "Unexpected routing convergence waits: $waits $samples"
+    }
+    foreach cmd [concat $waits $samples] {
+        stc::config $cmd -WaitTime 90 -ErrorOnFailure TRUE
+    }
+}
+
+proc stage2_convergence_result_path {} {
+    set seq [stc::get system1 -children-Sequencer]
+    set group [stc::get $seq -children-SequencerGroupCommand]
+    set measure [stc::get $group -children-RoutingConvergenceMeasureCommand]
+    return [stc::get $measure -TestResultsFullDbPath]
 }

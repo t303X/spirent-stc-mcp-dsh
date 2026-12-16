@@ -17,7 +17,7 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 | 转发率、最大转发率、MAC 地址容量或学习速率 | `stc_rfc2889`。验证 MAC 学习功能另用学习、验证两个环节 |
 | 普通广播、VLAN 隔离、固定流量、QoS | `stc_traffic` |
 | BGP、OSPFv2、DHCPv4 仿真及配合流 | `stc_protocol` |
-| OSPFv2 撤路、固定档 FIB、有状态 HTTP | `stc_protocol` 的 `ospf_convergence`、`ospf_fib`、`http`，仅离线 |
+| OSPFv2 撤路、固定档 FIB、有状态 HTTP | `stc_protocol` 的 `ospf_convergence`、`ospf_fib`、`http`。HTTP 仅离线 |
 | FIB 最大容量、RFC 2889 广播转发基准或错帧过滤、RFC 3918 加退组时延 | `stc_api` 计划，见附表 |
 
 1. 未知台架或端口时查 `stc_labs()`。指定台架不可换。未指定时选满足端口要求的最小离线台架并说明名称。离线不传 chassis。先核对能力和口数，不足时说明高层缺项、原生配方范围及台架缺口，停止，不跨台架拼口或缩减测试。
@@ -39,5 +39,6 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 
 - 四个高层配置工具默认离线。所有 `stc_api` 原生计划先 plan，展示步骤、端口、负载、默认值、门槛、产物及 plan_id，用户确认该计划后再用同一个 ID confirm。更改后重新预览、确认。失败保留原厂错误并停止。
 - 真机仅用开放台架，按台架名调用 `stc_labs(chassis=台架名)` 只读盘点，只选 available_ports。列逐口接线、角色、速率、介质、帧长、负载、时长和通过条件，明确确认接线与方案后才用 live 和 confirmed_by_user=true。
+- 三层双向基准的两端网关按物理入口填写。固定流有静默口时看签名帧和分时计数。经确认可用 `prelearn=true` 同会话按原速率、原时长先跑一轮。报告首次与清零后的两组数据，原题要求全程静默时保留首次判定。
 - 超时查 `stc_status()`，按台架、方法、端口和 run_id 识别活动或最近任务，无法确定时不猜、不重提。单任务用 stc_stop，全部停止用 stc_panic。stopping 或 cleanup 时继续查 run_id。分别依据 stopped_observed、ports_released 报告停流及释放。
 - 按附表报告。导出和核对是否完整分开写。xml_verification 为 partial 或 mismatch 时列出未核实或冲突项。离线严禁报告实测结论。

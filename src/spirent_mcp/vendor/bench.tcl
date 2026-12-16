@@ -8,8 +8,16 @@ proc stage2_benchmark_result {label result} {
 
 proc stage2_rfc2544_stream {stream source destination frameSize rate src dst} {
     set options [list -mode create -port_handle $source -dest_port_list $destination \
-        -mac_src [dict get $stream ${src}_mac] -mac_dst [dict get $stream ${dst}_mac] \
+        -mac_src [dict get $stream ${src}_mac] \
         -length_mode fixed -frame_size $frameSize -rate_percent $rate]
+    # HLTAPI trafficConfig.tcl / hlapiGen_python_RFC2544_FrameLoss.py.
+    # On routed paths the Ethernet destination is local to the transmitting port.
+    if {[dict exists $stream ${src}_gateway]} {
+        set gw [dict get $stream ${src}_gateway]
+        lappend options -mac_dst [dict get $gw mac] -mac_discovery_gw [dict get $gw ip]
+    } else {
+        lappend options -mac_dst [dict get $stream ${dst}_mac]
+    }
     if {[dict exists $stream src_ip]} {
         lappend options -l3_protocol ipv4 -ip_src_addr [dict get $stream ${src}_ip] \
             -ip_dst_addr [dict get $stream ${dst}_ip]

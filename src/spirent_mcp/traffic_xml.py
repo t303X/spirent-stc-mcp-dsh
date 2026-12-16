@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from decimal import Decimal
 from ipaddress import ip_address
 from pathlib import Path
@@ -110,6 +111,7 @@ def check_headers(element: ET.Element, row: dict) -> None:
 
 def _protocol(
     devices: dict[str, ET.Element], row: dict, port: ET.Element,
+    streams: Iterable[dict] = (),
 ) -> tuple[str, ET.Element]:
     protocol = row["protocol"]
     tag = {"bgp": "BgpRouterConfig", "ospf": "Ospfv2RouterConfig", "dhcp": "Dhcpv4BlockConfig"}[
@@ -156,6 +158,19 @@ def _protocol(
             "Address": row["intf_ip_addr"], "PrefixLength": row["intf_prefix_length"],
             "Gateway": row["gateway_ip_addr"],
         })
+        macs = {
+            stream["mac_src"].lower() for stream in streams
+            if stream["tx_port"] == row["port"] and stream.get("ip_src_addr") == row["intf_ip_addr"]
+        }
+        if macs:
+            label = f"OSPF {row['port']} {row['intf_ip_addr']}"
+            if len(macs) > 1:
+                raise ValueError(
+                    f"{label} has conflicting stream source MACs: {', '.join(sorted(macs))}"
+                )
+            ethernet = _one(owner.findall("EthIIIf"), f"{label} EthIIIf")
+            _match(ethernet.get("SourceMac", "").replace(".", ":").lower(),
+                   macs.pop(), f"{label} SourceMac")
     return tag, config
 
 
@@ -269,7 +284,7 @@ def check_export(path: str | Path, params: dict) -> list[str]:
     if sessions:
         seen_tags: dict[str, list[ET.Element]] = {}
         for session in sessions:
-            tag, config = _protocol(ids, session, ports[session["port"]])
+            tag, config = _protocol(ids, session, ports[session["port"]], streams)
             seen_tags.setdefault(tag, []).append(config)
         for tag, matched in seen_tags.items():
             _match(len(list(root.iter(tag))), len(matched), tag + " count")

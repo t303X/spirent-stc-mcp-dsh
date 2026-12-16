@@ -42,14 +42,15 @@ from .verdict import build_wiring_summary, evaluate_verdict
 ROOT = Path(__file__).resolve().parents[2]
 RUNS = ROOT / "output" / "runs"
 VENDOR = Path(__file__).with_name("vendor")
-OFFLINE_PROTOCOLS = {
+OFFLINE_ONLY = {"methodology", "http"}
+EXPORT_CHECKS = {
     "methodology": methodology.check_export,
     "convergence": convergence.check_export,
     "fib": fib.check_export,
     "http": http_test.check_export,
 }
 SCRIPTS = {"rfc2544": "bench", "rfc2889": "bench", "traffic": "traffic",
-           "protocol": "traffic", "native": "native", **{m: m for m in OFFLINE_PROTOCOLS}}
+           "protocol": "traffic", "native": "native", **{m: m for m in EXPORT_CHECKS}}
 DUPLICATE_WAIT_SECONDS = 300.0
 SAVE_JSON_ATTEMPTS = 3
 LIVE_POLL_SECONDS = 1.0
@@ -359,21 +360,31 @@ def _export_csv(path: Path, rows: list[dict]) -> Path | None:
 
 
 def _preserve_raw_db(cwd: Path | None, folder: Path, result: dict, log: Path) -> None:
-    """Copy TestCenter's raw summary SQLite DB out of ``cwd`` before scratch cleanup."""
+    """Keep the databases that produced the measurements before scratch cleanup."""
+    sanity = result.get("sanity", {})
     try:
-        db_path = live_results.find_summary_db(cwd)
+        if cwd and ("fib_dbs" in sanity or sanity.get("convergence_db")):
+            files = (sanity["fib_dbs"] if "fib_dbs" in sanity else [sanity["convergence_db"]])
+            sources = [(cwd / rel).resolve() for rel in dict.fromkeys(files)]
+        else:
+            db = live_results.find_summary_db(cwd)
+            sources = [db] if db else []
     except OSError as exc:
         _append_log(log, f"could not search raw summary db: {exc}")
         return
-    if db_path is None:
-        return
-    dest = folder / db_path.name
-    try:
-        shutil.copy2(db_path, dest)
-    except OSError as exc:
-        _append_log(log, f"could not copy raw summary db {db_path.name}: {exc}")
-        return
-    result["raw_db"] = str(dest)
+    for i, db_path in enumerate(sources, 1):
+        if cwd is None or not db_path.resolve().is_relative_to(cwd.resolve()):
+            _append_log(log, "result database outside the run directory")
+            continue
+        dest = folder / (f"{i:02d}-{db_path.name}" if len(sources) > 1 else db_path.name)
+        try:
+            shutil.copy2(db_path, dest)
+        except OSError as exc:
+            _append_log(log, f"could not copy raw summary db {db_path.name}: {exc}")
+            continue
+        result.setdefault("raw_db", str(dest))
+        if len(sources) > 1:
+            result.setdefault("raw_dbs", []).append(str(dest))
 
 
 def run(
@@ -387,9 +398,11 @@ def run(
 ) -> dict:
     if mode not in {"offline", "live"}:
         raise ValueError(f"Unsupported mode {mode!r}. Expected 'offline' or 'live'.")
-    if mode == "live" and method in OFFLINE_PROTOCOLS:
+    if mode == "live" and method in OFFLINE_ONLY:
         raise ValueError(f"{method} supports offline configuration only")
     profile, chassis = resolve_lab_profile(lab, session_ports(params), mode)
+    if method == "traffic" and params.get("prelearn") and mode != "live":
+        raise ValueError("prelearn requires a live traffic test")
     if mode == "live":
         if method == "traffic" and not params.get("duration_sec"):
             raise ValueError("Live fixed-rate traffic requires duration_sec.")
@@ -455,7 +468,9 @@ def run(
     return result
 
 
-def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
+def _verify_export(
+    method: str, pending: Path, params: dict, cwd: Path, *, live: bool = False,
+) -> dict:
     """Verify the pending vendor XML against params and build factual sanity metadata."""
     sanity: dict = {"traffic_sent": False, "xml_fields_verified": True}
     if method in {"rfc2544", "rfc2889"}:
@@ -467,8 +482,9 @@ def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
     elif method in {"traffic", "protocol"}:
         sanity["traffic_paths"] = check_traffic_export(pending, params)
         sanity["verified_scope"] = traffic_verified_scope(params)
-    elif method in OFFLINE_PROTOCOLS:
-        sanity.update(OFFLINE_PROTOCOLS[method](pending, params))
+    elif method in EXPORT_CHECKS:
+        options = {"live": live} if method in {"convergence", "fib"} else {}
+        sanity.update(EXPORT_CHECKS[method](pending, params, **options))
     elif method == "native":
         kind = params["kind"]
         if kind == "broadcast_forwarding":
@@ -576,7 +592,8 @@ def _wait_poll_slice(job: Job, seconds: float) -> bool:
 def _sleep_duration_cancellable(
     job: Job, bridge: TclBridge, duration_sec: float, sanity: dict,
 ) -> None:
-    deadline = time.monotonic() + float(duration_sec)
+    started = time.monotonic()
+    deadline = started + float(duration_sec)
     while not job.cancelled:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -587,6 +604,14 @@ def _sleep_duration_cancellable(
         poll = json.loads(bridge.eval(
             "stage2_traffic_live_poll $::stage2_ports", timeout_s=30, start_if_needed=False,
         ))
+        if poll.get("silent_rx_sig_frames"):
+            sample = {"elapsed_s": round(time.monotonic() - started, 3),
+                      "rx_sig_frames": poll["silent_rx_sig_frames"]}
+            samples = sanity.setdefault("silent_samples", [])
+            if len(samples) < 3:
+                samples.append(sample)
+            else:
+                samples[-1] = sample
         if poll.get("generator_states"):
             sanity["last_generator_states"] = poll["generator_states"]
             with _lock:
@@ -656,8 +681,21 @@ def _run_live_execution(
     )
     sanity["port_links"] = json.loads(links_json)
     _check_live_links(profile, method, params, sanity)
+    # A negotiated link may still be in the switch's spanning-tree learning phase.
+    settle = (profile or {}).get("link_settle_sec", 0)
+    if settle:
+        if type(settle) is not int or not 0 < settle <= 120:
+            raise ValueError("link_settle_sec must be an integer in 0..120")
+        sanity["link_settle_sec"] = settle
+        _wait_poll_slice(job, settle)
     if job.cancelled:
         return []
+
+    if method in {"convergence", "fib"}:
+        runner = convergence if method == "convergence" else fib
+        return runner.run_live(
+            bridge, params, sanity, cwd, job, lambda: _poll_sequencer_until_done(job, bridge),
+        )
 
     if method in {"rfc2544", "rfc2889"}:
         bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
@@ -677,20 +715,37 @@ def _run_live_execution(
         return json.loads(rows_json)
 
     if method == "traffic":
-        start_raw = bridge.eval(
-            "stage2_traffic_live_start $::stage2_ports",
-            timeout_s=60, start_if_needed=False,
-        )
-        _record_live_start_info(start_raw, sanity)
-        sanity["traffic_sent"] = True
-        _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]), sanity)
-        if job.cancelled:
-            return []
-        rows_json = bridge.eval(
-            "stage2_traffic_live_collect $::stage2_ports",
-            timeout_s=60, start_if_needed=False,
-        )
-        return json.loads(rows_json)
+        def measure(observation):
+            start_raw = bridge.eval(
+                "stage2_traffic_live_start $::stage2_ports",
+                timeout_s=60, start_if_needed=False,
+            )
+            _record_live_start_info(start_raw, observation)
+            sanity["traffic_sent"] = True
+            _sleep_duration_cancellable(job, bridge, float(params["duration_sec"]), observation)
+            if job.cancelled:
+                return []
+            return json.loads(bridge.eval(
+                "stage2_traffic_live_collect $::stage2_ports",
+                timeout_s=60, start_if_needed=False,
+            ))
+
+        if params.get("prelearn"):
+            first = sanity["prelearn"] = {"duration_sec": params["duration_sec"]}
+            first["rows"] = measure(first)
+            if job.cancelled:
+                return []
+            first["verdict"], first["verdict_details"] = evaluate_verdict(
+                "traffic", params, first["rows"],
+            )
+            if not any(row.get("tx_frames", 0) for row in first["rows"]):
+                raise RuntimeError("No measured transmissions in prelearning round")
+            bridge.eval(
+                "stage2_prepare_repeat $::stage2_ports", timeout_s=30, start_if_needed=False,
+            )
+            if job.cancelled:
+                return []
+        return measure(sanity)
 
     if method == "protocol":
         bridge.eval("stage2_protocol_live_start", timeout_s=60, start_if_needed=False)
@@ -888,12 +943,12 @@ def _execute(
             if job.cancelled:
                 raise InterruptedError()
             cfg_script = [
-                f"puts [stage2_{method} {literal(params)} $::stage2_ports{native_readback}]",
+                f"puts [stage2_{method} {literal(arguments)} $::stage2_ports{native_readback}]",
                 f"stage2_save {literal(pending.as_posix())}",
             ]
             receipt = bridge.eval("\n".join(cfg_script), timeout_s=240, start_if_needed=False)
             _append_log(log, receipt)
-            result["sanity"] = _verify_export(method, pending, params, cwd)
+            result["sanity"] = _verify_export(method, pending, params, cwd, live=True)
             verified = True
             if effective_profile is not None:
                 result["sanity"]["wiring"] = build_wiring_summary(effective_profile, method, params)

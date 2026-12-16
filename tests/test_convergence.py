@@ -30,8 +30,10 @@ def test_wizard_preserves_port_order_and_single_ospf_area():
     data["sessions"][2]["area_id"] = "0.0.0.1"
     with pytest.raises(ValidationError, match="common OSPF"):
         ConvergenceTest(**data)
-    for method in ("http", "fib", "convergence"):
-        with pytest.raises(ValueError, match="offline configuration only"):
+    with pytest.raises(ValueError, match="offline configuration only"):
+        runs.run("http", "offline-demo", data, "live")
+    for method in ("fib", "convergence"):
+        with pytest.raises(ValueError, match="configured for mode='offline'"):
             runs.run(method, "offline-demo", data, "live")
 
 

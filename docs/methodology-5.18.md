@@ -101,7 +101,7 @@ DHCP 两个包均启用双向业务流，观测时长须大于 0 秒。DHCPRATE 
 
 ## OSPFv2 转发容量搜索
 
-第 27 题的撤路测试和容量搜索分别生成配置。指定单一规模时保留 `stc_protocol` 的 `ospf_fib`。寻找边界时使用原生离线计划 `stc_api` 的 `kind="ospf_fib_search"`。这项组合复用已有组件，不增加安装包数量。
+第 27 题的撤路测试和容量搜索分开执行。指定单一规模时使用 `stc_protocol` 的 `ospf_fib`。寻找边界时使用 `stc_api` 的 `kind="ospf_fib_search"` 计划。真机按确认的范围执行原厂序列，等待命令绑定两个 Router，保留逐档原厂数据库。这项组合复用已有组件，不增加安装包数量。
 
 - 两个独立网段，入口发流，出口通告 Summary LSA。沿用单档配置的 `ports`、`sessions`、`prefix_start`、`prefix_length`、`metric`、`frame_size` 和总速率 `rate_pps`。搜索下限 `min_routes` 默认 1，上限 `route_count` 由用户确定，精度 1 条。指定每档 `duration_s`，每档计划包数至少覆盖所有前缀。
 - 按 `RFC2889ADDRCACHECAPACITY/sequencer.xml` 的 3950、3953、3981、3982、3994、4006 及 `RFC3918AGGMCTHRUPUT` 的网络数量绑定配置原厂迭代器。通过六条属性绑定同步传递当前轮次与候选值，分别设置出口网络数量、入口目的地址循环次数和本轮预期流数。

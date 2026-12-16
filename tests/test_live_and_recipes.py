@@ -99,6 +99,7 @@ def _build_multi_protocol_xml(path: Path) -> Path:
       <Relation type="AffiliationPort" source="101"/>
     </Port>
     <Router id="100" DeviceCount="1" RouterId="10.0.1.2">
+      <EthIIIf SourceMac="00:10:94:00:01:02"/>
       <Ipv4If id="110" Address="10.0.1.2" PrefixLength="24" Gateway="10.0.1.1"/>
       <Ospfv2RouterConfig id="120" NetworkType="BROADCAST" AreaId="0.0.0.0"/>
     </Router>
@@ -288,6 +289,41 @@ def test_multiprotocol_xml_check_and_drift_detection(tmp_path):
     ET.ElementTree(root).write(bad, encoding="utf-8", xml_declaration=True)
     with pytest.raises(ValueError, match="NetworkType"):
         traffic_xml.check_export(bad, params)
+
+    root = ET.parse(xml)
+    root.find(".//Router[@id='100']/EthIIIf").set("SourceMac", "00:10:94:00:00:02")
+    root.write(bad, encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match=r"OSPF 1/1 10\.0\.1\.2 SourceMac"):
+        traffic_xml.check_export(bad, params)
+
+
+def test_ospf_uses_only_matching_stream_mac():
+    tkinter = pytest.importorskip("tkinter")
+    tcl = tkinter.Tcl()
+    tcl.eval((runs.VENDOR / "traffic.tcl").read_text(encoding="utf-8"))
+    tcl.eval("""
+        namespace eval sth {
+            proc emulation_ospf_config args {dict set ::sent [dict get $args -port_handle] $args}
+        }
+        proc stage2_checked {result} {return $result}
+        proc keylget {result key} {return router}
+        proc stage2_traffic {params ports} {}
+    """)
+    params = _multi_ospf_payload()
+    stream = params["streams"][0]
+    params["streams"].extend([
+        dict(stream, ip_src_addr="10.0.1.3", mac_src="00:10:94:00:01:03"),
+        dict(stream, tx_port="1/2", rx_ports=["1/1"], mac_src="00:10:94:00:01:04"),
+    ])
+    tcl.eval(f"stage2_protocol {runs.literal(params)} {{p1 p2}}")
+    assert tcl.eval("dict get $sent p1 -mac_address_start") == stream["mac_src"]
+    assert tcl.eval("dict exists $sent p2 -mac_address_start") == "0"
+    params["streams"].append(dict(stream, mac_src="00:10:94:00:01:05"))
+    with pytest.raises(tkinter.TclError, match=r"OSPF 1/1 10\.0\.1\.2 has conflicting"):
+        tcl.eval(f"stage2_protocol {runs.literal(params)} {{p1 p2}}")
+    del params["streams"]  # FIB uses OSPF sessions without raw streams.
+    tcl.eval(f"stage2_protocol {runs.literal(params)} {{p1 p2}}")
+    assert tcl.eval("dict exists $sent p1 -mac_address_start") == "0"
 
 
 def test_errored_filtering_and_igmpv2_validation_and_xml(monkeypatch, tmp_path):
@@ -800,6 +836,80 @@ def test_protocol_requires_all_selected_links_before_start(tmp_path, second):
             bridge, runs.Job(), "protocol", _multi_ospf_payload(), {}, tmp_path / "run.log",
         )
     bridge.eval.assert_called_once()
+
+
+def test_stop_while_switch_is_learning_does_not_start_traffic(monkeypatch, tmp_path):
+    bridge = Mock(spec=TclBridge)
+    bridge.eval.return_value = LIVE_LINKS
+    job = runs.Job()
+    sanity = {}
+
+    def stop(active, seconds):
+        assert seconds == 38
+        active.cancelled = True
+
+    monkeypatch.setattr(runs, "_wait_poll_slice", stop)
+    assert runs._run_live_execution(
+        bridge, job, "traffic", {"ports": ["1/1", "1/2"]}, sanity, tmp_path / "run.log",
+        profile={"link_settle_sec": 38},
+    ) == []
+    assert sanity["link_settle_sec"] == 38
+    bridge.eval.assert_called_once()
+
+
+def test_silent_port_retains_initial_and_last_sample(monkeypatch):
+    elapsed = 0
+
+    def advance(job, seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    bridge = Mock(spec=TclBridge)
+    bridge.eval.side_effect = [
+        json.dumps({"silent_rx_sig_frames": {"1/3": n}}) for n in (34, 34, 35, 36)
+    ]
+    monkeypatch.setattr(runs.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(runs, "_wait_poll_slice", advance)
+    sanity = {}
+    runs._sleep_duration_cancellable(runs.Job(), bridge, 4, sanity)
+    assert [(s["elapsed_s"], s["rx_sig_frames"]["1/3"]) for s in sanity["silent_samples"]] == [
+        (1, 34), (2, 34), (4, 36),
+    ]
+
+
+def test_prelearning_keeps_cold_leak_and_rejects_failed_clear(monkeypatch, tmp_path):
+    bridge = Mock(spec=TclBridge)
+    cold = [
+        {"row_type": "port", "port": "1/2", "rx_sig_frames": 34},
+        {"row_type": "stream", "tx_frames": 100},
+    ]
+    bridge.eval.side_effect = [
+        LIVE_LINKS, "{}", json.dumps(cold), RuntimeError("clear_stats failed"),
+    ]
+    monkeypatch.setattr(runs, "_sleep_duration_cancellable", lambda *args: None)
+    params = {"ports": ["1/1", "1/2"], "prelearn": True, "duration_sec": 3,
+              "expect": {"1/2": "silent"}}
+    sanity = {}
+    with pytest.raises(RuntimeError, match="clear_stats failed"):
+        runs._run_live_execution(
+            bridge, runs.Job(), "traffic", params, sanity, tmp_path / "run.log",
+        )
+    assert sanity["prelearn"]["rows"] == cold
+    assert sanity["prelearn"]["verdict"] == "FAIL"
+    assert bridge.eval.call_count == 4
+
+
+def test_saved_dbs_use_vendor_paths_despite_duplicate_names(tmp_path):
+    cwd = tmp_path / "work"
+    for name in ("one", "two"):
+        path = cwd / name / "trial.db"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(name.encode())
+    paths = ["one/trial.db", "two/trial.db", "../outside.db"]
+    result = {"sanity": {"fib_dbs": paths}}
+    runs._preserve_raw_db(cwd, tmp_path, result, tmp_path / "run.log")
+    assert [Path(p).read_bytes() for p in result["raw_dbs"]] == [b"one", b"two"]
+    assert result["raw_db"] == result["raw_dbs"][0]
 
 
 def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):

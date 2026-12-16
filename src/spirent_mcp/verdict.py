@@ -106,6 +106,11 @@ def _evaluate_threshold(params: dict[str, Any], rows: list[dict[str, Any]]) -> t
         "checked_rows": checked,
         "failures": failures,
     }
+    if metric == "learning_fps" and params.get("learning_rate", {}).get("mac_count") == 1:
+        details["scope"] = (
+            "Single-address baseline. The vendor search setting does not demonstrate "
+            "sustained learning of distinct MAC addresses."
+        )
     if missing_rows:
         details.update(reason=f"missing metric {metric!r}", missing=missing_rows)
     if failures:
@@ -345,7 +350,11 @@ def evaluate_verdict(
         return _evaluate_traffic(params, rows)
     if method == "protocol":
         return _evaluate_protocol(params, rows)
-    if method in {"rfc2544", "rfc2889"}:
+    if method == "fib":
+        from . import fib
+
+        return fib.evaluate(params, rows)
+    if method in {"rfc2544", "rfc2889", "convergence"}:
         return "OBSERVED", {"evaluated": False, "reason": "no threshold configured"}
 
     return "OBSERVED", {"evaluated": False, "reason": f"unrecognized method {method!r}"}

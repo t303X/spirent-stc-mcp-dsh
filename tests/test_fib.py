@@ -80,6 +80,7 @@ XML = """<Project>
  <Ipv4If id="7456" Address="198.51.100.2" PrefixLength="30" Gateway="198.51.100.1"/>
  <Ospfv2RouterConfig AreaId="0.0.0.0" NetworkType="P2P">
   <Relation type="UsesIf" target="7456"/>
+  <RouterLsa AdvertisingRouterId="2.2.2.2" LinkStateId="2.2.2.2" Abr="TRUE"/>
   <SummaryLsaBlock Metric="1" AdvertisingRouterId="2.2.2.2">
    <Ipv4NetworkBlock StartIpList="100.0.0.0" PrefixLength="24"
                      NetworkCount="5000" AddrIncrement="1"/>
@@ -114,6 +115,8 @@ def test_fib_checks_route_count_and_each_destination_binding(tmp_path):
         (b"0.0.1.0", b"0.0.0.1"),
         (b'target="7456"', b'target="7342"'),
         (b'AdvertisingRouterId="2', b'AdvertisingRouterId="1'),
+        (b'LinkStateId="2', b'LinkStateId="1'),
+        (b'Abr="TRUE"', b'Abr="FALSE"'),
     ):
         xml.write_bytes(original.replace(before, after))
         with pytest.raises(ValueError):

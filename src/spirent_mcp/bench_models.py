@@ -65,6 +65,19 @@ class Search(BenchmarkModel):
         return self
 
 
+class Gateway(BenchmarkModel):
+    """IPv4 next hop on one transmitting port."""
+
+    ip: IPv4Address
+    mac: MAC
+
+    @model_validator(mode="after")
+    def unicast(self) -> Gateway:
+        if not _unicast_ip(self.ip) or not _unicast_mac(self.mac):
+            raise ValueError("Gateway requires unicast IPv4 and MAC addresses")
+        return self
+
+
 class BenchmarkStream(BenchmarkModel):
     """Custom L2 Ethernet/VLAN or IPv4 header for RFC 2544 (IPv6 and L4 ports unsupported)."""
 
@@ -72,6 +85,8 @@ class BenchmarkStream(BenchmarkModel):
     dst_mac: MAC
     src_ip: IPv4Address | None = None
     dst_ip: IPv4Address | None = None
+    src_gateway: Gateway | None = Field(default=None, description="Next hop on the source port")
+    dst_gateway: Gateway | None = Field(default=None, description="Next hop on the reverse path")
     ether_type: str | None = Field(default=None, pattern=r"^[0-9A-Fa-f]{4}$")
     vlan_id: StrictInt | None = Field(default=None, ge=0, le=4094)
     vlan_pcp: StrictInt = Field(default=0, ge=0, le=7)
@@ -84,6 +99,9 @@ class BenchmarkStream(BenchmarkModel):
             raise ValueError("require a nonzero unicast src_mac and nonzero dst_mac")
         if (self.src_ip is None) != (self.dst_ip is None):
             raise ValueError("src_ip and dst_ip must be supplied together")
+        for gateway in (self.src_gateway, self.dst_gateway):
+            if gateway and (self.src_ip is None or gateway.ip in (self.src_ip, self.dst_ip)):
+                raise ValueError("A gateway requires IPv4 endpoints distinct from the next hop")
         if self.src_ip is not None and (
             not _unicast_ip(self.src_ip)
             or self.dst_ip.is_unspecified
@@ -134,7 +152,7 @@ class RFC2544(BenchmarkPorts):
         default=None,
         description=(
             "Explicit L2 Ethernet/VLAN or IPv4 (src_ip/dst_ip) stream only; IPv6 and L4 ports "
-            "are unsupported. Bidirectional reverses the addresses."
+            "are unsupported. For routed traffic supply each transmitting port's gateway."
         ),
     )
     learning: Literal["none", "l2", "l3"] = "none"
@@ -142,6 +160,11 @@ class RFC2544(BenchmarkPorts):
     @model_validator(mode="after")
     def validate_method(self) -> RFC2544:
         self.validate_ports(self.ports)
+        if self.stream and (self.stream.src_gateway or self.stream.dst_gateway):
+            if not self.stream.src_gateway or (
+                (self.direction == "bidirectional") != bool(self.stream.dst_gateway)
+            ):
+                raise ValueError("Supply a gateway for each transmitting port only")
         if self.direction == "bidirectional" and self.stream is not None:
             if not _unicast_mac(self.stream.dst_mac):
                 raise ValueError("bidirectional RFC 2544 stream requires a unicast dst_mac")
