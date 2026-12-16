@@ -440,6 +440,70 @@ def test_docx_handles_ipv6_ether_type_directed_bcast_b2b_and_protocol_details(tm
     assert len(doc.tables) == 4
 
 
+def test_methodology_docx_distinguishes_rate_count_and_route_search(tmp_path):
+    def case(key, **settings):
+        return report_docx.build_case_record({
+            "method": "methodology", "mode": "offline", "state": "exported",
+            "params": {"kind": "methodology", "methodology": key,
+                       "ports": ["1/3", "1/1"], "settings": settings},
+            "sanity": {"traffic_sent": False, "xml_fields_verified": True},
+        })
+
+    rate = case("DHCPRATE", DhcpSessionCount=10000, MinRequestRate=100, MaxRequestRate=1000,
+                BenchmarkStabilityIteratorStepValue=50, ExpectedSessionRate=500,
+                ConfiguredBindRateToleranceForResults=0, EnableDhcpServerEmulation=True,
+                EnableTraffic=True, TrafficDuration=30, TrafficLoad=10,
+                TrafficLoadUnit="Percent (%)")
+    scale = case("DHCPSCALE", DhcpPortRequestRate=100, MinDeviceCount=200, MaxDeviceCount=5000,
+                 BenchmarkStabilityIteratorStepValue=100, ExpectedSessionCount=3000,
+                 EnableDhcpServerEmulation=False, EnableTraffic=False)
+    bgp = case("RTRSCALEBGP", SessionsSearchMode="Fixed Minimum", MinSessions=1, MaxSessions=20,
+               ExpectedSessionsPerPort=1, RoutesSearchMode="Binary Search", MinRoutes=1000,
+               MaxRoutes=5000, RoutesBinarySearchStepValue=500, ExpectedRoutesPerPort=3000,
+               WestEnableTraffic=False, EastEnableTraffic=False)
+    path = report_docx.write_cases_docx(tmp_path / "methods.docx", [rate, scale, bgp])
+    tables = ["\n".join(row.cells[1].text for row in t.rows) for t in Document(path).tables]
+    assert all("未执行原厂测试序列" in t and "NOT_EVALUATED" in t for t in tables)
+    assert "1/3 为 DHCP 客户端，1/1 为仿真服务器" in tables[0]
+    assert "固定 10000 个会话" in tables[0] and "100–1000 二分搜索，步长 50" in tables[0]
+    assert "搜索收敛速率 ≥ 500 会话/秒" in tables[0] and "最多可比尝试速率低 0%" in tables[0]
+    assert "10 %，时长 30 秒" in tables[0]
+    assert "1/1 为流量主机" in tables[1] and "固定为 100 会话/秒" in tables[1]
+    assert "200–5000 二分搜索，步长 100" in tables[1] and "会话数 ≥ 3000" in tables[1]
+    assert "1/3 为西侧，1/1 为东侧" in tables[2] and "未启用业务流" in tables[2]
+    assert "会话数固定为 1" in tables[2] and "1000–5000 二分搜索，步长 500" in tables[2]
+    assert "会话数 ≥ 1，路由数 ≥ 3000" in tables[2] and "另行核实" in tables[2]
+
+
+def test_result_chart_distinguishes_missing_measurements_from_zero(monkeypatch):
+    labels = []
+    draw_text = report_docx.ImageDraw.ImageDraw.text
+
+    def record_text(draw, xy, text, *args, **kwargs):
+        labels.append(text)
+        return draw_text(draw, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(report_docx.ImageDraw.ImageDraw, "text", record_text)
+    report_docx.render_results_png({
+        "method": "traffic", "verdict": "NOT_EVALUATED",
+        "expect": {"1/2": "silent", "1/3": "silent", "1/4": "silent"},
+        "rows": [
+            {"row_type": "port", "port": "1/2", "tx_total_frames": 0, "rx_sig_frames": 0},
+            {"row_type": "port", "port": "1/3", "tx_total_frames": 0, "rx_sig_frames": None},
+        ],
+    })
+    assert labels.count("缺测") == 1
+    assert "静默口 1/2 RX签名=0 | 静默口 1/3 RX签名=缺测 | 静默口 1/4 RX签名=缺测" in labels
+    labels.clear()
+    report_docx.render_results_png({
+        "method": "rfc2544", "test_type": "throughput", "verdict": "NOT_EVALUATED",
+        "rows": [{"frame_size": 64, "throughput_pct": None}],
+        "missing_point": {"frame_size": 1518, "trial": 2},
+    })
+    assert "缺测" in labels
+    assert any("缺测 1518 B，第 2 次" in text for text in labels)
+
+
 def test_render_results_png_variants_and_raw_csv_db_switches(monkeypatch, tmp_path):
     import sqlite3
 
@@ -520,7 +584,7 @@ def test_render_results_png_variants_and_raw_csv_db_switches(monkeypatch, tmp_pa
         runs._inflight.clear()
     (tmp_path / "runs").mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(runs, "resolve_lab_profile", lambda lab, ports, mode="offline": (
-        {"chassis": "10.0.0.10", "ports": list(ports), "mode": "live", "break_locks": False,
+        {"chassis": "10.0.0.10", "ports": list(ports), "mode": "live",
          "port_speed_bps": dict.fromkeys(ports)},
         "10.0.0.10",
     ))

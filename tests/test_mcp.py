@@ -41,13 +41,28 @@ def test_real_stdio_surface_and_offline_guards():
 
             labs = await call("stc_labs")
             assert labs["available_modes"] == ["offline"]
-            assert labs["supports_custom_chassis_in_live"] is True
+            assert labs["supports_custom_chassis_in_live"] is False
             assert labs["labs"]["offline-demo"]["ports"] == ["1/1", "1/2", "1/3", "1/4"]
             demo = labs["labs"]["offline-demo"]
             assert demo["port_speed_bps"] == dict.fromkeys(demo["ports"])
+            eight = labs["labs"]["offline-8"]
+            assert eight["ports"] == [f"1/{i}" for i in range(1, 9)]
+            assert eight["port_speed_bps"] == dict.fromkeys(eight["ports"])
             methods = await call("stc_methods")
+            assert methods["supports_custom_chassis_in_live"] is False
             assert methods["methods"] == {name: tools[name] for name in BENCHMARK_TOOLS}
             assert methods["broadcast"]["requires_user_confirmed_plan"] is True
+            index = await call("stc_methods", methodology="*")
+            keys = [k for group in index["groups"].values() for k in group]
+            assert len(set(keys)) == len(keys) == index["total"] == 75
+            route = await call("stc_methods", methodology="#27")
+            assert "methods" not in route and "state" not in route
+            assert route["matches"]["RTRSCALEOSPFV2"]["base"] == "RTRSCALE"
+            assert route["matches"]["RTRSCALEBGP"]["base"] == "RTR_ROUTE_SCALE"
+            exact = await call("stc_methods", methodology="rtrscale")
+            assert list(exact["matches"]) == ["RTRSCALE"]
+            missing = await call("stc_methods", methodology="NO_SUCH_PACKAGE")
+            assert missing["matches"] == {}
             traffic_schema = tools["stc_traffic"]
             expect_desc = traffic_schema["$defs"]["Traffic"]["properties"]["expect"]["description"]
             assert "transmit-only" in expect_desc
@@ -121,7 +136,10 @@ def test_confirm_consumes_exact_preview_once(monkeypatch):
             await server.stc_api(request.model_copy(update={"confirmed_by_user": False}))
         runner.assert_not_called()
         assert await server.stc_api(request) == {"state": "exported"}
-        runner.assert_called_once_with("native", "offline-demo", result["parameters"], "offline")
+        runner.assert_called_once_with(
+            "native", "offline-demo", result["parameters"], "offline",
+            include_charts=True, save_raw_results=True,
+        )
         with pytest.raises(ValueError, match="already used"):
             await server.stc_api(request)
         runner.assert_called_once()

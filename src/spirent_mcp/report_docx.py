@@ -330,9 +330,9 @@ def render_topology_png(
         [box_x0, height - 46, box_x1, height - 14],
         fill=(248, 250, 252), outline=(226, 232, 240),
     )
-    legend = "实线箭头：业务/测试流向    虚线：监听/静默隔离观测    DUT 内部折线：配置预期转发路径"
+    legend = "实线箭头：业务/测试流向    虚线：监听/静默隔离观测    DUT 内部折线：配置中的收发关系"
     if len(arcs) > 6:
-        legend += f"（全网格共 {len(raw_pairs)} 条路径）"
+        legend += f"（示意图，共 {len(raw_pairs)} 个方向）"
     draw.text((box_x0 + 14, height - 38), legend, fill=(71, 85, 105), font=font_small)
 
     buf = io.BytesIO()
@@ -381,7 +381,7 @@ def _draw_result_chart_bars(
     *,
     plot_box: tuple[int, int, int, int],
     labels: list[str],
-    series: list[tuple[str, list[float], tuple[int, int, int]]],
+    series: list[tuple[str, list[float | None], tuple[int, int, int]]],
     unit: str,
     y_max_override: float | None = None,
     threshold_val: float | None = None,
@@ -424,11 +424,16 @@ def _draw_result_chart_bars(
         total_w = n_series * bar_w + (n_series - 1) * gap
         start_x = gx_center - total_w // 2
         for s_idx, (_, vals, color) in enumerate(series):
-            raw_val = _finite_float(vals[g_idx]) if g_idx < len(vals) else 0.0
-            bar_val = max(0.0, raw_val) if raw_val is not None else 0.0
+            raw_val = vals[g_idx] if g_idx < len(vals) else None
             bx0 = start_x + s_idx * (bar_w + gap)
+            if raw_val is None:
+                draw.text(
+                    (bx0 + bar_w / 2, y1 - 14 - 14 * s_idx), "缺测", anchor="mm",
+                    fill=(100, 116, 139), font=font_small,
+                )
+                continue
             bx1 = bx0 + bar_w
-            bh = int((bar_val / y_max) * (y1 - y0 - 8))
+            bh = int((max(0.0, raw_val) / y_max) * (y1 - y0 - 8))
             by0 = max(y0 + 4, y1 - bh)
             draw.rectangle([bx0, by0, bx1, y1], fill=color)
             val_txt = _fmt_metric_num(raw_val)
@@ -475,8 +480,8 @@ def _stream_chart_labels(stream_rows: list[dict[str, Any]]) -> list[str]:
     return labels
 
 
-def _safe_metric_vals(rows: list[dict[str, Any]], key: str) -> list[float]:
-    return [v if (v := _finite_float(r.get(key))) is not None else 0.0 for r in rows]
+def _safe_metric_vals(rows: list[dict[str, Any]], key: str) -> list[float | None]:
+    return [_finite_float(r.get(key)) for r in rows]
 
 
 def render_results_png(case_record: dict[str, Any]) -> bytes | None:
@@ -491,7 +496,10 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
     verdict = str(case_record.get("verdict") or "OBSERVED")
     case_name = str(case_record.get("case_name") or "TestCenter 实测结果")
     threshold = case_record.get("threshold")
-    max_loss_pct = _finite_float(case_record.get("max_loss_pct"))
+    # A group limit is not a threshold line on individual stream bars.
+    max_loss_pct = (None if case_record.get("loss_scope") == "aggregate"
+                    else _finite_float(case_record.get("max_loss_pct")))
+    max_latency_us = _finite_float(case_record.get("max_latency_us"))
     expect = case_record.get("expect") or {}
 
     protocol_rows = [r for r in rows if r.get("row_type") == "protocol"]
@@ -504,9 +512,13 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
         }
     )
     target_streams = stream_rows[:8] if is_traffic_streams else []
-    has_loss = any(_finite_float(r.get("frame_loss_pct")) is not None for r in target_streams)
+    has_loss = max_loss_pct is not None or any(
+        _finite_float(r.get("frame_loss_pct")) is not None for r in target_streams
+    )
     has_avg_lat = any(_finite_float(r.get("avg_latency_us")) is not None for r in target_streams)
-    has_max_lat = any(_finite_float(r.get("max_latency_us")) is not None for r in target_streams)
+    has_max_lat = max_latency_us is not None or any(
+        _finite_float(r.get("max_latency_us")) is not None for r in target_streams
+    )
     has_lat = has_avg_lat or has_max_lat
 
     width = 960
@@ -618,7 +630,7 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                 bot_y0 = 408
                 bot_y1 = height - 76
                 loss_vals = _safe_metric_vals(target_rows, "frame_loss_pct")
-                lat_series: list[tuple[str, list[float], tuple[int, int, int]]] = []
+                lat_series: list[tuple[str, list[float | None], tuple[int, int, int]]] = []
                 if has_avg_lat:
                     lat_series.append((
                         "平均时延 (µs)",
@@ -631,6 +643,9 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                         _safe_metric_vals(target_rows, "max_latency_us"),
                         (234, 88, 12),
                     ))
+                limit_label = (
+                    f"最大时延上限 {max_latency_us} µs" if max_latency_us is not None else None
+                )
                 if has_loss and has_lat:
                     draw.text((38, 374), "逐流丢包率对比（%）", fill=(15, 23, 42), font=font_bold)
                     _draw_result_chart_bars(
@@ -647,6 +662,7 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                     _draw_result_chart_bars(
                         draw, plot_box=(544, bot_y0, width - 38, bot_y1),
                         labels=labels, series=lat_series,
+                        threshold_val=max_latency_us, threshold_label=limit_label,
                         unit="µs", font_small=font_small, font_bold=font_bold,
                     )
                 elif has_loss:
@@ -666,6 +682,7 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                     _draw_result_chart_bars(
                         draw, plot_box=(110, bot_y0, width - 42, bot_y1),
                         labels=labels, series=lat_series,
+                        threshold_val=max_latency_us, threshold_label=limit_label,
                         unit="µs", font_small=font_small, font_bold=font_bold,
                     )
         else:
@@ -686,10 +703,13 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                 ],
                 unit="frames", font_small=font_small, font_bold=font_bold,
             )
-        silent_notes = [
-            f"静默口 {r['port']} RX签名={r.get('rx_sig_frames', 0)}"
-            for r in port_rows if expect.get(r.get("port")) == "silent"
-        ]
+        signatures = {r.get("port"): _finite_float(r.get("rx_sig_frames")) for r in port_rows}
+        silent_notes = []
+        for port, role in expect.items():
+            if role == "silent":
+                count = signatures.get(port)
+                text = _fmt_metric_num(count) if count is not None and count >= 0 else "缺测"
+                silent_notes.append(f"静默口 {port} RX签名={text}")
         stream_notes: list[str] = []
         if stream_rows:
             for lbl, r in zip(labels[:4], target_rows[:4], strict=True):
@@ -700,7 +720,7 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                     segs.append(f"均延{_fmt_metric_num(r.get('avg_latency_us'))}µs")
                 if segs:
                     stream_notes.append(f"{lbl} {'/'.join(segs)}")
-        footer_text = " | ".join([*(stream_notes or []), *(silent_notes or [])]) or footer_text
+        footer_text = " | ".join(silent_notes + stream_notes) or footer_text
 
     elif kind == "errored_frames_filtering":
         labels = [
@@ -708,8 +728,8 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
             f" ({r.get('frame_size', '?')}B)"
             for r in rows[:8]
         ]
-        tx_vals = [float(r.get("tx_frames", 0) or 0) for r in rows[:8]]
-        rx_vals = [float(r.get("rx_frames", 0) or 0) for r in rows[:8]]
+        tx_vals = _safe_metric_vals(rows[:8], "tx_frames")
+        rx_vals = _safe_metric_vals(rows[:8], "rx_frames")
         draw.text(
             (38, 72), "错帧过滤实测（发送错帧 vs 接收漏过帧，理想 RX=0）",
             fill=(15, 23, 42), font=font_bold,
@@ -720,21 +740,14 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
             series=[("TX 错帧数", tx_vals, (234, 88, 12)), ("RX 漏过帧", rx_vals, (220, 38, 38))],
             unit="frames", font_small=font_small, font_bold=font_bold,
         )
-        footer_text = "全部错帧类型均已按发送与接收计数对比展示"
 
     elif kind == "igmpv2_join_leave":
         labels = [
             f"{r.get('group_count', '?')}组@{_fmt_metric_num(r.get('load_pct'))}%"
             for r in rows[:8]
         ]
-        join_vals = [
-            float(r.get("max_join_latency_us", r.get("avg_join_latency_us", 0)) or 0)
-            for r in rows[:8]
-        ]
-        leave_vals = [
-            float(r.get("max_leave_latency_us", r.get("avg_leave_latency_us", 0)) or 0)
-            for r in rows[:8]
-        ]
+        join_vals = _safe_metric_vals(rows[:8], "max_join_latency_us")
+        leave_vals = _safe_metric_vals(rows[:8], "max_leave_latency_us")
         draw.text((38, 72), "IGMPv2 入组 / 离组最大时延 (µs)", fill=(15, 23, 42), font=font_bold)
         _draw_result_chart_bars(
             draw, plot_box=(110, 108, width - 42, height - 76),
@@ -745,8 +758,11 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
             ],
             unit="µs", font_small=font_small, font_bold=font_bold,
         )
-        total_failed = sum(int(r.get("failed_joins", 0) or 0) for r in rows)
-        footer_text = f"失败入组 total failed_joins={total_failed}"
+        failed = _safe_metric_vals(rows, "failed_joins")
+        total = "缺测" if None in failed else _fmt_metric_num(
+            sum(v for v in failed if v is not None)
+        )
+        footer_text = f"入组失败次数 {total}"
 
     else:
         metric_spec = {
@@ -778,7 +794,7 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                     labels.append(f"{fs}B")
                 else:
                     labels.append(f"#{idx + 1}")
-            vals = [float(r.get(key, 0) or 0) for r in sub_rows]
+            vals = _safe_metric_vals(sub_rows, key)
             t_val = (
                 float(threshold["value"])
                 if threshold and threshold.get("metric") == key
@@ -823,6 +839,9 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                 )
                 y_cur += 42
 
+    if point := case_record.get("missing_point"):
+        load = f" @ {_fmt_metric_num(point['load_pct'])}%" if "load_pct" in point else ""
+        footer_text = f"缺测 {point['frame_size']} B{load}，第 {point['trial']} 次 | {footer_text}"
     draw.rectangle(
         [32, height - 48, width - 32, height - 20],
         fill=(248, 250, 252), outline=(226, 232, 240),
@@ -838,6 +857,22 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
 
 
 def _infer_case_title(method: str, params: dict[str, Any]) -> tuple[str, str, str]:
+    if method == "methodology":
+        title, objective = {
+            "DHCPRATE": ("DHCP 会话建立速率", "在指定会话总数下，测定可稳定建立会话的速率。"),
+            "DHCPSCALE": ("DHCP 会话容量", "在指定请求速率下，测定可稳定建立的会话数量。"),
+            "RTRSCALEBGP": ("BGP IPv4 会话与路由规模", "验证每端口的 BGP 会话数与路由数。"),
+        }[params["methodology"]]
+        return title, objective, "高"
+    if method == "http":
+        return "有状态 HTTP 负载配置", "用客户端与服务器配置各阶段目标，待实测连接和事务。", "高"
+    if method == "fib":
+        if params.get("kind") == "ospf_fib_search":
+            return ("OSPFv2 FIB 容量搜索",
+                    "搜索可逐前缀零丢包转发的最大路由规模，并核对实际入表数。", "高")
+        return "OSPFv2 前缀转发验证", "在指定路由规模下验证通告及逐前缀可达性。", "高"
+    if method == "convergence":
+        return "OSPFv2 撤路收敛测试", "使用厂商序列在发流中撤路、采样、测量并恢复通告。", "高"
     if method in {"rfc2544", "rfc2889"}:
         tt = params.get("test_type", "")
         label = "RFC 2544" if method == "rfc2544" else "RFC 2889"
@@ -1027,7 +1062,7 @@ def _build_preconditions(
             )
         elif vlan_suffix:
             lines.append(f"{len(lines) + 1}、DUT 对接端口已完成 VLAN 透传/隔离配置{vlan_suffix}。")
-    if method == "protocol":
+    if method in {"protocol", "fib", "convergence"}:
         needs = _protocol_labels(params, _PROTOCOL_NEEDS)
         note = "、".join(needs) if needs else "对应协议对端参数"
         lines.append(f"{len(lines) + 1}、DUT 对应互联接口已配置同网段地址及 {note}{vlan_suffix}。")
@@ -1079,6 +1114,48 @@ def _build_bench_details(params: dict[str, Any]) -> str:
     return "；".join(detail)
 
 
+def _methodology_steps(params: dict[str, Any]) -> list[str]:
+    key, s = params["methodology"], params["settings"]
+    first, second = params["ports"]
+
+    def axis(label: str, name: str, step: str) -> str:
+        low, high = s[f"Min{name}"], s[f"Max{name}"]
+        mode = s.get(f"{name}SearchMode", "Binary Search")
+        if mode in {"Fixed Minimum", "Fixed Maximum"} or low == high:
+            return f"{label}固定为 {high if mode == 'Fixed Maximum' else low}"
+        return f"{label}按 {low}–{high} 二分搜索，步长 {s[step]}"
+
+    if key == "RTRSCALEBGP":
+        roles = f"{first} 为西侧，{second} 为东侧"
+        plan = [
+            axis("每端口会话数", "Sessions", "BinarySearchStepValue"),
+            axis("每端口路由数", "Routes", "RoutesBinarySearchStepValue"),
+        ]
+        sides = [("West", "西侧"), ("East", "东侧")]
+    else:
+        server = {True: "仿真服务器", False: "流量主机"}.get(
+            s.get("EnableDhcpServerEmulation"), "服务器或流量主机"
+        )
+        roles = f"{first} 为 DHCP 客户端，{second} 为{server}"
+        step = "BenchmarkStabilityIteratorStepValue"
+        if key == "DHCPRATE":
+            plan = [f"固定 {s['DhcpSessionCount']} 个会话",
+                    axis("请求速率（会话/秒）", "RequestRate", step)]
+        else:
+            plan = [f"请求速率固定为 {s['DhcpPortRequestRate']} 会话/秒",
+                    axis("会话数", "DeviceCount", step)]
+        sides = [("", "")]
+    units = {"PERCENT_LINE_RATE": "%", "Percent (%)": "%", "FRAMES_PER_SECOND": "帧/秒"}
+    loads = []
+    for side, label in sides:
+        if s.get(side + "EnableTraffic"):
+            unit = s[side + "TrafficLoadUnit"]
+            loads.append(f"{label}{s[side + 'TrafficLoad']} {units.get(unit, unit)}")
+    traffic = (f"业务流负载为{'、'.join(loads)}，时长 {s['TrafficDuration']} 秒"
+               if loads else "未启用业务流")
+    return [f"1、加载原厂 {key} 离线配置，{roles}。", f"2、{'，'.join(plan)}。", f"3、{traffic}。"]
+
+
 def _build_steps(
     method: str, params: dict[str, Any], sanity: dict[str, Any], mode: str,
 ) -> list[str]:
@@ -1098,6 +1175,40 @@ def _build_steps(
             if "src_ip" in st:
                 extra.append(f"IPv4 {st['src_ip']} -> {st['dst_ip']}（双向模式对端自动互换）")
             steps.append(f"3、绑定自定义流头部：{'；'.join(extra)}。")
+    elif method == "methodology":
+        steps = _methodology_steps(params)
+    elif method == "http":
+        units = {"cps": "连接/秒", "concurrent": "并发连接", "tps": "事务/秒"}
+        for profile in params["profiles"]:
+            client, server = profile["client"], profile["server"]
+            phases = "、".join(
+                f"{p['target']} {units[profile['metric']]}（爬坡 {p['ramp_sec']} 秒，"
+                f"持续 {p['steady_sec']} 秒）" for p in profile["phases"]
+            )
+            steps.append(
+                f"{len(steps) + 1}、HTTP/1.1 {client['ip_addr']} → {server['ip_addr']}"
+                f":{profile['server_port']}，响应体 {profile['response_bytes']} B，"
+                f"连接上限 {profile['max_open_connections']}，目标为 {phases}。"
+            )
+    elif method in {"convergence", "fib"}:
+        for sess in params["sessions"]:
+            steps.append(f"{len(steps) + 1}、{_format_session_summary(sess)}。")
+        scope = (f"从 {params['prefix_start']}/{params['prefix_length']} 开始通告 "
+                 f"{params['route_count']} 个 Summary LSA 前缀，帧长 {params['frame_size']} B")
+        if method == "fib":
+            detail = f"总速率 {params['rate_pps']} pps，度量值 {params['metric']}，依次覆盖各前缀"
+            if params.get("kind") == "ospf_fib_search":
+                scope = (f"从 {params['prefix_start']}/{params['prefix_length']} 起，"
+                         f"按 {params['min_routes']}–{params['route_count']} 条二分搜索，"
+                         "精度 1 条。同步调整通告数量和目的地址数量，"
+                         f"帧长 {params['frame_size']} B")
+                detail += (f"。每档等待 OSPF 邻接就绪，再等 {params['settle_s']} 秒，"
+                           f"配置发流 {params['duration_s']} 秒并保留逐流统计")
+        else:
+            detail = (f"负载 {params['load_pct']}%，"
+                      f"收敛等待上限 {params['max_convergence_sec']} 秒，"
+                      "按厂商序列发流、撤路、采样、测量及重新通告")
+        steps.append(f"{len(steps) + 1}、{scope}，{detail}。")
     elif method in {"traffic", "protocol"}:
         sessions = params.get("sessions") or ([params] if "protocol" in params else [])
         for sess in sessions:
@@ -1182,6 +1293,32 @@ def _build_steps(
 
 
 def _build_expected(method: str, params: dict[str, Any]) -> str:
+    if method == "methodology":
+        key, s = params["methodology"], params["settings"]
+        if key == "DHCPRATE":
+            expected = f"搜索收敛速率 ≥ {s['ExpectedSessionRate']} 会话/秒。"
+            if (tol := s.get("ConfiguredBindRateToleranceForResults")) is not None:
+                expected += f"每轮实测绑定速率最多可比尝试速率低 {tol:g}%。"
+            return expected
+        if key == "DHCPSCALE":
+            return f"稳定建立的 DHCP 会话数 ≥ {s['ExpectedSessionCount']}。"
+        expected = (f"每端口 BGP 会话数 ≥ {s['ExpectedSessionsPerPort']}，"
+                    f"路由数 ≥ {s['ExpectedRoutesPerPort']}。")
+        return expected + "需另行核实 DUT 的 FIB 实际入表和转发。"
+    if method == "http":
+        return ("各组使用独立端点。负载目标不代表成功量或最大并发。"
+                "需分别实测成功连接速率、同时连接数或事务速率，不能据此判定 RFC 3511 达标。")
+    if method == "fib":
+        if params.get("kind") == "ospf_fib_search":
+            return (f"每档独立流数须等于前缀数，每流发送大于零，{params['ports'][1]} "
+                    "逐流收发相等且无重复。需核实 DUT 的 FIB 入表数并排除聚合或默认路由。"
+                    f"若上限全部通过，仅说明至少能转发 {params['route_count']} 条前缀。")
+        return ("需核对实际学习、硬件安装和逐前缀转发结果。"
+                "单档通告数不能证明设备的最大 FIB 容量。")
+    if method == "convergence":
+        paths = ("有备用出口，需确认主备选路与实际切换。" if len(params["ports"]) == 3
+                 else "双口没有备用出口，不验证主备切换。")
+        return paths + "需核对邻接和撤路事件，收敛时间以厂商实测报告为准。"
     lines: list[str] = []
     if threshold := params.get("threshold"):
         op = "≥" if threshold["comparison"] == "at_least" else "≤"
@@ -1193,7 +1330,11 @@ def _build_expected(method: str, params: dict[str, Any]) -> str:
         ]
         lines.append("逐口收包预期：" + "；".join(items) + "。")
     if params.get("max_loss_pct") is not None:
-        lines.append(f"最大允许丢包率：frame_loss_pct ≤ {params['max_loss_pct']}%。")
+        label = ("总体丢包率（总丢帧数 / 总应收帧数）" if params.get("loss_scope") == "aggregate"
+                 else "逐流、逐应收口丢包率")
+        lines.append(f"{label} ≤ {params['max_loss_pct']}%。")
+    if params.get("max_latency_us") is not None:
+        lines.append(f"每条应收流的最大时延 ≤ {params['max_latency_us']} µs。")
     if method == "protocol" and params.get("require_protocol_up") is not False:
         proto_checks = _protocol_labels(params, _PROTOCOL_CHECKS)
         check_txt = "；".join(proto_checks) or "协议会话达 UP/FULL/Bound"
@@ -1236,9 +1377,18 @@ def _build_actual(result: dict[str, Any]) -> str:
     if sanity.get("unverified_args"):
         lines.append(f"仅验证命令完成（未逐字段核对 XML）的参数：{sanity['unverified_args']}")
     if sanity.get("thresholds_in_xml") is False:
-        lines.append("注：threshold / max_loss_pct 保存在运行参数与回执中，不包含于原厂 XML 内。")
+        if (result.get("params") or {}).get("max_latency_us") is not None:
+            lines.append("固定流判定门槛保存在运行参数与回执中，原厂 XML 不包含这些门槛。")
+        else:
+            lines.append(
+                "注：threshold / max_loss_pct 保存在运行参数与回执中，不包含于原厂 XML 内。"
+            )
     if mode == "offline":
         lines.append("发流状态：离线仅导出并核对配置，traffic_sent=false（尚未连接真机测量）。")
+        if result.get("method") == "methodology":
+            lines.append("未执行原厂测试序列，未测得会话建立速率或容量，未判定是否达标。")
+        if (result.get("params") or {}).get("kind") == "ospf_fib_search":
+            lines.append("序列未启动，未测得 FIB 容量。")
     else:
         rows = result.get("rows") or []
         lines.append(f"实测数据条数：{len(rows)} 行；明细：{_summarize_rows(rows)}")
@@ -1307,7 +1457,7 @@ def _build_result_table_data(rec: dict[str, Any]) -> tuple[list[str], list[list[
 
     if method == "traffic" or stream_rows or port_rows:
         if stream_rows:
-            show_max_lat = any(
+            show_max_lat = rec.get("max_latency_us") is not None or any(
                 _finite_float(r.get("max_latency_us")) is not None for r in stream_rows[:10]
             )
             headers = ["流名称", "路径", "TX 帧", "RX 帧", "丢包%", "均延(µs)"]
@@ -1324,7 +1474,11 @@ def _build_result_table_data(rec: dict[str, Any]) -> tuple[list[str], list[list[
                     _fmt_metric_num(r.get("avg_latency_us")),
                 ]
                 if show_max_lat:
-                    row_vals.append(_fmt_metric_num(r.get("max_latency_us")))
+                    maximum = _finite_float(r.get("max_latency_us"))
+                    if rec.get("max_latency_us") is not None and r.get("rx_ports"):
+                        row_vals.append(str(maximum) if maximum is not None else "缺测")
+                    else:
+                        row_vals.append(_fmt_metric_num(maximum))
                 body.append(row_vals)
             return headers, body
         headers = ["端口", "TX 总帧", "RX 签名帧", "RX 总帧"]
@@ -1491,11 +1645,14 @@ def build_case_record(
         "expected": _build_expected(method, params),
         "actual": _build_actual(result),
         "verdict": result.get("verdict", "NOT_EVALUATED"),
+        "missing_point": (result.get("verdict_details") or {}).get("missing_point"),
         "method": method,
         "test_type": params.get("test_type"),
         "kind": params.get("kind"),
         "threshold": params.get("threshold"),
         "max_loss_pct": params.get("max_loss_pct"),
+        "max_latency_us": params.get("max_latency_us"),
+        "loss_scope": params.get("loss_scope"),
         "expect": params.get("expect"),
         "rows": list(result.get("rows") or []),
     }
@@ -1577,13 +1734,20 @@ def write_cases_docx(
                     f"{p['port']}: {'/'.join(p['roles'])}"
                     for p in rec["wiring"].get("ports", [])
                 )
-                paths_desc = (
-                    "、".join(rec["traffic_paths"]) if rec["traffic_paths"] else "无定向流路径"
-                )
+                paths = rec["traffic_paths"]
+                ports = [p["port"] for p in rec["wiring"].get("ports", [])]
+                if len(paths) > 12 and set(paths) == {
+                    f"{a} -> {b}" for a in ports for b in ports if a != b
+                }:
+                    paths_desc = f"{len(ports)} 口全网格，每口对其余各口，共 {len(paths)} 个方向"
+                else:
+                    paths_desc = "、".join(paths) or "无定向流路径"
+                errored = rec.get("kind") == "errored_frames_filtering"
+                label = "错帧观察方向" if errored else "预期流向"
                 summary_p = value_cell.add_paragraph()
                 summary_p.paragraph_format.space_before = Pt(2)
                 summary_p.paragraph_format.space_after = Pt(2)
-                r = summary_p.add_run(f"端口角色：{port_desc}\n预期流向：{paths_desc}")
+                r = summary_p.add_run(f"端口角色：{port_desc}\n{label}：{paths_desc}")
                 r.font.size = Pt(9.5)
                 r.font.name = "微软雅黑"
             else:

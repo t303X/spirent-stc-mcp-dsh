@@ -1,15 +1,11 @@
-"""Collect stage-5 verification sessions from the isolated DSH home.
-
-Reads the session JSONL written by ``scripts/verify/start.py`` and writes
-``output/verify/evidence.json``. Prompts come from
-``tests/data/stage5-prompts.json``; the source Markdown remains in the
-gitignored ``output/handoff-docs/``.
-"""
+"""Collect stage-5 sessions from one isolated DSH host into its evidence.json."""
 
 import argparse
 import json
+import os
 import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -21,16 +17,14 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import session_evidence as base  # noqa: E402
 
-RUN_DIR = ROOT / "output" / "verify"
+VERIFY = ROOT / "output" / "verify"
 PROMPTS = ROOT / "tests" / "data" / "stage5-prompts.json"
-WORKSPACE = RUN_DIR / "GPT_TEST"
-SESSIONS_ROOT = RUN_DIR / "dsh-home" / "sessions"
 REVISION = re.compile(r'"STC_SERVICE_REVISION"\s*:\s*"([^"]+)"')
 
 
-def service_revision() -> str | None:
+def service_revision(run: Path) -> str | None:
     """Configured service revision of this run, taken from its generated patch."""
-    patch = RUN_DIR / "web.yml"
+    patch = run / "web.yml"
     if not patch.exists():
         return None
     match = REVISION.search(patch.read_text(encoding="utf-8", errors="replace"))
@@ -53,16 +47,22 @@ def case_prompts() -> dict[str, list[str]]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--since", type=datetime.fromisoformat)
-    parser.add_argument("--output", type=Path, default=RUN_DIR / "evidence.json")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    batch = os.getenv("STC_VERIFY_BATCH") or (VERIFY / "current.txt").read_text().strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", batch):
+        raise SystemExit("Invalid STC_VERIFY_BATCH")
+    run = VERIFY / "batches" / batch
+    workspace = run / "GPT_TEST"
+    sessions = run / "dsh-home" / "sessions"
     if args.since is None:
-        args.since = datetime.fromisoformat((RUN_DIR / "start.txt").read_text().strip())
+        args.since = datetime.fromisoformat((run / "start.txt").read_text().strip())
 
     cases = case_prompts()
     session_evidence = {number: [] for number in cases}
     unread = []
-    if SESSIONS_ROOT.exists():
-        for path in sorted(SESSIONS_ROOT.glob("*/session-*/session.v4.jsonl.zstd")):
+    if sessions.exists():
+        for path in sorted(sessions.glob("*/session-*/session.v4.jsonl.zstd")):
             if path.stat().st_mtime < args.since.timestamp():
                 continue
             try:
@@ -80,7 +80,7 @@ def main() -> None:
                 })
                 continue
             cwd = Path(metadata.get("cwd", "")).resolve()
-            if created < args.since or cwd != WORKSPACE.resolve():
+            if created < args.since or cwd != workspace.resolve():
                 continue
             user_messages = {
                 text for row in rows if (text := base.user_text(row)) is not None
@@ -93,27 +93,35 @@ def main() -> None:
                         "preset": base.preset_evidence(rows),
                         "turns": base.collect(rows, prompts),
                     })
-    revision = service_revision()
+    revision = service_revision(run)
     data = {
-        "workspace": WORKSPACE.as_posix(),
+        "workspace": workspace.as_posix(),
         "since": args.since.isoformat(),
         "service_revision": revision,
         "service_revision_source": (
-            "output/verify/web.yml (本机配置值，非服务自报)"
+            f"{run.relative_to(ROOT).as_posix()}/web.yml (configured, not reported)"
             if revision
             else None
         ),
         "temporarily_unread": unread,
         "cases": session_evidence,
     }
-    out = args.output
+    out = args.output or run / "evidence.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=out.parent, delete=False) as stream:
         tmp = Path(stream.name)
         json.dump(data, stream, indent=2, ensure_ascii=False)
         stream.write("\n")
     try:
-        tmp.replace(out)
+        # Windows can hold the destination open while a reviewer reads the last snapshot.
+        for attempt in range(6):
+            try:
+                tmp.replace(out)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.1)
     finally:
         tmp.unlink(missing_ok=True)
     matched = sum(bool(value) for value in session_evidence.values())

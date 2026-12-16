@@ -37,7 +37,7 @@ proc stage2_json_arr {items} {
     return "\[[join $items ,]\]"
 }
 
-proc stage2_open {chassis locations {mode offline} {break_locks 0}} {
+proc stage2_open {chassis locations {mode offline}} {
     package require -exact SpirentTestCenter 5.18
     set session [stc::perform CSGetBllInfo]
     if {![dict get $session -Connected] || ![string match {*127.0.0.1:*} [dict get $session -Description]]} {
@@ -48,18 +48,16 @@ proc stage2_open {chassis locations {mode offline} {break_locks 0}} {
         set result [stage2_checked [sth::connect -offline 1 -device $chassis -port_list $locations]]
         if {![keylget result offline]} {error "TestCenter did not confirm offline mode"}
     } elseif {$mode eq "live"} {
-        set opts [list -device $chassis -port_list $locations]
-        if {$break_locks} {lappend opts -break_locks 1}
+        # Check again just before reservation. A failed probe owns nothing to release.
+        stage2_probe_chassis $chassis $locations
         if {[catch {
-            set result [stage2_checked [sth::connect {*}$opts]]
+            set result [stage2_checked [sth::connect -device $chassis -port_list $locations]]
             if {[keylget result offline]} {error "TestCenter stayed in offline mode for live request"}
             puts "CONNECT $result"
             set handles {}
             foreach port $locations {lappend handles [keylget result port_handle.$chassis.$port]}
         } openErr openOpts]} {
-            set cspList {}
-            foreach port $locations {lappend cspList "$chassis/$port"}
-            catch {stc::perform ReleasePort -Location $cspList}
+            # An incomplete open cannot establish which requested ports we own.
             catch {stc::disconnect $chassis}
             return -options $openOpts $openErr
         }
@@ -154,120 +152,107 @@ proc stage2_live_attach_and_status {ports locations} {
     return [stage2_json_arr $rows]
 }
 
-proc stage2_live_stop {} {
+# Read one required handle or state without abandoning stop attempts on other ports.
+proc stage2_stop_read {object attr} {
+    upvar 1 errors errors
+    if {$object eq ""} {return ""}
+    if {[catch {stc::get $object $attr} value] || [llength $value] != 1} {
+        lappend errors [stage2_json_str "Cannot read $object $attr: $value"]
+        return ""
+    }
+    return $value
+}
+
+proc stage2_live_stop {ports locations} {
     set errors {}
-    set seq {}
-    catch {set seq [stc::get system1 -children-Sequencer]}
-    set seqState "IDLE"
-    if {[llength $seq] == 1} {
-        catch {set seqState [stc::get $seq -State]}
-        if {$seqState in {RUNNING WAIT}} {
-            if {[catch {stc::perform SequencerStop} err]} {
-                lappend errors [stage2_json_str "SequencerStop: $err"]
-            }
+    set seq [stage2_stop_read system1 -children-Sequencer]
+    set seqState [stage2_stop_read $seq -State]
+    if {$seq ne "" && $seqState ne "IDLE"} {
+        if {[catch {stc::perform SequencerStop} err]} {
+            lappend errors [stage2_json_str "SequencerStop: $err"]
         }
     }
-    set ports {}
-    set project ""
-    catch {set project [stc::get system1 -children-Project]}
-    if {$project ne ""} {
-        catch {set ports [stc::get $project -children-Port]}
+    if {![llength $ports] || "" in $ports || [llength $ports] != [llength $locations]
+        || [llength [lsort -unique $ports]] != [llength $ports]} {
+        lappend errors [stage2_json_str "Missing handles for selected ports: $locations"]
     }
-    set runningGens {}
-    set runningAnas {}
-    foreach p $ports {
-        set gen ""
-        catch {set gen [stc::get $p -children-Generator]}
-        if {$gen ne ""} {
-            set gstate ""
-            catch {set gstate [stc::get $gen -State]}
-            if {$gstate ne "" && $gstate ne "STOPPED"} {lappend runningGens $gen}
-        }
-        set ana ""
-        catch {set ana [stc::get $p -children-Analyzer]}
-        if {$ana ne ""} {
-            set astate ""
-            catch {set astate [stc::get $ana -State]}
-            if {$astate ne "" && $astate ne "STOPPED"} {lappend runningAnas $ana}
-        }
-    }
-    if {[llength $runningGens]} {
-        if {[catch {stc::perform GeneratorStop -GeneratorList $runningGens} err]} {
-            lappend errors [stage2_json_str "GeneratorStop: $err"]
-        }
-    }
-    if {[llength $runningAnas]} {
-        if {[catch {stc::perform AnalyzerStop -AnalyzerList $runningAnas} err]} {
-            lappend errors [stage2_json_str "AnalyzerStop: $err"]
-        }
-    }
-    foreach cls {BgpRouterConfig Ospfv2RouterConfig Dhcpv4BlockConfig} {
-        set objs {}
-        catch {set objs [dict get [stc::perform GetObjectsCommand -ClassName $cls -RootList $project] -ObjectList]}
-        if {[llength $objs]} {
-            switch -- $cls {
-                BgpRouterConfig {catch {sth::emulation_bgp_control -mode stop -handle all}}
-                Ospfv2RouterConfig {catch {sth::emulation_ospf_control -mode stop -handle all}}
-                Dhcpv4BlockConfig {catch {sth::emulation_dhcp_control -action abort -port_handle all}}
-            }
-        }
-    }
-    # Observe states up to 2s after issuing stop commands.
-    for {set attempt 0} {$attempt < 10} {incr attempt} {
-        if {[llength $seq] == 1} {catch {set seqState [stc::get $seq -State]}}
-        set allStopped [expr {$seqState ni {RUNNING WAIT}}]
+    foreach kind {Generator Analyzer} {
+        set running {}
         foreach p $ports {
-            set gen [stc::get $p -children-Generator]
-            if {$gen ne ""} {
-                set gs ""
-                catch {set gs [stc::get $gen -State]}
-                if {$gs ne "STOPPED"} {set allStopped 0}
+            set h [stage2_stop_read $p -children-$kind]
+            set handles($p,$kind) $h
+            if {$h ne "" && [stage2_stop_read $h -State] ne "STOPPED"} {
+                lappend running $h
             }
         }
-        if {$allStopped} {break}
+        if {[llength $running]} {
+            set cmd "${kind}Stop"
+            if {[catch {stc::perform $cmd -${kind}List $running} err]} {
+                lappend errors [stage2_json_str "$cmd: $err"]
+            }
+        }
+    }
+    set project [stage2_stop_read system1 -children-Project]
+    foreach cls {BgpRouterConfig Ospfv2RouterConfig Dhcpv4BlockConfig} {
+        if {[catch {
+            set objs [dict get [stc::perform GetObjectsCommand -ClassName $cls -RootList $project] -ObjectList]
+            if {[llength $objs]} {
+                switch -- $cls {
+                    BgpRouterConfig {stage2_checked [sth::emulation_bgp_control -mode stop -handle all]}
+                    Ospfv2RouterConfig {stage2_checked [sth::emulation_ospf_control -mode stop -handle all]}
+                    Dhcpv4BlockConfig {stage2_checked [sth::emulation_dhcp_control -action abort -port_handle all]}
+                }
+            }
+        } err]} {
+            lappend errors [stage2_json_str "$cls stop: $err"]
+        }
+    }
+    # Use the same observations for the boolean and the returned per-port states.
+    for {set attempt 0} {$attempt < 10} {incr attempt} {
+        set seqState [stage2_stop_read $seq -State]
+        set allStopped [expr {$seqState eq "IDLE"}]
+        foreach kind {Generator Analyzer} {
+            set states($kind) {}
+            foreach p $ports loc $locations {
+                if {$p eq ""} {continue}
+                set state [stage2_stop_read $handles($p,$kind) -State]
+                if {$state ne "STOPPED"} {set allStopped 0}
+                lappend states($kind) $loc [stage2_json_str $state]
+            }
+        }
+        if {$allStopped || [llength $errors]} {break}
         after 200
     }
-    set genItems {}
-    set anaItems {}
-    foreach p $ports {
-        set loc $p
-        catch {set loc [join [lrange [split [stc::get $p -Location] /] end-1 end] /]}
-        set gen [stc::get $p -children-Generator]
-        if {$gen ne ""} {
-            set gs ""
-            catch {set gs [stc::get $gen -State]}
-            lappend genItems $loc [stage2_json_str $gs]
-        }
-        set ana [stc::get $p -children-Analyzer]
-        if {$ana ne ""} {
-            set as ""
-            catch {set as [stc::get $ana -State]}
-            lappend anaItems $loc [stage2_json_str $as]
-        }
-    }
     return [stage2_json_obj [list \
-        stopped_observed [stage2_json_bool $allStopped] \
+        stopped_observed [stage2_json_bool [expr {$allStopped && ![llength $errors]}]] \
         sequencer_state [stage2_json_str $seqState] \
-        generator_states [stage2_json_obj $genItems] \
-        analyzer_states [stage2_json_obj $anaItems] \
+        generator_states [stage2_json_obj $states(Generator)] \
+        analyzer_states [stage2_json_obj $states(Analyzer)] \
         errors [stage2_json_arr $errors] \
     ]]
 }
 
+proc stage2_release_locations {chassis locations} {
+    set cspList {}
+    foreach loc $locations {lappend cspList "$chassis/$loc"}
+    set receipt [stc::perform ReleasePort -Location $cspList]
+    if {![dict exists $receipt -State] || [dict get $receipt -State] ne "COMPLETED"} {
+        error "ReleasePort did not complete: $receipt"
+    }
+}
+
 proc stage2_live_release {chassis locations ports} {
     set errors {}
-    set released 1
-    if {[catch {set res [sth::cleanup_session -port_list $ports -clean_dbfile 0]} err]} {
-        set released 0
-        lappend errors [stage2_json_str "cleanup_session: $err"]
-    } elseif {![keylget res status]} {
-        set released 0
-        lappend errors [stage2_json_str "cleanup_session: $res"]
+    set released 0
+    if {[llength $ports]} {
+        if {[catch {stage2_checked [sth::cleanup_session -port_list $ports -clean_dbfile 0]} err]} {
+            lappend errors [stage2_json_str "cleanup_session: $err"]
+        } else {
+            set released 1
+        }
     }
     if {!$released} {
-        set cspList {}
-        foreach loc $locations {lappend cspList "$chassis/$loc"}
-        if {[catch {stc::perform ReleasePort -Location $cspList} err]} {
+        if {[catch {stage2_release_locations $chassis $locations} err]} {
             lappend errors [stage2_json_str "ReleasePort: $err"]
         } else {
             set released 1
@@ -347,32 +332,18 @@ proc stage2_sqlite_query {dbFile query colMap} {
     return $rows
 }
 
-proc stage2_emergency_release {chassis locations {revoke_owner 1}} {
+proc stage2_emergency_release {chassis locations} {
     package require -exact SpirentTestCenter 5.18
-    set cspList {}
-    foreach loc $locations {lappend cspList "$chassis/$loc"}
-    set released 1
+    set released 0
     set errors {}
     if {[catch {stc::connect $chassis} err]} {
-        set released 0
         lappend errors [stage2_json_str "connect: $err"]
     } else {
-        # ReleasePortCommand has no -RevokeOwner attribute; if a dead session still holds
-        # ownership and revoke_owner is enabled, take ownership via ReservePort -RevokeOwner TRUE
-        # and immediately release.
-        if {[catch {stc::perform ReleasePort -Location $cspList} err]} {
-            if {$revoke_owner} {
-                if {[catch {
-                    stc::perform ReservePort -Location $cspList -RevokeOwner TRUE
-                    stc::perform ReleasePort -Location $cspList
-                } revErr]} {
-                    set released 0
-                    lappend errors [stage2_json_str "ReleasePort: $err; ReservePort+ReleasePort: $revErr"]
-                }
-            } else {
-                set released 0
-                lappend errors [stage2_json_str "ReleasePort: $err"]
-            }
+        # A new session cannot prove ownership. Never reserve a port to release it.
+        if {[catch {stage2_release_locations $chassis $locations} err]} {
+            lappend errors [stage2_json_str "ReleasePort: $err"]
+        } else {
+            set released 1
         }
         catch {stc::disconnect $chassis}
     }
@@ -382,7 +353,8 @@ proc stage2_emergency_release {chassis locations {revoke_owner 1}} {
     ]]
 }
 
-proc stage2_probe_chassis {chassis} {
+proc stage2_probe_chassis {chassis {required {}}} {
+    set available {}
     package require -exact SpirentTestCenter 5.18
     stc::perform ChassisConnect -Hostname $chassis -TimeoutInSec 15
     set chassisInfo {}
@@ -390,7 +362,9 @@ proc stage2_probe_chassis {chassis} {
     set ports {}
     try {
         set pcm [lindex [stc::get system1 -children-PhysicalChassisManager] 0]
-        foreach ch [stc::get $pcm -children-PhysicalChassis] {
+        set chassisList [stc::get $pcm -children-PhysicalChassis]
+        if {[llength $chassisList] != 1} {error "Expected one chassis for $chassis"}
+        foreach ch $chassisList {
             set chHost ""; set chModel ""; set chSerial ""; set chFw ""; set chSlots ""; set chStatus ""
             catch {set chHost [stc::get $ch -Hostname]}
             catch {set chModel [stc::get $ch -Model]}
@@ -437,7 +411,14 @@ proc stage2_probe_chassis {chassis} {
                         catch {set pPeerPt [stc::get $pp -PeerPortId]}
                         catch {set pPeerAlive [stc::get $pp -PeerIsAlive]}
                         set portId "$mIdx/$pIdx"
+                        set free [expr {$pgStatus eq "MODULE_STATUS_UP" &&
+                            $pgOwnState eq "OWNERSHIP_STATE_AVAILABLE" &&
+                            [string is false -strict $pgResBy] &&
+                            [string is false -strict $pPeerAlive]}]
+                        if {$free} {lappend available $portId}
+                        if {[llength $required]} {continue}
                         lappend ports [stage2_json_obj [list \
+                            available_for_live [stage2_json_bool $free] \
                             port [stage2_json_str $portId] \
                             slot [stage2_json_str $mIdx] \
                             location [stage2_json_str $loc] \
@@ -456,6 +437,9 @@ proc stage2_probe_chassis {chassis} {
         }
     } finally {
         catch {stc::perform ChassisDisconnect -Hostname $chassis}
+    }
+    foreach port $required {
+        if {$port ni $available} {error "Port $port is unavailable or its status is unknown"}
     }
     return [stage2_json_obj [list \
         chassis [stage2_json_arr $chassisInfo] \

@@ -265,11 +265,26 @@ class _TrafficObservation(BaseModel):
         default=None, strict=True, ge=0, le=100,
         description="Maximum frame loss percentage at expected receivers in a live test.",
     )
+    max_latency_us: float | None = Field(
+        default=None, strict=True, ge=0,
+        description=(
+            "Upper limit in microseconds on each receiving stream's measured maximum latency. "
+            "Applies independently of loss_scope."
+        ),
+    )
+    loss_scope: Literal["per_stream", "aggregate"] | None = Field(
+        default=None,
+        description="Apply max_loss_pct per stream and receiver (default) or to all frames.",
+    )
 
     @model_validator(mode="after")
-    def validate_loss_threshold(self):
-        if self.max_loss_pct is not None and not any(stream.rx_ports for stream in self.streams):
-            raise ValueError("max_loss_pct requires at least one expected receiving port")
+    def validate_stream_thresholds(self):
+        if self.loss_scope is not None and self.max_loss_pct is None:
+            raise ValueError("loss_scope requires max_loss_pct")
+        if not any(stream.rx_ports for stream in self.streams):
+            for field in ("max_loss_pct", "max_latency_us"):
+                if getattr(self, field) is not None:
+                    raise ValueError(f"{field} requires at least one expected receiving port")
         return self
 
 

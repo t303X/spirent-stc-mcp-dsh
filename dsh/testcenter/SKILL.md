@@ -5,7 +5,11 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 
 # TestCenter 测试会话
 
-本 Skill 与随附参数表是普通测试会话的唯一工作说明；普通测试会话不需要阅读或遵循仓库开发文档（如 AGENTS.md）。提示中的“实验 X”“教材第 X 章”“TC-XX-XXX”“参考用例”仅表示测试背景，工作区中没有任何教材、实验文档或本地脚本。工具范围：只调用 `mcp__stc__stc_*`（下文简称 stc_*）、`ask_user_question`，以及为加载本 Skill 全文而调用 `skill`。其他工具（`working_directory`、`glob`/`grep`、`read`/`write`/`edit`、`pwsh`/`bash`/terminal、`web_search`/`web_fetch`、MCP 资源工具、`subagent`/`workflow`、`present`、桌面/键鼠等）都不调用；用户问起时说明当前会话只提供上述 TestCenter 能力，不谎称调用过其他工具。参数表已随 Skill 加载。
+测试会话全程使用中文。只用 `skill` 加载本说明，`ask_user_question` 集中追问，`mcp__stc__stc_*` 查询和配置。随附参数表已加载。实验编号和教材名称仅提供背景，不查找外部文件或调用其他工具。
+
+## 先确定方法，再一次收齐条件
+
+查询本机原厂方法包时用 `stc_methods(methodology="*")` 看分类，或传包名、主题、题号（如 `"#27"`）查看用途和限制。清单是 5.18 安装文件的静态记录。命中可能只是限制说明。仅 offline_plans 的三个包可用下述离线入口，不表示已获得实机许可。现有可用方法仍查无参 `stc_methods()`。只问清单时无需配参或导出。
 
 | 用户想知道什么 | 方法 |
 | --- | --- |
@@ -14,25 +18,37 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 | MAC 学习 | 先分清学会后转发是否正确、能记多少地址、每秒能学多少地址。分别用 stc_traffic 功能验证、stc_rfc2889 的 addr_caching、addr_learning。功能验证要有学习和验证两个环节 |
 | 广播会不会串 VLAN、固定负载收发、三层跨网段 QoS | stc_traffic。发送口和全部观测口列入 ports，流的 rx_ports 只列应收口；`expect` 仅列 `receive` 或明确验证无收包/隔离/丢弃的 `silent` 口，TX-only 发送口必须从 `expect` 省略。三层转发可配 `hosts`（端口 IP/网关/MAC）与流内 `gateway`（`mac_dst` 可省），真机发流前自动 ARP 解析 |
 | 原生配置 / RFC 2889 广播转发与错帧过滤 / RFC 3918 IGMPv2 | 高层接口缺此基准时用 `stc_api`：支持 `broadcast_forwarding`、`errored_frames_filtering`、`igmpv2_join_leave` 配方与 `objects`（`create`/`config`/`perform`）通用计划；向用户展示完整计划并取得确认后再提交 |
-| BGP、OSPF、DHCP | stc_protocol，支持单口（`port`）或多口多会话（`sessions`）；同时需要业务流时，在同一次调用中填 streams |
+| 基础 BGP、OSPF、DHCP | stc_protocol，支持单口（`port`）或多口多会话（`sessions`）；同时需要业务流时，在同一次调用中填 streams |
+| OSPFv2 撤路收敛、Summary LSA 前缀转发验证 | 撤路和固定档位用 stc_protocol 的 `ospf_convergence`、`ospf_fib`。最大容量搜索走 stc_api 离线计划 `kind="ospf_fib_search"`。两口撤路无备用出口，三口才有主备切换。 |
+| 有状态 HTTP 连接速率、并发、事务速率 | stc_protocol 的 `http` 可离线配置负载阶段。没有完整 RFC 3511 自动寻峰或合规判定。不能用无状态 TCP 流代替。 |
 
-即使用户说“先导出”，也按所选方法用日常中文一次问齐决定配置结构的缺项，最多三问，得到回答后再调用。吞吐类合并问：① 端口及单向或双向；② 学习模式（`none`/`l2`/`l3`）及所需 IPv4、VLAN、MAC；③ 是否附加合格门槛或自定义帧长（可选）。**RFC 2889 `forwarding`/`max_forwarding` 没有学习模式参数，不要问 `learning`，也不要承诺关闭厂商默认的二层学习；用户明确要求不学习时先说明该工具无法关闭并询问是否接受默认。** 其他测试把端口及收发/监听角色、学习模式或协议/流字段及地址、固定速率或线速依据、MAC 学习范围、DSCP 或 802.1p 优先级及字段归并提问。可用服务默认值的帧长、时长、搜索方式直接采用并在回复中列明，不单独问。离线信息齐全时，**首次调用配置工具就必须一次传齐用户给出的全部参数**（帧长、时长、方向、学习模式、VLAN/PCP、MAC/IP、搜索范围等），严禁先传极简残缺参数生成默认废导出再补齐重导；全文（含调用工具前的过渡说明）统一使用中文。真机必须先确认接线与方案；用户只要预览时展示方案并等确认；用户取消、未作答或需求超出台架/工具能力时停止执行。关键值不猜，不拆分导出，不以简化配置或替代预览交差。用 stc_labs 查未知的台架和端口，普通查询保留 check_runtime=false；方法字段有疑问才用 stc_methods。选型顺序：厂商 RFC → HLTAPI → 确认后的原生计划。
+1. 先用厂商 RFC，再用 HLTAPI 或样例。未知台架、端口用 `stc_labs()` 查询。离线台架以返回的端口清单为准，禁止传 `chassis`。指定台架时不自行更换。未指定时选能完整覆盖所需端口的最小离线台架，说明选用的名称，不跨台架拼口。**先核对端口数量和关键能力。端口不足时直接说明高层工具缺项、原生配方范围及台架缺口，停止，不追问负载等参数，不缩减端口。** 参数表未列的字段可查 `stc_methods`。
+2. 合并首条需求和全部补充回答。同一需求最多调用一次 `ask_user_question`，共一至三问。已给信息和参数表中可用的默认值不再问。若回答后仍缺无法默认的关键信息，说明缺口并停止，不编造地址、速率或门槛。
+3. **首次提交前按原话核对参数**。端口与方向、报文与帧长、负载或搜索范围、时长和判定条件应同时传入。用户指定的合格线与搜索上下限各自独立。离线同样要传 `params.threshold` 或 `expect`、`max_loss_pct`。总体丢包率必须随 `max_loss_pct` 传 `loss_scope="aggregate"`，逐流门槛默认分开判定。没有门槛不要自设。
+4. 信息齐全就一次提交完整离线配置。收到 `state=exported` 即结束，核对回执，列明默认值。遗漏或不一致要指出具体差异，等用户决定是否重导。不要先生成试用配置，不要重复提交或拆分导出。只要预览、未确认、取消或超出能力时均不执行。
 
-## 真机执行前置确认（仅当所选台架 `mode="live"` 或用户显式提供真机机箱 IP 时适用）
+### 常见缺项
 
-用 `stc_labs` 检查台架的 `mode`：未配置 `live` 台架且用户未提供真机机箱 IP 时，严禁尝试真机执行或猜测机箱地址。若用户直接提供了真机机箱 IP，先调用 `stc_labs(chassis="<ip>")` 做只读端口盘点（不预约端口），仅从空闲端口 `available_ports` 中选用，严禁擅自使用已被占用或对端活跃（`in_use_or_connected_ports`）的端口，并在 `mode="live"` 下把 `lab` 直接填为该机箱 IP（连接后由服务现场读取 `LineSpeedStatus` 并写入 `sanity.detected_port_speed_bps`）。当处于真机 `mode="live"` 且用户要求真机测试时，缺项问齐后**严禁直接调用 `mode="live"` 执行测试**（`stc_api` 的 `action="plan", mode="live"` 为不发流的方案预览，可提前生成 `plan_id` 与 `wiring` 以便同轮一起确认），必须先向用户展示三项内容并等待明确确认：
-1. **物理接线拓扑**：逐口列出仪表口（`1/1`, `1/2`, ...）、角色（TX/RX/Monitor/Protocol/IGMPv2 Host/Silent）、台架速率/介质及与 DUT 的连线建议；
-2. **测试用例参数**：方法、帧长、负载/速率、时长（真机固定流必有 `duration_sec`）及实际采用的服务默认值；
-3. **通过条件（Pass Criteria）**：`threshold` / `expect` / `max_loss_pct` 或协议建链判定（`stc_traffic` 的 `expect`/`max_loss_pct` 以及 `stc_protocol` 默认的 `require_protocol_up=true` 本身即为 `PASS`/`FAIL` 门槛；协议仅观测须显式设 `require_protocol_up=false`），未提供任何门槛时才明示“只输出实测观测值（`OBSERVED`），不作 PASS/FAIL 判定”。
+- 吞吐量依次合并询问端口与方向、学习方式与所需地址或 VLAN、特殊帧长与合格门槛。RFC 2889 转发类无法关闭默认二层学习，用户要求关闭时先说明限制。
+- MAC 学习速率用 `addr_learning`。一次问端口分工与监听口、地址数与学习速率范围、最低合格速率。用户按顺序给出两个收发口时，第一个作测试口、第二个作学习口，若明确指定角色则按指定。省略地址数用 `mac_count=1`。不问时长。**最低合格速率 N fps 必须随首次配置传 `threshold={metric:"learning_fps",comparison:"at_least",value:N}`**，与 `learning_rate` 同级。回复中分别说明搜索范围和门槛。
+- 固定流必须有速率。离线导出固定流无需时长和门槛，切勿把实测或判定条件说成离线必填。固定流最大时延上限用 `max_latency_us`（微秒），逐应收流核对最大值。平均时延只可观测，不能以平均代最大。QoS 多流合并问端口分工、优先级与各流的 IP/MAC、各流帧长与速率。真机固定流还要观测时长。不要预断必然拥塞。物理速率未知时无法换算精确 bps。要求判达标且缺参时，说明离线无法实测，把缺项合并为三问。第一问物理速率或精确 bps，第二问时延口径（最大或平均）及各项门槛，第三问观测时长和是否先导出离线配置。
+- 撤路时延与 FIB 容量属于两个独立任务。FIB 搜索使用单独的原生计划，参数见参数表。集中补齐邻居与网关、搜索上限、帧长、总包速率和每档时长。列明计划等待确认。达到上限只代表下界，须另查真实入表数、聚合和默认路由。不得将 BGP 通告规模当作 FIB。HTTP 需确认可接受离线负载配置，再补端点与目标。每组 1–8 段，每段给目标值、持续秒数和可选的爬坡秒数（默认 0 秒）。目标值不代表实测性能。
+- 缺少关键能力时说明缺口，不执行缩减版。原生目录的 `creatable_in_plan` 或 `performable_in_plan` 为 false 时不可规划该项。只询问替代方法能否做到时，直接说明支持范围、必需条件及是否需要确认，不代用户改测或发起配参问答。
 
-收到用户明确确认接好线、参数、通过条件及 `plan_id`（若为原生）后，再调用 `stc_rfc2544`/`stc_rfc2889`/`stc_traffic`/`stc_protocol(..., mode="live", confirmed_by_user=true)`，或调用 `stc_api(request={"action":"confirm", "plan_id":..., "confirmed_by_user":true})`。
+## 原厂 Methodology 离线配置
 
-端口不足以实现用户要求，或完整需求的关键步骤（如注入/动态测量/有状态流量启停或协议动作）既无高层方法也不被原生策略允许时，立即停止工具调用并用文字说明缺口，不预览缩减端口、部分配置或替代方案。用 `stc_api` `search`/`describe` 查看 `creatable_in_plan`/`performable_in_plan`，任意关键项为 `false` 时不尝试 `plan` 也不提议预览；若用户明确询问某可选替代基准（如在 HTTP 不可行时追问 RFC 3918）且目录支持，可优先选用 `igmpv2_join_leave` 等配方或按目录确认后规划。可预览的原生配方与对象/向导计划均按“预览 → 用户确认 → 同 `plan_id` 提交”执行。
+- 这三种计划直接按包名查 `stc_methods` 后提交 `plan`。包名和 Methodology 不属于原生对象目录，无需用 `search` 或 `describe` 查它们。DHCP 两包的二分搜索内置于原厂序列，没有 SearchMode 参数。所有 Expected 字段都属于原厂通过条件，预览和离线导出时照实列出，是否达标待测。
+- BGP IPv4 路由规模选 RTRSCALEBGP，西侧、东侧各一口，业务流关闭。固定邻居数 N 用 SessionsSearchMode="Fixed Minimum"、MinSessions=MaxSessions=ExpectedSessionsPerPort=N、BinarySearchStepValue=1。路由条数二分用 RoutesSearchMode="Binary Search"、MinRoutes、MaxRoutes、RoutesBinarySearchStepValue、ExpectedRoutesPerPort。不能由此推断 FIB 最大容量。
+- DHCPv4 接入速率选 DHCPRATE，固定 DhcpSessionCount，搜 MinRequestRate 到 MaxRequestRate，搜索收敛门槛 ExpectedSessionRate。单轮绑定速率的容差另看 ConfiguredBindRateToleranceForResults。百分比单位 "Percent (%)"。容量选 DHCPSCALE，固定 DhcpPortRequestRate，搜 MinDeviceCount 到 MaxDeviceCount，门槛 ExpectedSessionCount，fps 单位 "FRAMES_PER_SECOND"。两者按客户端、仿真服务器顺序，启用业务流，均使用 BenchmarkStabilityIteratorStepValue、TrafficDuration（大于 0 秒）、TrafficLoad、TrafficLoadUnit。
+- 查询 `stc_methods(methodology="具体包名")` 获取 settings 默认值。按下节原生流程提交 `stc_api`，request 为 `{"action":"plan","lab":"台架名","mode":"offline","plan":{"kind":"methodology","methodology":"包名","ports":["1/1","1/2"],"settings":{}}}`。settings 使用原厂字段名和数值、布尔值或枚举，补齐用户指定值。列出两口角色、固定量、搜索范围、步长、门槛、业务负载、原厂默认值和 plan_id 后等待确认。结果包含原厂用例 JSON、XML 和 Word。配置未启动，禁止把搜索上限、目标值或默认值说成实测成绩。
 
-拥塞/QoS 多流意图不清时一次合并最多三问：① 各收发端口及角色；② 优先级类型和取值，以及每条流的源/目的 IP 与 MAC；③ 各流帧长与速率。用户未给 MAC/IP 或优先级方案时留空请其补充，不编造占位值，也不把未经验证的方案标成默认推荐。不单独问时长（除非真机固定流缺观测时长），不预断跨口汇聚必然拥塞；真机预期取决于硬件队列与调度配置。地址容量和学习速率推荐测试、学习、监听三口，也支持省略监听口的两口配置。物理线速未知时，不把 1488 fps 表述为任何帧长的线速。
+## 执行与确认
 
-原生计划的确认只对刚展示的 plan_id 有效：展示完整计划并取得用户对该 plan_id 的明确同意后才发 confirm。confirm 报错后停止工具调用并引用原文；修改或重试产生的新 plan_id 必须重新展示并等下一轮明确确认，沿用上一轮确认提交不符合一次确认规则。
+- 只使用 `stc_labs` 列出的台架和端口。未配置 live 台架时，只能离线。用户给出地址也要先匹配已开放台架，不能自行连接。
+- 真机按台架名调用 `stc_labs(chassis=台架名)` 只读盘点，只选 `available_ports`。先列逐口接线、角色、速率和介质，给出帧长、负载、时长、默认值与通过条件。用户明确确认已接线和方案后，才传 `mode="live", confirmed_by_user=true`。协议默认要求建链，纯观测须显式关闭 `require_protocol_up`。无判定条件仅报告观测。
+- 原生 `stc_api` 先 `plan`，展示步骤、端口、负载、产物和 `plan_id`。每个新计划都须取得用户明确确认，再用同一个 ID 调 `confirm`。真机可把接线与计划合并确认。失败后保留原厂错误并停止。
+- 调用超时先查 `stc_status()`，能识别本次 `run_id` 才跟踪，无法识别就说明未知。不得重新提交。停流与释放分别依据 `sanity.stopped_observed`、`sanity.ports_released`，任务取消不证明已停流。
 
-执行调用超时先用 `stc_status()` 查当前任务；能确认本次 run_id 时用 `stc_status(run_id)` 跟踪，无法辨认时如实说明状态未知，不重复提交。离线收到 `state=exported`、真机收到 `state=completed`/`stopped` 即结束调用并答复。回执中的 params、xml、docx、csv、raw_db、result_chart、sanity、rows、verdict、verdict_details 是报告依据（`xml`、`docx`、`csv`、`raw_db`、`result_chart` 路径必须原样复制回执字段，严禁改写为 `../../` 等相对路径）；缺失字段写未提供，报错引用原文。离线只报告配置接受度与真机待观测项；真机如实报告 `PASS`/`FAIL`/`OBSERVED`、`rows` 数据与停流/端口释放状态（`sanity.stopped_observed`、`sanity.ports_released`）。每次成功导出或已生成 XML 后完成/停止执行（`state` 为 `exported`/`completed`/`stopped` 且已有 `xml`）会自动在回执 `docx` 路径生成模板化 Word 测试用例；所有发测工具及 `stc_api` 的 `confirm` 均提供可选布尔开关 `include_charts`（默认 `true`，在真机 `.docx` 报告内嵌实测数据明细表与结果图表截图，同时生成 `result_chart.png`）与 `save_raw_results`（默认 `true`，真机运行同时留存原厂 `*Summary*.db` 与 `results.csv`），`export_docx` 亦支持 `include_charts`（默认 `true`），仅当用户明确要求关闭时才传 `false`。当用户要求把多个已执行的 `run_id` 合并导出一份 `.docx` 实验报告（或定制 `case_id`/`case_name`/`objective`/`complexity`）时，可调用 `stc_api(request={"action":"export_docx", ...})`。
+## 交付
 
-报告口径、参数规范与 Markdown 测试用例模板见随附 `methods-and-report.md`：无论是原生 `plan` 预览、离线导出（`state=exported`）还是真机执行/报告（`state=completed`/`stopped`），均以结构化 **Markdown 测试用例**（含基本信息与结论/状态、物理接线拓扑表、测试用例参数表、通过条件与核对/实测结果）作答；核对范围严格按 `sanity.verified_scope`、`sanity.absent_layers`、`sanity.unverified_args` 与 `params` 表述，绝不把 `unverified_args` 中的命令参数说成已在 XML 逐字段核对，未同时配置并核对 L3 IP 与 L4 TCP/UDP 时不称“五元组已核对”。
+按随附 `methods-and-report.md` 的 Markdown 测试用例模板报告计划或结果。标题沿用需求与工具回执中的名称，勿添加厂商或技术别名。流名只写实际配置的报文层和方向。路径按回执原样引用。分清报文地址与 DUT 接口地址。只给流 IP 时按方向列源、目的，勿推断掩码、网段、DUT 接口或网关。核对范围只写 `sanity.verified_scope`，标明缺失层及未核实的命令参数。离线只说明配置接受度及待测项。真机引用实际 `rows`、`verdict`、`verdict_details`；缺测不得判通过。多份既有用例按需用 `stc_api` 的 `export_docx` 汇总。

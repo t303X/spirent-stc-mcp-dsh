@@ -1,4 +1,5 @@
 """Offline tests of the Tcl frames and lab boundaries."""
+import json
 import os
 import shutil
 import subprocess
@@ -118,3 +119,41 @@ def test_response_parser_rejects_unterminated_line_beyond_pending_limit(monkeypa
         parser.feed(b"y")
     assert caught.value.code == "E_TCL_PROTOCOL"
     assert "without a line break" in caught.value.message
+
+
+def test_live_preflight_checks_availability_again_before_reserving():
+    # Pure Tcl only. No vendor package, hardware or network is used.
+    tkinter = pytest.importorskip("tkinter")
+    tcl = tkinter.Tcl()
+    tcl.eval((runs.VENDOR / "session.tcl").read_text(encoding="utf-8"))
+    tcl.eval("""
+        package provide SpirentTestCenter 5.18
+        package provide SpirentHltApi 5.18
+        set inventory {
+            -children-PhysicalChassisManager manager -children-PhysicalChassis ch
+            -children-PhysicalTestModule module -children-PhysicalPortGroup group
+            -children-PhysicalPort port -Index 1 -Status MODULE_STATUS_UP
+            -OwnershipState OWNERSHIP_STATE_AVAILABLE -ReservedByUser FALSE -PeerIsAlive 0
+        }
+        namespace eval stc {
+            proc get {obj key} {dict get $::inventory $key}
+            proc perform {cmd args} {
+                if {$cmd eq "CSGetBllInfo"} {return {-Connected 1 -Description 127.0.0.1:1}}
+            }
+        }
+        namespace eval sth {proc connect {args} {incr ::reservations}}
+        set reservations 0
+        set saved $inventory
+    """)
+    assert json.loads(tcl.eval("stage2_probe_chassis mock"))["ports"][0]["available_for_live"]
+    tcl.eval("stage2_probe_chassis mock 1/1")
+    with pytest.raises(tkinter.TclError, match="unavailable"):
+        tcl.eval("stage2_open mock 1/2 live")
+    for key, value in [("-PeerIsAlive", "TRUE"), ("-ReservedByUser", 1),
+                       ("-OwnershipState", "UNKNOWN"), ("-Status", "MODULE_STATUS_DOWN"),
+                       ("-PeerIsAlive", "")]:
+        tcl.call("dict", "set", "inventory", key, value)
+        with pytest.raises(tkinter.TclError, match="unavailable"):
+            tcl.eval("stage2_open mock 1/1 live")
+        tcl.eval("set inventory $saved")
+    assert tcl.eval("set reservations") == "0"

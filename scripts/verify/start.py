@@ -1,38 +1,22 @@
-"""Start a disposable DSH web host for the offline TestCenter verification run.
-
-Everything the run produces stays under ``output/verify/`` (gitignored):
-
-* ``dsh-home/``   isolated ``DSH_HOME`` (sessions, workspace registry)
-* ``GPT_TEST/``   workspace seen by the Web UI
-* ``web.yml``     patch assembled from the local TESTCENTER block plus the
-                  fixed provider/model/UI settings below
-* ``host.log`` / ``host.pid`` / ``start.txt``
-
-Prerequisites: the DSH desktop host and the ``@deepseek-ai/dsh-desktop-host``
-CLI shipped with it, the local ``~/.dsh/profiles/desktop/cordis.patch.yml``
-block, and ``OPENCODE_GO_API_KEY`` in ``~/.dsh/.credentials.yaml``.
-
-Usage::
-
-    py -3.10 scripts/verify/start.py [--foreground]
-"""
+"""Start an isolated DSH host in a new output/verify/batches/<batch> directory."""
 
 import argparse
 import datetime
-import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-RUN_DIR = ROOT / "output" / "verify"
-DSH_HOME = RUN_DIR / "dsh-home"
-WORKSPACE = RUN_DIR / "GPT_TEST"
+sys.path.insert(0, str(ROOT / "scripts"))
+import register_dsh  # noqa: E402
+
+VERIFY = ROOT / "output" / "verify"
 WORKSPACE_ID = "11111111-1111-4111-8111-111111111111"
 
 PATCH_HEAD = """\
@@ -82,12 +66,11 @@ PATCH_TAIL = """\
 """
 
 
-def write_workspace() -> None:
-    WORKSPACE.mkdir(parents=True, exist_ok=True)
-    (DSH_HOME / "storages").mkdir(parents=True, exist_ok=True)
-    path = DSH_HOME / "storages" / "workspace.json"
-    if path.exists():
-        return
+def write_workspace(run: Path) -> None:
+    workspace = run / "GPT_TEST"
+    workspace.mkdir()
+    path = run / "dsh-home" / "storages" / "workspace.json"
+    path.parent.mkdir(parents=True)
     now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
     data = {
         "unit": {"name": "workspace", "version": 2},
@@ -101,7 +84,7 @@ def write_workspace() -> None:
         "tables": {
             "workspaces": {
                 WORKSPACE_ID: {
-                    "path": str(WORKSPACE),
+                    "path": str(workspace),
                     "title": "GPT_TEST",
                     "sessionIds": [],
                     "createdAt": now,
@@ -113,54 +96,19 @@ def write_workspace() -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def current_revision() -> str:
-    """Mirror scripts/register_dsh.py so a stale profile cannot silently pass."""
-    root = Path(__file__).resolve().parents[2]
-    digest = hashlib.sha256()
-    watched = [
-        ("src/spirent_mcp", root / "src" / "spirent_mcp", {".py", ".tcl"}),
-        ("capabilities", root / "capabilities", {".json"}),
-        ("config", root / "config", {".json"}),
-    ]
-    for label, folder, suffixes in watched:
-        if not folder.is_dir():
-            continue
-        for path in sorted(p for p in folder.rglob("*") if p.suffix in suffixes):
-            rel = f"{label}/{path.relative_to(folder).as_posix()}"
-            digest.update(rel.encode() + b"\0" + path.read_bytes())
-    return digest.hexdigest()[:16]
-
-
-def testcenter_section(profile: Path | None = None, section_file: Path | None = None) -> str:
-    """Extract the owned block from the desktop profile or a pre-extracted section file."""
-    begin = "# BEGIN TESTCENTER OFFLINE DESKTOP\n"
-    end = "\n# END TESTCENTER OFFLINE DESKTOP"
-    if section_file is not None:
-        text = section_file.read_text(encoding="utf-8")
-        if begin not in text or end not in text:
-            raise SystemExit(f"No TESTCENTER block in {section_file}")
-        section = text.split(begin, 1)[1].split(end, 1)[0]
-        source = section_file
-    else:
-        profile = profile or (Path.home() / ".dsh" / "profiles" / "desktop"
-                              / "cordis.patch.yml")
-        text = profile.read_text(encoding="utf-8")
-        if begin not in text or end not in text:
-            raise SystemExit(f"No TESTCENTER OFFLINE DESKTOP block in {profile}")
-        section = text.split(begin, 1)[1].split(end, 1)[0]
-        source = profile
-    match = re.search(r'"STC_SERVICE_REVISION":\s*"([0-9a-f]{16})"', section)
-    if not match:
-        raise SystemExit(
-            f"Section in {source} has no STC_SERVICE_REVISION; run scripts/register_dsh.py"
-        )
-    expected = current_revision()
-    if match[1] != expected:
-        raise SystemExit(
-            f"Stale TestCenter section: {source} has {match[1]}, repository is {expected}. "
-            "Run scripts/register_dsh.py before starting the verification host."
-        )
-    return section
+def testcenter_section(source: Path) -> str:
+    text = source.read_text(encoding="utf-8")
+    _, begin, rest = text.partition(register_dsh.BEGIN)
+    section, end, _ = rest.partition(register_dsh.END)
+    if not begin or not end:
+        raise SystemExit(f"No complete TESTCENTER block in {source}")
+    match = re.search(r'"STC_SERVICE_REVISION":\s*"([^"]+)"', section)
+    revision = match[1] if match else "unknown"
+    expected = register_dsh.service_revision()
+    if revision != expected:
+        print(f"WARNING: {source} revision={revision}, repository={expected}. "
+              "Using the supplied profile. Use --repo to test current sources.", file=sys.stderr)
+    return section.strip()
 
 
 def api_key() -> str:
@@ -182,16 +130,21 @@ def api_key() -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--foreground", action="store_true")
-    parser.add_argument("--profile", type=Path, default=None,
-                        help="desktop cordis.patch.yml holding the TESTCENTER block")
-    parser.add_argument("--section-file", type=Path, default=None,
-                        help="pre-extracted TESTCENTER block (advanced/offline)")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--profile", "--section-file", type=Path)
+    source.add_argument("--repo", action="store_true", help="build from this checkout")
     args = parser.parse_args()
-    RUN_DIR.mkdir(parents=True, exist_ok=True)
-    write_workspace()
-    patch = RUN_DIR / "web.yml"
-    patch.write_text(PATCH_HEAD + testcenter_section(args.profile, args.section_file)
-                     + "\n" + PATCH_TAIL, encoding="utf-8")
+    profile = args.profile or Path.home() / ".dsh/profiles/desktop/cordis.patch.yml"
+    section = register_dsh.build_patch_section() if args.repo else testcenter_section(profile)
+    batch = os.getenv("STC_VERIFY_BATCH") or datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", batch):
+        raise SystemExit("Invalid STC_VERIFY_BATCH")
+    run = VERIFY / "batches" / batch
+    run.mkdir(parents=True)
+    print(f"Batch: {run}", flush=True)
+    write_workspace(run)
+    patch = run / "web.yml"
+    patch.write_text(PATCH_HEAD + section + "\n" + PATCH_TAIL, encoding="utf-8")
 
     app = Path(r"D:\DSH\DeepSeek Harness.exe")
     # cli.js lives inside app.asar; Python cannot stat it, but Electron resolves
@@ -205,10 +158,10 @@ def main() -> None:
     env = dict(
         os.environ,
         ELECTRON_RUN_AS_NODE="1",
-        DSH_HOME=str(DSH_HOME),
+        DSH_HOME=str(run / "dsh-home"),
         OPENCODE_GO_API_KEY=api_key(),
     )
-    log_path = RUN_DIR / "host.log"
+    log_path = run / "host.log"
     with log_path.open("wb") as log:
         process = subprocess.Popen(
             [
@@ -231,9 +184,9 @@ def main() -> None:
             stdin=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        (RUN_DIR / "host.pid").write_text(str(process.pid), encoding="utf-8")
+        (run / "host.pid").write_text(str(process.pid), encoding="utf-8")
         started = datetime.datetime.now().astimezone().isoformat()
-        (RUN_DIR / "start.txt").write_text(started, encoding="utf-8")
+        (run / "start.txt").write_text(started, encoding="utf-8")
 
         url = None
         text = ""
@@ -247,7 +200,7 @@ def main() -> None:
 
         print("PID:", process.pid, "URL_READY:", bool(url), flush=True)
         if url:
-            print("URL:", url, flush=True)
+            (VERIFY / "current.txt").write_text(batch, encoding="utf-8")
         else:
             print(text[-1500:])
             process.terminate()

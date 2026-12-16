@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from typing import Any
 
 _METRIC_KEYS: dict[str, tuple[str, ...]] = {
@@ -35,17 +36,43 @@ def _extract_numeric(row: dict[str, Any], candidates: tuple[str, ...]) -> float 
     return None
 
 
-def _evaluate_threshold(threshold: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[str, dict]:
+def _missing_benchmark_point(params: dict, rows: list[dict]) -> dict | None:
+    """Check the requested matrix, including combinations missing from the result table."""
+    if not params.get("frame_sizes"):
+        return None
+    loads = params.get("loads_pct")
+    trials = params.get("trials", 1)
+    measured = {
+        (
+            _extract_numeric(row, ("frame_size",)),
+            _extract_numeric(row, ("load_pct",)) if loads else None,
+            _extract_numeric(row, ("trial", "iteration")) if trials > 1 else 1,
+        )
+        for row in rows
+    }
+    for size in params["frame_sizes"]:
+        for load in loads or (None,):
+            for trial in range(1, trials + 1):
+                if (size, load, trial) not in measured:
+                    point = {"frame_size": size, "trial": trial}
+                    if loads:
+                        point["load_pct"] = load
+                    return point
+    return None
+
+
+def _evaluate_threshold(params: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[str, dict]:
+    threshold = params["threshold"]
     metric = threshold["metric"]
     comparison = threshold["comparison"]
     target = float(threshold["value"])
     candidates = _METRIC_KEYS.get(metric, (metric,))
-    observed: list[dict[str, Any]] = []
+    checked = 0
     failures: list[dict[str, Any]] = []
     missing_rows: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
         raw_fj = row.get("failed_joins")
-        fj_num = _extract_numeric({"failed_joins": raw_fj}, ("failed_joins",))
+        fj_num = _extract_numeric(row, ("failed_joins",))
         if (isinstance(raw_fj, bool) and raw_fj) or (fj_num is not None and fj_num > 0):
             failures.append({
                 "row": index,
@@ -60,144 +87,185 @@ def _evaluate_threshold(threshold: dict[str, Any], rows: list[dict[str, Any]]) -
                 "reason": f"metric {metric!r} missing from measured row",
             })
             continue
-        passed = value >= 0 and (value >= target if comparison == "at_least" else value <= target)
-        entry: dict[str, Any] = {"row": index, "value": value, "passed": passed}
+        checked += 1
+        if value >= 0 and (value >= target if comparison == "at_least" else value <= target):
+            continue
+        entry = {"row": index, "value": value, "passed": False}
         if value < 0:
             entry["reason"] = "negative measurement"
         for tag in ("frame_size", "load_pct", "error_type", "group_count"):
             if tag in row:
                 entry[tag] = row[tag]
-        observed.append(entry)
-        if not passed:
-            failures.append(entry)
-    if not observed:
-        if failures:
-            return "FAIL", {
-                "metric": metric,
-                "comparison": comparison,
-                "target": target,
-                "checked_rows": 0,
-                "failures": failures,
-            }
-        return "NOT_EVALUATED", {
-            "metric": metric,
-            "reason": f"metric {metric!r} missing from measured rows",
-        }
-    failures.extend(missing_rows)
-    verdict = "PASS" if not failures else "FAIL"
-    return verdict, {
+        failures.append(entry)
+    details = {
         "metric": metric,
         "comparison": comparison,
         "target": target,
-        "checked_rows": len(observed),
+        "checked_rows": checked,
         "failures": failures,
     }
+    if missing_rows:
+        details.update(reason=f"missing metric {metric!r}", missing=missing_rows)
+    if failures:
+        return "FAIL", details
+    if missing_rows:
+        return "NOT_EVALUATED", details
+    missing = _missing_benchmark_point(params, rows)
+    if missing:
+        details.update(reason="missing requested benchmark result", missing_point=missing)
+        return "NOT_EVALUATED", details
+    return "PASS", details
 
 
 def _evaluate_traffic(params: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[str, dict]:
     expect = params.get("expect") or {}
     max_loss = params.get("max_loss_pct")
-    if not expect and max_loss is None:
-        return "OBSERVED", {"evaluated": False, "reason": "no expect or max_loss_pct configured"}
+    max_latency = params.get("max_latency_us")
+    if not expect and max_loss is None and max_latency is None:
+        return "OBSERVED", {"evaluated": False, "reason": "no traffic criteria configured"}
 
     port_rows = {
         row["port"]: row for row in rows if row.get("row_type") == "port" and "port" in row
     }
     stream_rows = [row for row in rows if row.get("row_type") == "stream"]
     failures: list[dict[str, Any]] = []
-
+    missing: list[dict[str, Any]] = []
     for port, role in expect.items():
-        prow = port_rows.get(port)
-        if prow is None:
-            failures.append({"port": port, "role": role, "reason": "missing port statistics"})
-            continue
-        rx_sig = float(prow.get("rx_sig_frames", 0) or 0)
-        rx_total = float(prow.get("rx_total_frames", rx_sig) or 0)
-        if role == "receive" and rx_sig <= 0:
-            failures.append({
-                "port": port,
-                "role": role,
-                "rx_sig_frames": rx_sig,
-                "rx_total_frames": rx_total,
-                "reason": "expected signature frames on receive port, got 0",
+        prow = port_rows.get(port, {})
+        rx_sig = _extract_numeric(prow, ("rx_sig_frames",))
+        if rx_sig is None or rx_sig < 0:
+            missing.append({
+                "port": port, "role": role, "reason": "invalid or missing rx_sig_frames",
             })
-        elif role == "silent" and rx_sig > 0:
+        elif (role == "receive") != (rx_sig > 0):
             failures.append({
                 "port": port,
                 "role": role,
                 "rx_sig_frames": rx_sig,
-                "rx_total_frames": rx_total,
-                "reason": "unexpected signature frames received on silent port",
+                "rx_total_frames": _extract_numeric(prow, ("rx_total_frames",)),
+                "reason": ("expected signature frames on receive port, got 0"
+                           if role == "receive"
+                           else "unexpected signature frames received on silent port"),
             })
 
-    expected_streams = [row for row in stream_rows if row.get("rx_ports")]
-    for srow in expected_streams:
-        tx_frames = float(srow.get("tx_frames", 0) or 0)
+    def paths(streams: list[dict]) -> Counter:
+        return Counter((s.get("tx_port"), tuple(sorted(s.get("rx_ports") or ()))) for s in streams)
+
+    # A silent receiver proves nothing unless every test stream was actually transmitted.
+    configured = params.get("streams")
+    if not stream_rows or (configured and paths(configured) != paths(stream_rows)):
+        missing.append({"reason": "stream statistics do not cover the configured paths"})
+    if (max_loss is not None or max_latency is not None) and not any(
+        s.get("rx_ports") for s in stream_rows
+    ):
+        missing.append({"reason": "no receiving stream rows collected for stream thresholds"})
+    aggregate = params.get("loss_scope") == "aggregate" and max_loss is not None
+    missing_latency: list[dict[str, Any]] = []
+    expected_total = lost_total = 0.0
+    for srow in stream_rows:
+        stream = {
+            "stream": srow.get("name") or srow.get("stream_id"),
+            "tx_port": srow.get("tx_port"),
+        }
         rx_ports = srow.get("rx_ports") or ()
-        if (
-            "tx_frames" in srow
-            and tx_frames <= 0
-            and any(expect.get(rp) == "receive" for rp in rx_ports)
-        ):
-            failures.append({
-                "stream": srow.get("name") or srow.get("stream_id"),
-                "tx_port": srow.get("tx_port"),
-                "reason": "tx_frames is 0 for expected receive stream",
-            })
-        rx_by_port = srow.get("rx_by_port")
-        if isinstance(rx_by_port, dict) and rx_by_port and tx_frames > 0:
-            for rx_port in rx_ports:
-                if expect.get(rx_port) == "receive" and float(rx_by_port.get(rx_port, 0) or 0) <= 0:
-                    failures.append({
-                        "stream": srow.get("name") or srow.get("stream_id"),
-                        "tx_port": srow.get("tx_port"),
-                        "rx_port": rx_port,
-                        "rx_frames": float(rx_by_port.get(rx_port, 0) or 0),
-                        "reason": "expected receiver port received 0 frames on stream",
-                    })
+        tx_frames = _extract_numeric(srow, ("tx_frames",))
+        if tx_frames is None or tx_frames < 0:
+            missing.append({**stream, "reason": "invalid or missing tx_frames"})
+            continue
+        if tx_frames == 0:
+            target = failures if rx_ports else missing
+            target.append({**stream, "reason": "tx_frames is 0 for test stream"})
+            continue
 
-    if max_loss is not None:
-        if not expected_streams:
-            failures.append({"reason": "max_loss_pct set but no receiving stream rows collected"})
-        for srow in expected_streams:
-            tx_frames = float(srow.get("tx_frames", 0) or 0)
-            loss_pct = _extract_numeric(srow, ("frame_loss_pct", "percent_loss"))
-            if tx_frames <= 0:
-                failures.append({
-                    "stream": srow.get("name") or srow.get("stream_id"),
-                    "tx_port": srow.get("tx_port"),
-                    "reason": "tx_frames is 0 for expected stream",
+        if not rx_ports:
+            continue
+        if max_latency is not None:
+            latency = _extract_numeric(srow, ("max_latency_us",))
+            received = _extract_numeric(srow, ("rx_frames",))
+            if received is None or received <= 0 or latency is None or latency < 0:
+                missing_latency.append({
+                    **stream, "reason": "max_latency_us needs received frames and a valid maximum",
                 })
-            elif loss_pct is None or loss_pct > float(max_loss):
+            elif latency > max_latency:
                 failures.append({
-                    "stream": srow.get("name") or srow.get("stream_id"),
-                    "tx_port": srow.get("tx_port"),
-                    "frame_loss_pct": loss_pct,
-                    "max_loss_pct": float(max_loss),
+                    **stream, "max_latency_us": latency, "limit_us": max_latency,
+                    "reason": "stream latency exceeded max_latency_us",
+                })
+        if max_loss is not None and not aggregate:
+            loss = _extract_numeric(srow, ("frame_loss_pct", "percent_loss"))
+            if loss is None or loss < 0:
+                missing.append({**stream, "reason": "invalid or missing frame_loss_pct"})
+            elif loss > max_loss:
+                failures.append({
+                    **stream, "frame_loss_pct": loss, "max_loss_pct": max_loss,
                     "reason": "frame loss exceeded max_loss_pct",
                 })
+        rx_by_port = srow.get("rx_by_port")
+        if not isinstance(rx_by_port, dict) or not rx_by_port:
+            # Port totals cannot prove which stream arrived, or that every copy arrived.
+            rx_total = _extract_numeric(srow, ("rx_frames",))
+            if rx_total == 0 and any(expect.get(p) == "receive" for p in rx_ports):
+                failures.append({**stream, "reason": "expected stream received 0 frames"})
+                continue
+            if len(rx_ports) == 1 and rx_total is not None:
+                rx_by_port = {rx_ports[0]: rx_total}
+            elif len(rx_ports) > 1 or len(stream_rows) > 1 or aggregate:
+                if max_loss is not None or any(expect.get(p) == "receive" for p in rx_ports):
+                    missing.append({**stream, "reason": "missing stream receiver statistics"})
+                continue
             else:
-                rx_by_port = srow.get("rx_by_port")
-                if isinstance(rx_by_port, dict) and rx_by_port:
-                    for rx_port in srow.get("rx_ports") or ():
-                        rx_raw = rx_by_port.get(rx_port, 0)
-                        rx_val = float(rx_raw if rx_raw is not None else 0)
-                        per_loss = max(0.0, tx_frames - rx_val) * 100.0 / tx_frames
-                        if per_loss > float(max_loss):
-                            failures.append({
-                                "stream": srow.get("name") or srow.get("stream_id"),
-                                "tx_port": srow.get("tx_port"),
-                                "rx_port": rx_port,
-                                "frame_loss_pct": per_loss,
-                                "max_loss_pct": float(max_loss),
-                                "reason": "per-port stream frame loss exceeded max_loss_pct",
-                            })
+                continue
+        lost_copies = 0.0
+        for port in rx_ports:
+            if max_loss is None and expect.get(port) != "receive":
+                continue
+            rx = _extract_numeric(rx_by_port, (port,))
+            if rx is None or rx < 0:
+                issue = {**stream, "rx_port": port, "reason": "missing stream receiver statistics"}
+                # A missing receiver in a populated map fails coverage. A null count is unknown.
+                target = failures if port not in rx_by_port else missing
+                target.append(issue)
+                continue
+            if expect.get(port) == "receive" and rx == 0:
+                failures.append({
+                    **stream, "rx_port": port, "rx_frames": rx,
+                    "reason": "expected receiver port received 0 frames on stream",
+                })
+            if aggregate:
+                lost_copies += max(0.0, tx_frames - rx)
+            elif max_loss is not None:
+                per_loss = max(0.0, tx_frames - rx) * 100.0 / tx_frames
+                if per_loss > max_loss:
+                    failures.append({
+                        **stream, "rx_port": port, "frame_loss_pct": per_loss,
+                        "max_loss_pct": max_loss,
+                        "reason": "per-port stream frame loss exceeded max_loss_pct",
+                    })
 
-    return ("PASS" if not failures else "FAIL"), {
-        "expect": expect,
-        "max_loss_pct": max_loss,
-        "failures": failures,
-    }
+        if aggregate:
+            # Count one expected copy per destination. Extra copies cannot offset losses.
+            lost = _extract_numeric(srow, ("frame_lost",))
+            expected = tx_frames * len(rx_ports)
+            if lost is None or not 0 <= lost <= expected:
+                missing.append({**stream, "reason": "invalid or missing frame_lost"})
+                continue
+            expected_total += expected
+            lost_total += max(lost, lost_copies)
+
+    details = {"expect": expect, "max_loss_pct": max_loss, "failures": failures}
+    if aggregate and not missing and expected_total:
+        pct = 100.0 * lost_total / expected_total
+        details.update(loss_scope="aggregate", expected_rx_frames=expected_total,
+                       frame_lost=lost_total, frame_loss_pct=pct)
+        if pct > max_loss:
+            failures.append({"reason": "aggregate frame loss exceeded max_loss_pct",
+                             "frame_loss_pct": pct, "max_loss_pct": max_loss})
+    if max_latency is not None:
+        details["max_latency_us"] = max_latency
+        missing.extend(missing_latency)
+    if missing:
+        details["missing"] = missing
+    return ("FAIL" if failures else "NOT_EVALUATED" if missing else "PASS"), details
 
 
 def _evaluate_protocol(params: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[str, dict]:
@@ -205,7 +273,10 @@ def _evaluate_protocol(params: dict[str, Any], rows: list[dict[str, Any]]) -> tu
     if require_up is None:
         require_up = True
     has_streams = bool(params.get("streams"))
-    has_traffic_criteria = bool(params.get("expect") or params.get("max_loss_pct") is not None)
+    has_traffic_criteria = bool(
+        params.get("expect") or params.get("max_loss_pct") is not None
+        or params.get("max_latency_us") is not None
+    )
     if not require_up and not (has_streams and has_traffic_criteria):
         return "OBSERVED", {
             "evaluated": False,
@@ -214,38 +285,44 @@ def _evaluate_protocol(params: dict[str, Any], rows: list[dict[str, Any]]) -> tu
 
     protocol_rows = [row for row in rows if row.get("row_type") == "protocol"]
     failures: list[dict[str, Any]] = []
+    missing = []
     if require_up:
-        if not protocol_rows:
-            failures.append({"reason": "no protocol session rows collected"})
-        for prow in protocol_rows:
-            proto = prow.get("protocol")
-            port = prow.get("port")
-            if proto == "bgp":
-                state = str(prow.get("router_state", "")).upper()
-                up = state == "ESTABLISHED"
-                if not up:
-                    failures.append({"protocol": proto, "port": port, "router_state": state,
-                                     "expected": "ESTABLISHED"})
-            elif proto == "ospf":
-                adj = str(prow.get("adjacency_status", "")).upper()
-                up = adj == "FULL"
-                if not up:
-                    failures.append({"protocol": proto, "port": port, "adjacency_status": adj,
-                                     "expected": "FULL"})
-            elif proto == "dhcp":
-                bound = int(prow.get("currently_bound", 0) or 0)
-                target = int(prow.get("num_sessions", 0) or 0)
-                if target <= 0 or bound != target:
-                    failures.append({"protocol": proto, "port": port, "currently_bound": bound,
-                                     "num_sessions": target})
+        requested = params.get("sessions") or ([params] if params.get("protocol") else [])
+        measured = {(row.get("protocol"), row.get("port")) for row in protocol_rows}
+        for session in requested:
+            if (session["protocol"], session["port"]) not in measured:
+                missing.append({"protocol": session["protocol"], "port": session["port"]})
+        if not protocol_rows and not requested:
+            missing.append({"reason": "no protocol session rows collected"})
+        for row in protocol_rows:
+            proto = row.get("protocol")
+            session = {"protocol": proto, "port": row.get("port")}
+            if proto == "dhcp":
+                field, expected = "currently_bound", row.get("num_sessions")
+                observed = _extract_numeric(row, (field,))
+            elif proto in ("bgp", "ospf"):
+                field, expected = (("router_state", "ESTABLISHED") if proto == "bgp"
+                                   else ("adjacency_status", "FULL"))
+                observed = (row.get(field) or "").upper()
+            else:
+                missing.append(session)
+                continue
+            if not expected or observed in (None, ""):
+                missing.append({**session, "field": field})
+            elif observed != expected:
+                failures.append({**session, field: observed, "expected": expected})
 
     traffic_detail: dict[str, Any] = {}
+    t_verdict = "PASS"
     if has_streams and has_traffic_criteria:
         t_verdict, traffic_detail = _evaluate_traffic(params, rows)
         if t_verdict == "FAIL":
             failures.extend(traffic_detail.get("failures", []))
 
-    return ("PASS" if not failures else "FAIL"), {
+    if missing:
+        t_verdict = "NOT_EVALUATED"
+    return ("FAIL" if failures else t_verdict), {
+        "missing": missing,
         "require_protocol_up": require_up,
         "protocol_sessions_checked": len(protocol_rows),
         "traffic": traffic_detail or None,
@@ -260,24 +337,13 @@ def evaluate_verdict(
     if not rows:
         return "NOT_EVALUATED", {"reason": "no measured rows collected"}
 
-    if method in {"rfc2544", "rfc2889"}:
-        threshold = params.get("threshold")
-        if threshold is None:
-            return "OBSERVED", {"evaluated": False, "reason": "no threshold configured"}
-        return _evaluate_threshold(threshold, rows)
-
-    if method == "traffic":
+    if method in {"rfc2544", "rfc2889", "native"} and params.get("threshold") is not None:
+        return _evaluate_threshold(params, rows)
+    if method in {"traffic", "native"}:
         return _evaluate_traffic(params, rows)
-
     if method == "protocol":
         return _evaluate_protocol(params, rows)
-
-    if method == "native":
-        threshold = params.get("threshold")
-        if threshold is not None:
-            return _evaluate_threshold(threshold, rows)
-        if params.get("expect") or params.get("max_loss_pct") is not None:
-            return _evaluate_traffic(params, rows)
+    if method in {"rfc2544", "rfc2889"}:
         return "OBSERVED", {"evaluated": False, "reason": "no threshold configured"}
 
     return "OBSERVED", {"evaluated": False, "reason": f"unrecognized method {method!r}"}
@@ -319,6 +385,16 @@ def build_wiring_summary(
                 add_role(port, role_b)
         if monitor:
             add_role(monitor, "Monitor (泛洪监听口)")
+    elif method == "methodology":
+        labels = (("BGP 西侧", "BGP 东侧") if params["methodology"] == "RTRSCALEBGP"
+                  else ("DHCPv4 客户端", "DHCPv4 服务器"))
+        for port, role in zip(ports, labels, strict=True):
+            add_role(port, role)
+    elif method in {"convergence", "fib", "http"}:
+        labels = (("TX/RX (HTTP 客户端)", "TX/RX (HTTP 服务端)") if method == "http"
+                  else ("TX (业务入口)", "RX (主出口)", "RX (备用出口)"))
+        for port, label in zip(ports, labels, strict=False):
+            add_role(port, label)
     elif method in {"traffic", "protocol"}:
         sessions = (
             params["sessions"]

@@ -1,0 +1,81 @@
+# TestCenter 5.18 原厂方法包与 30 题选型
+
+2026-12-16 在本机 5.18.0296 清点。共 **75 个方法包、14 类、61 份独立执行序列、14 个继承项**。按题目与方法的关系归类，10 个包与现有基准同类，22 个只覆盖部分要求，21 个可进一步评估，22 个面向专项环境。数量按包统计，不能换算成题目通过率。
+
+- 在 DSH 中说“查第 27 题有关的原厂方法包”或“查 RTRSCALEBGP 与 RTRSCALEOSPFV2 的差别”。`stc_methods(methodology="*")` 列分类，包名精确匹配优先，`#27` 查题目，其他关键词检索名称和限制说明。无参调用仍列助手的可用方法。
+- [逐包索引](../capabilities/methodologies.json)是人工核对过的静态记录。运行 `.venv\Scripts\python scripts/inventory_methodologies.py` 可按本机文件生成 [可筛选清单](../output/verify/methodologies.html)。HTML 含本机绝对链接，只保存在 output 中。换安装目录时使用 `--packages` 指向 Packages 文件夹。
+- 读 `C:\ProgramData\Spirent\TestCenter 5.18\Methodology\Packages` 下各包的 `meta.json`，沿 `base_methodology` 找父包，读取对应的 `sequencer.xml`。从主序列沿 `CommandList` 与 `ExpressionCommand` 查迭代器，跳过禁用项及注释。结果包含条件分支，未运行厂商脚本。18 份独立序列含显式二分迭代，11 份含速率迭代，1 份含稳定性回退。其他序列可能另有循环。
+- 60 个包的端口占位值重复。查看 `manifest.json` 时需区分参数映射、基包默认值、子包覆盖值与最终配置。包内静态文件无法确认授权、端口绑定、实际执行或指标达标。
+
+## 统一的离线配置入口
+
+在 TestCenter 模式中说明要固定什么、搜索什么，以及范围、步长和目标值。以下三份配置都用 `offline-demo` 的 1/1 和 1/2。表中数值是本次验证用例的输入。
+
+| 方法包 | 固定条件 | 原厂搜索范围和步长 | 目标 | 业务流 |
+| --- | --- | --- | --- | --- |
+| `RTRSCALEBGP` | 西、东各 1 个 IPv4 BGP 邻居 | 每侧 1000–5000 条路由，步长 500 | 每侧 3000 条 | 双向关闭 |
+| `DHCPRATE` | 10000 个 DHCPv4 客户端 | 100–1000 次/秒，步长 100 | 500 次/秒 | 10% 线速，30 秒 |
+| `DHCPSCALE` | 100 次/秒 | 100–5000 个 DHCPv4 会话，步长 100 | 3000 个 | 100 帧/秒，30 秒 |
+
+DHCP 两个包均启用双向业务流，观测时长须大于 0 秒。DHCPRATE 的 500 次/秒用于判断搜索收敛值，单轮还有独立判据。按本机默认容差，绑定速率最多可比尝试速率低 10%，并须核对绑定数量等条件。
+
+1. 用 `stc_methods(methodology="*")` 看 `offline_plans`，传具体包名查可配置字段、类型对应的默认值及取值范围。BGP 两口依次为西侧、东侧，DHCP 为客户端、仿真服务器。
+2. 用 `stc_api` 预览，`request` 示例见下。省略的字段按原厂默认值展开。核对 `parameters`、`steps`、`plan_id`，向用户展示并等待明确确认。
+3. 在同一服务提交 `{"action":"confirm","plan_id":"上一步的 ID","confirmed_by_user":true}`。回执列出原厂 `methodology.json`、`config.xml`、`testcase.docx` 路径及 `sanity.verified_settings`。三个包均只支持离线，搜索算法和判定条件沿用原厂序列。
+
+```json
+{
+  "action": "plan", "lab": "offline-demo", "mode": "offline",
+  "plan": {
+    "kind": "methodology", "methodology": "DHCPRATE", "ports": ["1/1", "1/2"],
+    "settings": {
+      "DhcpSessionCount": 10000, "MinRequestRate": 100, "MaxRequestRate": 1000,
+      "BenchmarkStabilityIteratorStepValue": 100, "ExpectedSessionRate": 500,
+      "TrafficDuration": 30, "TrafficLoad": 10, "TrafficLoadUnit": "Percent (%)",
+      "EnableDhcpServerEmulation": true, "EnableTraffic": true
+    }
+  }
+}
+```
+
+## OSPFv2 转发容量搜索
+
+第 27 题的撤路测试和容量搜索分别生成配置。指定单一规模时保留 `stc_protocol` 的 `ospf_fib`。寻找边界时使用原生离线计划 `stc_api` 的 `kind="ospf_fib_search"`。这项组合复用已有组件，不增加安装包数量。
+
+- 两个独立网段，入口发流，出口通告 Summary LSA。沿用单档配置的 `ports`、`sessions`、`prefix_start`、`prefix_length`、`metric`、`frame_size` 和总速率 `rate_pps`。搜索下限 `min_routes` 默认 1，上限 `route_count` 由用户确定，精度 1 条。指定每档 `duration_s`，每档计划包数至少覆盖所有前缀。
+- 按 `RFC2889ADDRCACHECAPACITY/sequencer.xml` 的 3950、3953、3981、3982、3994、4006 及 `RFC3918AGGMCTHRUPUT` 的网络数量绑定配置原厂迭代器。通过六条属性绑定同步传递当前轮次与候选值，分别设置出口网络数量、入口目的地址循环次数和本轮预期流数。
+- 序列内配置每档应用参数、建立邻接（超时 60 秒）、稳定等待（`settle_s` 默认 5 秒）、地址解析、清统计、定时流量、停流后等待 2 秒、保存逐流结果、判定与停止协议。离线阶段只创建命令，序列保持 IDLE。
+- 参考 `VSW_TPUT_LATENCY/sequencer.xml` 的 34024 和 `SampleScripts/ProcessingRealtimeResults.tcl`，用原厂 `RunSql` 匹配当前轮的 `TxEotStreamResults.StreamId` 与 `RxEotStreamResults.Comp32`。项目补充逐前缀判据，要求独立流数与预期前缀数一致，每流发帧大于零，预期口收发相等，无丢帧或重复帧。搜索方向由 TestCenter 的 `ObjectIterator` 决定。
+- 离线验收输入为 1–5000 条、128 B、10000 pps、每档 10 秒。真机需逐档核对 DUT 的实际 FIB 入表、转发资源和路由收敛，排除聚合、默认路由、残留表项及发流能力不足。所有档位均通过只给出下界。所有档位都失败时需先排查基线。临界档应独立复核。
+
+## 30 题应该选哪条路径
+
+| 题号 | 保留的助手路径 | 原厂包的适用范围 |
+| --- | --- | --- |
+| 01、02、24 | RFC 2544 吞吐 | `RFC2544THROUGHPUT` 可参照，#02 指定 PCP 5，包内参数表未暴露 PCP。 |
+| 03–05 | RFC 2544 时延、丢帧、背靠背 | LATENCY 用平均时延判定。FRAMELOSS 门槛为整数，无法原样输入 0.5%。BACKTOBACK 的 MaxBurstSize 列上限 1000 帧，无法直接验证 5000 帧。 |
+| 06–08 | RFC 2889 转发、最大转发 | FORWARDINGRATE 支持成对与骨干，#06 的 fps 门槛独立保留。MFR 默认成对、30 秒，#07 需改四口全网格、60 秒。 |
+| 09、10、25 | RFC 2889 地址缓存、地址学习 | ADDRCACHECAPACITY 搜索地址数，ADDRLEARNRATE 搜索学习速率。分清测试、学习、监听口。 |
+| 11–13 | 固定流 | VLAN 规模测试侧重 QoS，无法证明端口隔离。单播防泛洪与普通广播按实际应收、静默端口判断。 |
+| 14、26 | 三路固定 DSCP 流 | DSCPQOSV4 的 EF、BE、AF 组合不覆盖 CS7、CS4、BE 各 35% 的要求。 |
+| 15–18 | 自定义流与观察口 | 组播吞吐不能代替双栈封装。混合速率、0x0806 广播背景流、定向广播与 ACL 静默各按原题配置。 |
+| 19–21 | OSPF、BGP、DHCP 仿真与伴随流 | 固定会话和配流保留。搜索邻居数、DHCP 接入速率或规模均会改变测试目标。 |
+| 22、23 | 原生配方或对象计划 | BROADCASTFORWARDING 未启用指定初始速率，#22 要保留 50%。#23 指定设备与带标签接口对象。 |
+| 27 | 原厂撤路向导、单档逐前缀转发或 OSPFv2 容量搜索 | 区分撤路计时、邻居上限、通告数量和可转发前缀容量，详见下文。 |
+| 28 | 已确认的八口错帧过滤配方 | RFC2889EFF 按超短、超长、CRC 分轮。既有导出同样按帧长循环。八口参与和三类同时混发是两项要求。 |
+| 29 | HTTP 分阶段负载，另有 IGMPv2 原生配方 | SILVER_PEAK_POC 固定 HTTP 带宽。RFC3918MCLATENCY 测转发时延，IPTV_MULTICHANNEL 能看入组、离组。 |
+| 30 | 明确物理速率、时延口径和门槛后用固定流 | Y.1564 的服务速率不能代替物理半线速的精确 bps。 |
+
+## 最有价值的复用点
+
+1. **路由规模**。先验证 `RTRSCALEBGP` 的固定邻居、二分路由数量。父包 `RTR_ROUTE_SCALE/sequencer.xml` 的 SessionCount 和 RouteCount 分别绑定 45801、45817。包默认路由 1000–3000、步长 500，东西向流量和丢流失败判据默认关闭。`manifest.json` 的 MethRouteScaleVerdict 主要比较发送通告计数。OSPFv2 子包继承的是 `RTRSCALE`，只变邻居数。另有 `Methodology/Templates/AllRoutePrefixDist.xml` 的 Summary LSA 模板。要测 FIB，还需避免路由聚合，核对 DUT 实际入表与每档逐前缀转发。
+2. **HTTP**。检查 `SILVER_PEAK_POC/manifest.json`、`verify_traffic.py` 与 `Templates/Http_Protocol.xml`。固定 kbps 和至少一次成功事务不能提供连接、并发、事务极限。`STAKCommands/stc_testmethodology.xml` 中的 ObjectIterator 可做二分，能否绑定 App Perf 的输入与结果仍待验证。75 个包中未发现完整 RFC 3511 或 RFC 9411 自动寻峰包。
+3. **其他候选**。可继续评估 RFC2889BROADCASTLATENCY 和 RFC2889FP。组播扩展可参考 RFC3918AGGMCTHRUPUT。TCP 端到端吞吐可参考 RFC6349。Y.1564 需要先定义服务与 SLA。
+
+## 离线接入边界
+
+已核查本机 `HltAPI/SourceCode/Session.tcl`、`HltAPI/SampleScripts`、`SampleScripts`、`HelpInfo.zip` 和仓库 `capabilities/api_catalog.json`。HLTAPI 负责离线会话，方法包展开使用原厂 `RunMethodologyTest` 的 TestCase JSON 文件入口。服务从 `meta.json` 生成用例，写入离线端口并显式设 `bring_online=false`，关闭资源检查与序列启动。检查端口离线、序列 IDLE，随后 `SaveAsXml`，按端口标签、迭代器、命令绑定和判据逐项回读。未开放通用 Run 命令、外部脚本、远程主机或任意文件输入。
+
+5.18 的 DHCPSCALE 会让两个 IPv6 专用映射覆盖 IPv4 结果开关。生成 IPv4 用例时省去这两个映射，并核对导出序列的 `xDhcpConfigInfo` 取数条件。未修改本机原厂包。BGP 核对的是路由通告和搜索配置。FIB 的实际可转发前缀数、DHCP 的实际绑定速率和容量仍需真机证据。
+
+DSH 验证使用 TestCenter 预设、opencode-go / deepseek-v4.1-flash / max。清单查询会话在 `output/verify/batches/methods-1216-test-*/evidence.json`，三项配置会话在 `output/verify/batches/methcfg-1216-*/evidence.json`。这三项专项验证与原来 30 题分开记录。

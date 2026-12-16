@@ -27,7 +27,7 @@
 
 - `src/spirent_mcp/`：MCP 服务（10 个 `stc_*` 工具、Tcl 桥、报告与判定）
 - `dsh/testcenter/`：Skill 正文与参数表；`dsh/skill.mjs`、`dsh/tool-scope.mjs`：DSH 插件模块
-- `config/labs.json`：台架定义（默认仅 `offline-demo`，离线）
+- `config/labs.json`：台架定义（四口 `offline-demo` 与八口 `offline-8`，均离线）
 - `capabilities/`：TestCenter 5.18 原生 API 目录与命令白名单快照
 - `scripts/register_dsh.py`：一键注册脚本
 - `docs/`、`tests/`：说明、历史验收证据与回归测试
@@ -107,7 +107,7 @@ Copy-Item "$profileDir\cordis.patch.yml" "$profileDir\cordis.patch.yml.bak-befor
 
 在 TestCenter 会话中依次确认：
 
-1. 说「列出可用台架」→ `stc_labs` 返回 `offline-demo`，`available_modes` 为 `["offline"]`；
+1. 说「列出可用台架」→ `stc_labs` 返回 `offline-demo` 和 `offline-8`，`available_modes` 为 `["offline"]`；
 2. `stc_labs(check_runtime=true)` → `runtime.ok` 为 `true`，版本与 3.3 一致；
 3. 说「用演示台架离线配一份吞吐测试，1/1 发到 1/2，64 和 512 字节，从 50% 线速开始，在 10% 到 90% 之间搜索」
    → 回执 `state = exported`、`verdict = NOT_EVALUATED`、`sanity.traffic_sent = false`、`rows` 为空，并在
@@ -147,8 +147,9 @@ TestCenter 本身与授权按厂商方式卸载。
 
 - 默认台架为 `offline-demo`。**离线只验证配置是否被 TestCenter 接受**：`state=exported`、
   `verdict=NOT_EVALUATED`、`rows` 为空、`sanity.traffic_sent=false`；吞吐、时延、丢包、隔离与协议状态都必须在真机取得证据。
-- 真机执行需 `mode="live"`：先用 `stc_labs(chassis="<机箱IP>")` 只读盘点端口，向用户展示物理接线、参数与通过门槛，
-  取得明确确认后传 `confirmed_by_user=true`。默认配置不启用真机，需保证主机到机箱网络可达。
+- 默认只启用离线台架。获准后在 `config/labs.json` 中配置 `mode="live"`、机箱地址和允许的端口。
+  仅在这些台架上使用 `stc_labs(chassis="台架名")` 盘点，确认接线、参数及门槛后传 `confirmed_by_user=true`。
+  需保证主机到机箱网络可达。
 - TestCenter、HltAPI 与授权由使用方自备；`capabilities/api_catalog.json` 是 5.18 环境下的 API 快照。
 - 每次运行的原厂 XML、回执与 `testcase.docx` 保存在 `output/runs/<run_id>/`，多用例汇总在 `output/reports/`。
 

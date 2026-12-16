@@ -51,7 +51,7 @@ proc stage2_traffic_hosts {params handles} {
 }
 
 proc stage2_traffic {params ports} {
-    # Keep expect, duration_sec and max_loss_pct in the saved request for live observation.
+    # Keep expect, duration_sec and stream thresholds in the request for live observation.
     set ::stage2_traffic_arp_hosts {}
     set ::stage2_traffic_arp_streams {}
     set ::stage2_traffic_arp_resolve 0
@@ -357,9 +357,10 @@ proc stage2_traffic_live_rows {ports} {
     set rows {}
     foreach p $ports {
         set loc [dict get $locMap $p]
-        set txTotal 0
-        set rxSig 0
-        set rxTotal 0
+        # Missing counters must remain null. A silent-port verdict requires a measured zero.
+        set txTotal ""
+        set rxSig ""
+        set rxTotal ""
         set gen [stc::get $p -children-Generator]
         if {$gen ne ""} {
             set gres [stc::get $gen -children-GeneratorPortResults]
@@ -378,9 +379,9 @@ proc stage2_traffic_live_rows {ports} {
         lappend rows [stage2_json_obj [list \
             row_type [stage2_json_str "port"] \
             port [stage2_json_str $loc] \
-            tx_total_frames [stage2_json_num $txTotal 0] \
-            rx_sig_frames [stage2_json_num $rxSig 0] \
-            rx_total_frames [stage2_json_num $rxTotal 0] \
+            tx_total_frames [stage2_json_num $txTotal] \
+            rx_sig_frames [stage2_json_num $rxSig] \
+            rx_total_frames [stage2_json_num $rxTotal] \
         ]]
     }
     set stats ""
@@ -437,6 +438,10 @@ proc stage2_traffic_live_rows {ports} {
                     }
                     catch {set nativeLost [stc::get $rs0 -DroppedFrameCount]}
                     catch {set nativeLossPct [stc::get $rs0 -DroppedFramePercent]}
+                    # STC 5.18 RxStreamSummaryResults and HLT *_delay both use microseconds.
+                    catch {set minLat [stc::get $rs0 -MinLatency]}
+                    catch {set avgLat [stc::get $rs0 -AvgLatency]}
+                    catch {set maxLat [stc::get $rs0 -MaxLatency]}
                     if {[catch {set perRx [stc::get $rs0 -summaryresultchild-Targets]}] == 0} {
                         foreach rxRes $perRx {
                             set ana ""
@@ -447,29 +452,39 @@ proc stage2_traffic_live_rows {ports} {
                             if {$rxP ne "" && [dict exists $locMap $rxP]} {
                                 catch {set rCnt [stc::get $rxRes -FrameCount]}
                                 set rLoc [dict get $locMap $rxP]
-                                set rNum [expr {[stage2_is_json_num $rCnt] ? double($rCnt) : 0.0}]
                                 set prev [expr {[dict exists $rxByPortDict $rLoc] ? [dict get $rxByPortDict $rLoc] : 0.0}]
-                                dict set rxByPortDict $rLoc [expr {$prev + $rNum}]
+                                if {$prev ne "" && [stage2_is_json_num $rCnt] && $rCnt >= 0} {
+                                    dict set rxByPortDict $rLoc [expr {$prev + double($rCnt)}]
+                                } else {
+                                    dict set rxByPortDict $rLoc ""
+                                }
                             }
                         }
                     }
                 }
             }
+            if {![stage2_is_json_num $rxFrames] || $rxFrames <= 0} {
+                # A default zero without received frames is not a latency measurement.
+                set minLat ""
+                set avgLat ""
+                set maxLat ""
+            }
             set rxByPortPairs {}
             dict for {rLoc rTotal} $rxByPortDict {
-                lappend rxByPortPairs $rLoc [stage2_json_num $rTotal 0]
+                lappend rxByPortPairs $rLoc [stage2_json_num $rTotal]
             }
-            set txNum [expr {[stage2_is_json_num $txFrames] ? double($txFrames) : 0.0}]
-            set rxNum [expr {[stage2_is_json_num $rxFrames] ? double($rxFrames) : 0.0}]
-            if {[stage2_is_json_num $expectedRxFrames] && double($expectedRxFrames) >= 0} {
+            set expectedTotal ""
+            if {[stage2_is_json_num $expectedRxFrames] && double($expectedRxFrames) > 0} {
                 set expectedTotal [expr {double($expectedRxFrames)}]
-            } else {
-                set expectedTotal [expr {$txNum * [llength $rxLocs]}]
+            } elseif {[stage2_is_json_num $txFrames] && $txFrames >= 0} {
+                set expectedTotal [expr {double($txFrames) * [llength $rxLocs]}]
             }
-            if {$expectedTotal <= 0} {
-                set lost 0.0
-                set lossPct 0.0
-            } else {
+            set lost ""
+            set lossPct ""
+            if {[stage2_is_json_num $txFrames] && $txFrames > 0 &&
+                $expectedTotal ne "" && $expectedTotal > 0 &&
+                [stage2_is_json_num $rxFrames] && $rxFrames >= 0} {
+                set rxNum [expr {double($rxFrames)}]
                 # Do not trust DroppedFrameCount=0 on total/tail loss: RxStreamSummaryResults
                 # reports 0 dropped when 0 frames arrive (no sequence gap is observed).
                 set computedLost [expr {$expectedTotal > $rxNum ? ($expectedTotal - $rxNum) : 0.0}]
@@ -492,12 +507,12 @@ proc stage2_traffic_live_rows {ports} {
                 name [stage2_json_str $sbName] \
                 tx_port [stage2_json_str $txLoc] \
                 rx_ports [stage2_json_arr $rxLocs] \
-                tx_frames [stage2_json_num $txFrames 0] \
-                expected_rx_frames [stage2_json_num $expectedTotal 0] \
-                rx_frames [stage2_json_num $rxFrames 0] \
+                tx_frames [stage2_json_num $txFrames] \
+                expected_rx_frames [stage2_json_num $expectedTotal] \
+                rx_frames [stage2_json_num $rxFrames] \
                 rx_by_port [stage2_json_obj $rxByPortPairs] \
-                frame_lost [stage2_json_num $lost 0] \
-                frame_loss_pct [stage2_json_num $lossPct 0] \
+                frame_lost [stage2_json_num $lost] \
+                frame_loss_pct [stage2_json_num $lossPct] \
                 min_latency_us [stage2_json_num $minLat] \
                 avg_latency_us [stage2_json_num $avgLat] \
                 max_latency_us [stage2_json_num $maxLat] \
@@ -622,13 +637,13 @@ proc stage2_protocol_live_collect {params ports} {
                     catch {set state [stc::get $cfg -RouterState]}
                     catch {set res [stc::get $cfg -children-BgpRouterResults]}
                 }
-                set upCnt 0
-                set txOpen 0
-                set rxOpen 0
-                set txKa 0
-                set rxKa 0
-                set txUpd 0
-                set rxUpd 0
+                set upCnt ""
+                set txOpen ""
+                set rxOpen ""
+                set txKa ""
+                set rxKa ""
+                set txUpd ""
+                set rxUpd ""
                 if {[llength $res]} {
                     set r0 [lindex $res 0]
                     catch {set upCnt [stc::get $r0 -SessionUpCount]}
@@ -648,13 +663,13 @@ proc stage2_protocol_live_collect {params ports} {
                     remote_as [stage2_json_num [dict get $session remote_as]] \
                     peer_ip [stage2_json_str [dict get $session remote_ip_addr]] \
                     router_state [stage2_json_str $state] \
-                    session_up_count [stage2_json_num $upCnt 0] \
-                    tx_open [stage2_json_num $txOpen 0] \
-                    rx_open [stage2_json_num $rxOpen 0] \
-                    tx_keepalive [stage2_json_num $txKa 0] \
-                    rx_keepalive [stage2_json_num $rxKa 0] \
-                    tx_update [stage2_json_num $txUpd 0] \
-                    rx_update [stage2_json_num $rxUpd 0] \
+                    session_up_count [stage2_json_num $upCnt] \
+                    tx_open [stage2_json_num $txOpen] \
+                    rx_open [stage2_json_num $rxOpen] \
+                    tx_keepalive [stage2_json_num $txKa] \
+                    rx_keepalive [stage2_json_num $rxKa] \
+                    tx_update [stage2_json_num $txUpd] \
+                    rx_update [stage2_json_num $rxUpd] \
                 ]]
             }
             ospf {
@@ -668,9 +683,9 @@ proc stage2_protocol_live_collect {params ports} {
                     catch {set adj [stc::get $cfg -AdjacencyStatus]}
                     catch {set res [stc::get $cfg -children-Ospfv2RouterResults]}
                 }
-                set upCnt 0
-                set txHello 0
-                set rxHello 0
+                set upCnt ""
+                set txHello ""
+                set rxHello ""
                 if {[llength $res]} {
                     set r0 [lindex $res 0]
                     catch {set upCnt [stc::get $r0 -SessionUpCount]}
@@ -685,18 +700,18 @@ proc stage2_protocol_live_collect {params ports} {
                     area_id [stage2_json_str [dict get $session area_id]] \
                     router_state [stage2_json_str $rstate] \
                     adjacency_status [stage2_json_str $adj] \
-                    session_up_count [stage2_json_num $upCnt 0] \
-                    tx_hello [stage2_json_num $txHello 0] \
-                    rx_hello [stage2_json_num $rxHello 0] \
+                    session_up_count [stage2_json_num $upCnt] \
+                    tx_hello [stage2_json_num $txHello] \
+                    rx_hello [stage2_json_num $rxHello] \
                 ]]
             }
             dhcp {
                 set blockState ""
                 catch {set blockState [stc::get $h -BlockState]}
-                set attempted 0
-                set bound 0
-                set totalBound 0
-                set failed 0
+                set attempted ""
+                set bound ""
+                set totalBound ""
+                set failed ""
                 set stats ""
                 set statsOk 0
                 if {![catch {set stats [sth::emulation_dhcp_stats -handle $h -action collect -mode session]}]} {
@@ -714,10 +729,10 @@ proc stage2_protocol_live_collect {params ports} {
                     port [stage2_json_str $loc] \
                     num_sessions [stage2_json_num [dict get $session num_sessions]] \
                     block_state [stage2_json_str $blockState] \
-                    total_attempted [stage2_json_num $attempted 0] \
-                    currently_bound [stage2_json_num $bound 0] \
-                    total_bound [stage2_json_num $totalBound 0] \
-                    total_failed [stage2_json_num $failed 0] \
+                    total_attempted [stage2_json_num $attempted] \
+                    currently_bound [stage2_json_num $bound] \
+                    total_bound [stage2_json_num $totalBound] \
+                    total_failed [stage2_json_num $failed] \
                 ]]
             }
         }

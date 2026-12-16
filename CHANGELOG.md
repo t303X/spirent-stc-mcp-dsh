@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2026-12-15 · 缺测判定、真机清理与 DSH 追问
+
+- 只使用已配置台架和端口。预约前复核空闲状态，取消及异常释放不强占端口，缺少停流证据时返回错误。
+- 核对流量、RFC 与协议会话是否测全。缺测不判通过，图表区分缺测与零值。
+- 简化 TestCenter Skill、工具参数声明和隔离验收程序。每轮独立保存会话。第 25 题复测一轮三问，首次导出保留最低学习速率 2250 fps。
+
 ## 2026-12-04 · `stc_traffic` 三层 hosts/网关 ARP 解析、多流 QoS 图表与交付安装说明
 
 - **三层主机与网关 ARP 解析**：`stc_traffic` 新增 `TrafficHost` 模型（`port`/`ip_addr`/`prefix_length`/`gateway`/`mac_addr`/`vlan_id`/`enable_ping_response`）、顶层 `hosts` 与流级 `stream.gateway`，`arp_resolve` 在配置了 hosts 或 gateway 时默认启用。真机由 `vendor/traffic.tcl` 执行 ARP 解析并把结果回填 `sanity.arp`；离线 XML 回填 `gateway_mac_resolution` 与 `l3_hosts` 供回读核验；回执与 `testcase.docx` 展示 stream 名称与解析到的目的 MAC。

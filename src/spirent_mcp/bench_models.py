@@ -103,7 +103,9 @@ class BenchmarkPorts(BenchmarkModel):
     )
     trials: PositiveInt = 1
     direction: Direction = "unidirectional"
-    threshold: Threshold | None = None
+    threshold: Threshold | None = Field(
+        default=None, description="Pass criterion retained offline, separate from search bounds."
+    )
 
     def validate_ports(self, ports: list[str]) -> None:
         if len(ports) != len(set(ports)):
@@ -196,7 +198,10 @@ class LearningRate(BenchmarkModel):
 
 class RFC2889(BenchmarkPorts):
     test_type: Literal["forwarding", "max_forwarding", "addr_caching", "addr_learning"]
-    ports: list[Port] = Field(min_length=2, description="Active ports and optional monitor")
+    ports: list[Port] = Field(
+        min_length=2,
+        description="Active ports (test then learning for MAC tests), optional monitor",
+    )
     topology: Literal["pair", "mesh", "backbone"] = "pair"
     monitor_port: Port | None = Field(
         default=None,
@@ -207,8 +212,12 @@ class RFC2889(BenchmarkPorts):
     loads_pct: list[Percent] | None = Field(
         default=None, min_length=1, max_length=128, description="Max forwarding offered loads"
     )
-    address_count: AddressCount | None = Field(default=None, description="Address caching bounds")
-    learning_rate: LearningRate | None = Field(default=None, description="Address learning bounds")
+    address_count: AddressCount | None = Field(
+        default=None, description="addr_caching only: count bounds and fixed learning_rate_fps"
+    )
+    learning_rate: LearningRate | None = Field(
+        default=None, description="addr_learning only: learning rate bounds and fixed mac_count"
+    )
 
     @model_validator(mode="after")
     def validate_method(self) -> RFC2889:

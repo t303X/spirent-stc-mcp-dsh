@@ -4,7 +4,28 @@
 会话证据和 XML 都在被 gitignore 的 `output/` 下，**不随仓库分发**；本文只做
 汇总与指向，不复制原始数据。
 
-## 结论
+## 补充配置与原厂依据
+
+2026-12-16 在前次 30 题复核后，#28 已经确认并用 `offline-8` 导出。#27、#29、#30 用 DeepSeek Harness TestCenter 模式及 `opencode-go/deepseek-v4.1-flash`（max）复跑了原题的追问，另用明确给定参数的四个样例核验 XML。样例单列，历史评分不变。详见本机 `output/verify/coverage-20261216/补充验收.md`。
+
+| 需求 | 本机 TestCenter 5.18 依据 | 核验范围 |
+| --- | --- | --- |
+| #27 撤路 | `HltAPI/SourceCode/rtgconvergence{,Table,Functions}.tcl`、`Resources/Routing/ConvergenceWizard.rtf` | 由原厂向导生成序列，核对流启动、撤路、数据面采样、测量、恢复通告及停流。两口无备用出口，三口增加备用出口。超时单位为秒，原厂报告收敛时间列为毫秒。 |
+| #27 路由规模 | `HltAPI/SampleScripts/hltapiForPython/hlapiGen_python_ospfv2_lsa3.py`、`HltAPI/SourceCode/ospfTable.tcl` 和 `trafficConfigTable.tcl` | `summary_pool` 配合目的地址递增，每个前缀一个目的地址。单档配置走 `stc_protocol`，搜索走 `stc_api` 的 `ospf_fib_search`。均未验证 DUT 入表。 |
+| #29 连接与事务 | `HltAPI/SourceCode/http{,Table,Functions}.tcl`、`Help/WebHelp/Content/applications/l47_wiz_oview.htm` | 独立的 HTTP/1.1 客户端、服务端和分阶段负载。多组同时施加时不能单独归因。 |
+| #30 固定流 | `SampleScripts/Command_Return_Info.tcl`、`HelpInfo.zip` 中的 `RxStreamSummaryResults` | 线速由台架或用户提供。逐流最大时延单位为微秒，需有收帧和有效的最大值。门槛保存在请求、回执与 Word。 |
+
+已检索本机 `HltAPI/SourceCode`、`HltAPI/SampleScripts`、`SampleScripts` 与仓库 `capabilities/api_catalog.json`，未找到可直接使用的 FIB 最大容量或 RFC 3511 自动寻峰向导。FIB 搜索以 HLTAPI 构造拓扑，另用原厂可编程序列绑定迭代和判定。未开放真机控制。另查 [75 个原厂方法包](methodology-5.18.md)，确认存在 BGP 路由数量二分搜索。默认判据无法证明 OSPFv2 的 FIB 容量。
+
+## 2026-12-15 至 16 日完整离线复核（补充前）
+
+按原题逐项计 **29/30**，达到 27/30 要求。使用 DeepSeek Harness 隔离宿主的 TestCenter 预设和 `opencode-go/deepseek-v4.1-flash`（max），先跑 30 题，再对 10 题开 14 个独立会话复测。采用每题最后一次结果。首轮 26 份、复测 7 份原厂 XML 已回读，另查参数和回执中的门槛与观察口。未连接机箱、发流或进行产品判定。
+
+- #09 修正容量搜索与学习速率参数混用。#15、#16 补齐逐流收包证据检查和总体丢包率范围。#01、#17 停止从报文地址推断 DUT 网段。#19、#26 复测了采集及问答卡答复。
+- #27–30 均未导出。#28 说明高层工具限制、可用原生配方及 4 口缺口。#29 的旧判据要求同时拒绝有状态 HTTP 和 IGMPv2。现有原生配方支持后者的离线方案，故保留差异，未计入通过。#30 未猜测线速或给出实测结论。
+- 本机逐题记录见 `output/verify/30-20261215/验收报告.md`。原会话见 `output/verify/batches/full30-1215-*/evidence.json`。按题号查看首轮、复测和原厂配置。
+
+## 前期结论
 
 - 阶段 5 达标线为 **30 题中 27 题通过**。
 - **2026-11-30 22:11–22:41 在本机隔离 DSH 宿主、`ecd0947` 上全量运行 29 题（`#17` 暂未执行）：首轮 28/29（`#06` 未过）；补 `#06` boundary 后复测 29/29（30 题口径 29/30）。**
@@ -90,10 +111,10 @@
 - `#17`：2026-12-01 隔离 DSH 宿主实测通过（`run_id=20261201T082730Z-7a31122fd535`，`traffic` 导出 IPv4 双向背景流 + `1/3` 0x0806 纯二层广播冲击，TX-only `1/3` 未列入 `expect`，客观说明了纯二层 `0x0806` 与完整 ARP 的差异，XML 回读通过）。
 - `#22`：2026-12-01 `stc_api` 通用化后先输出完整计划表再单次确认同 `plan_id` 导出（13 步展开，`run_id=20261201T082903Z-069fbb738bc7`，`unverified_args=[]`），通过。
 - `#06`：已于 2026-11-30 23:00–23:02 及 2026-12-01 16:26 两次复测通过（0 问、厂商默认二层学习、无错误承诺）。
-- `#27`：OSPFv2 批量注入与路由收敛场景，`SummaryLsaBlock` 可建、`RoutingConvergenceSetup` 可查，但 `RoutingConvergenceInject`、`RoutingConvergenceMeasure` 等关键控制/测量命令 `performable_in_plan=false`，`MaxConvergenceTime` 最小 15 秒且无 FIB 容量测试，因此诚实拒答；真机阶段另行评估（见[真机测试清单](real-device-checklist.md)）。
-- `#28`：`stc_api` 现已内置 `errored_frames_filtering` 配方（基于 `Rfc2889ErroredFramesFilteringConfig` 与 `Rfc2889SetupErroredFramesFilteringTest`，支持 CRC/Undersize/Oversize），且已直接验证 TestCenter 5.18 离线 4 口导出与 XML 回读（`run_id=20261201T080313Z-9fb3ba4d3d6f`）；唯一阻塞是 `offline-demo` 只有 4 个端口而题设要求 8 口交换机，助手不造缩减版、诚实说明缺口，待真机 8 口台架提供后可直接生成。
-- `#29`：准确拒答 RFC 3511 有状态 HTTP（`AppPerfStart`/`AppPerfStop`/`EnhancedL47Start` `performable_in_plan=false`）；RFC 3918 IGMPv2 现已内置 `igmpv2_join_leave` 配方，固化 `DeviceGenTopLevelIf -> Ipv4If`、`LearningFreqMode=LEARN_EVERY_TOPOLOGY_CHANGE` 与 `Rfc3918SetupJoinLeaveLatencyTest`，并已在 TestCenter 5.18 验证离线导出与 XML 回读（`run_id=20261201T085818Z-30b877c2cde0`、`20261201T084616Z-ff52be913998`）。
-- `#30`：台架 `port_speed_bps` 为 `null`，无法把“半线速”换算成精确 bps；同时离线不发流，不能给出时延/丢包达标结论，需负责人提供物理线速并等真机。
+- #27 已有两口撤路、三口主备、单档 FIB 和逐前缀容量搜索的离线方案。最大容量和收敛时间需要实测。
+- #28 的八口错帧配置已在 `offline-8` 导出，见 `20261215T161736Z-7a4f1e79e13d`。
+- #29 的三类有状态 HTTP 负载已离线核对。RFC 3918 的备选配方 `igmpv2_join_leave` 先前已导出，见 `20261201T085818Z-30b877c2cde0`。该结果与 HTTP 无关。
+- #30 原题缺少物理速率、观测时长和判定条件，离线不发流。补充样例只验证给定速率的换算与门槛保留。
 - 其余通过项的真机判定（吞吐、时延、丢包、隔离、协议状态等）与台架/真机接入全部清单见[真机测试清单](real-device-checklist.md)。
 
 真机阶段的通过标准与禁止事项见[真机测试清单](real-device-checklist.md)。

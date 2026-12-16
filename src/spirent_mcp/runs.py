@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import csv
-import ipaddress
 import json
 import os
 import re
@@ -17,11 +16,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from . import benchmark_xml, live_results
+from . import benchmark_xml, convergence, fib, http_test, live_results, methodology
 from .bridge.tcl_bridge import TclBridge
 from .core.errors import MCPError
 from .core.safety import allowlisted, validate_chassis
 from .core.tcl import tcl_value
+from .fib_results import judgment
 from .native_xml import check_objects_export
 from .native_xml import verified_scope as native_verified_scope
 from .report_docx import (
@@ -38,8 +38,14 @@ from .verdict import build_wiring_summary, evaluate_verdict
 ROOT = Path(__file__).resolve().parents[2]
 RUNS = ROOT / "output" / "runs"
 VENDOR = Path(__file__).with_name("vendor")
+OFFLINE_PROTOCOLS = {
+    "methodology": methodology.check_export,
+    "convergence": convergence.check_export,
+    "fib": fib.check_export,
+    "http": http_test.check_export,
+}
 SCRIPTS = {"rfc2544": "bench", "rfc2889": "bench", "traffic": "traffic",
-           "protocol": "traffic", "native": "native"}
+           "protocol": "traffic", "native": "native", **{m: m for m in OFFLINE_PROTOCOLS}}
 DUPLICATE_WAIT_SECONDS = 300.0
 SAVE_JSON_ATTEMPTS = 3
 LIVE_POLL_SECONDS = 1.0
@@ -48,7 +54,6 @@ LIVE_PROTOCOL_TIMEOUT_SECONDS = 60.0
 
 
 _SPEED_RE = re.compile(r"SPEED_(\d+(?:[._]\d+)?)\s*(K|M|G)", re.IGNORECASE)
-_PORT_RE = re.compile(r"^[1-9][0-9]*/[1-9][0-9]*$")
 _SPEED_MULTIPLIERS = {"K": 1_000, "M": 1_000_000, "G": 1_000_000_000}
 
 
@@ -64,67 +69,37 @@ def parse_line_speed_bps(status: str | None) -> int | None:
     return int(round(number * _SPEED_MULTIPLIERS[unit]))
 
 
-def _is_custom_chassis(lab: str) -> bool:
-    target = lab.strip() if isinstance(lab, str) else ""
-    if not target:
-        return False
-    try:
-        ipaddress.ip_address(target)
-        return True
-    except ValueError:
-        return "." in target and not target.startswith(".") and not target.endswith(".")
-
-
 def labs() -> dict:
     return json.loads((ROOT / "config" / "labs.json").read_text(encoding="utf-8"))
+
+
+def _profile(lab: str, mode: str) -> dict:
+    profiles = labs()
+    profile = profiles.get(lab)
+    if profile is None and mode == "live":
+        # A chassis address is a shorthand only for one already configured live lab.
+        matches = [p for p in profiles.values()
+                   if p.get("mode") == "live" and p["chassis"] == lab]
+        if len(matches) == 1:
+            profile = matches[0]
+    if profile is None:
+        raise ValueError(f"Unknown lab {lab!r}. Choose a configured lab from stc_labs.")
+    configured = profile.get("mode", "offline")
+    if configured != mode:
+        raise ValueError(f"Lab {lab!r} is configured for mode={configured!r}, not {mode!r}.")
+    if not profile["ports"]:
+        raise ValueError("No ports configured for this lab.")
+    return profile
 
 
 def resolve_lab_profile(
     lab: str, ports: list[str], mode: str = "offline",
 ) -> tuple[dict, str]:
-    """Resolve either a configured lab profile or a live user-supplied chassis IP."""
-    profile = labs().get(lab)
-    if profile:
-        if profile.get("mode", "offline") != mode:
-            raise ValueError(
-                f"Lab {lab!r} is configured for mode={profile.get('mode')!r}, not {mode!r}."
-            )
-        if not ports or len(set(ports)) != len(ports) or not profile["ports"]:
-            raise ValueError("Supply distinct ports from the lab profile.")
-        allowlisted(ports, profile["ports"])
-        return deepcopy(profile), validate_chassis(profile["chassis"])
-
-    if mode == "live" and _is_custom_chassis(lab):
-        chassis = validate_chassis(lab)
-        if not ports or len(set(ports)) != len(ports):
-            raise ValueError("Supply distinct ports for live chassis execution.")
-        bad = [port for port in ports if not _PORT_RE.fullmatch(port)]
-        if bad:
-            raise ValueError(f"Invalid port identifiers: {bad}")
-        dynamic = {
-            "description": f"Dynamic live chassis {chassis} (port speed measured on attach).",
-            "chassis": chassis,
-            "ports": list(ports),
-            "port_speed_bps": dict.fromkeys(ports),
-            "mode": "live",
-            "break_locks": False,
-            "dynamic_chassis": True,
-        }
-        return dynamic, chassis
-
-    if _is_custom_chassis(lab) and mode != "live":
-        raise ValueError(
-            f"Lab {lab!r} is a custom chassis target and requires mode='live'."
-        )
-    raise ValueError(
-        f"Unknown lab {lab!r}. See stc_labs, or supply a chassis IP with mode='live'."
-    )
-
-
-def _validate_lab_profile(
-    lab: str, ports: list[str], mode: str = "offline",
-) -> tuple[dict, str]:
-    return resolve_lab_profile(lab, ports, mode)
+    profile = _profile(lab, mode)
+    if not ports or len(set(ports)) != len(ports):
+        raise ValueError("Supply distinct ports from the lab profile.")
+    allowlisted(ports, profile["ports"])
+    return profile, validate_chassis(profile["chassis"])
 
 
 def validate_lab(lab: str, ports: list[str], mode: str = "offline") -> str:
@@ -133,7 +108,9 @@ def validate_lab(lab: str, ports: list[str], mode: str = "offline") -> str:
 
 def probe_chassis(chassis: str) -> dict:
     """Read-only chassis & port ownership inventory via ChassisConnect (never reserves ports)."""
-    target = validate_chassis(chassis)
+    profile = _profile(chassis, "live")
+    target = validate_chassis(profile["chassis"])
+    RUNS.parent.mkdir(parents=True, exist_ok=True)
     runtime = discover_runtime()
     with tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="tc-probe-") as tmp:
         cwd = Path(tmp)
@@ -152,40 +129,12 @@ def probe_chassis(chassis: str) -> dict:
             bridge.close()
 
     data = json.loads(raw)
-    ports = data.get("ports") or []
-    available_ports: list[str] = []
-    in_use_or_connected: list[dict] = []
-    for item in ports:
-        is_avail = (
-            item.get("pg_status") == "MODULE_STATUS_UP"
-            and item.get("ownership_state") == "OWNERSHIP_STATE_AVAILABLE"
-            and item.get("reserved_by_user") != "true"
-            and item.get("peer_alive") != "true"
-        )
-        item["available_for_live"] = is_avail
-        if is_avail:
-            available_ports.append(item["port"])
-        elif item.get("ownership_state") != "OWNERSHIP_STATE_AVAILABLE" or item.get("peer_alive") == "true":  # noqa: E501
-            in_use_or_connected.append({
-                "port": item.get("port"),
-                "ownership_state": item.get("ownership_state"),
-                "owner_user": item.get("owner_user") or "",
-                "owner_host": item.get("owner_host") or "",
-                "peer_chassis": item.get("peer_chassis") or "",
-                "peer_port": item.get("peer_port") or "",
-                "peer_alive": item.get("peer_alive"),
-            })
+    ports = [p for p in data["ports"] if p["port"] in profile["ports"]]
     return {
-        "chassis": data.get("chassis") or [],
-        "modules": data.get("modules") or [],
+        **data,
         "ports": ports,
-        "available_ports": available_ports,
-        "in_use_or_connected_ports": in_use_or_connected,
-        "note": (
-            "Read-only inventory via ChassisConnect (no ports were reserved). "
-            "Pass lab='<chassis_ip>' with mode='live' and only select from available_ports "
-            "unless the user explicitly confirms otherwise."
-        ),
+        "available_ports": [p["port"] for p in ports if p["available_for_live"]],
+        "in_use_or_connected_ports": [p for p in ports if not p["available_for_live"]],
     }
 
 
@@ -255,6 +204,10 @@ def _recover_receipt(run_id: str, folder: Path) -> dict:
     }
     if exported:
         receipt["xml"] = str(xml)
+    if mode == "live":
+        # The XML is published before live execution and contains no stop evidence.
+        receipt.update(state="error", sanity={},
+                       error="Missing live receipt. Traffic and port release status unknown.")
     return receipt
 
 
@@ -298,6 +251,8 @@ def stop(run_id: str) -> dict:
             bridge = job.bridge
         if bridge:
             bridge.interrupt()
+    if job.receipt.done() and job.receipt.exception() is None:
+        return deepcopy(job.receipt.result())
     return status(run_id)
 
 
@@ -403,7 +358,9 @@ def run(
 ) -> dict:
     if mode not in {"offline", "live"}:
         raise ValueError(f"Unsupported mode {mode!r}. Expected 'offline' or 'live'.")
-    profile, chassis = _validate_lab_profile(lab, params["ports"], mode)
+    if mode == "live" and method in OFFLINE_PROTOCOLS:
+        raise ValueError(f"{method} supports offline configuration only")
+    profile, chassis = resolve_lab_profile(lab, params["ports"], mode)
     if mode == "live":
         if method == "traffic" and not params.get("duration_sec"):
             raise ValueError("Live fixed-rate traffic requires duration_sec.")
@@ -473,6 +430,8 @@ def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
     elif method in {"traffic", "protocol"}:
         sanity["traffic_paths"] = check_traffic_export(pending, params)
         sanity["verified_scope"] = traffic_verified_scope(params)
+    elif method in OFFLINE_PROTOCOLS:
+        sanity.update(OFFLINE_PROTOCOLS[method](pending, params))
     elif method == "native":
         kind = params["kind"]
         if kind == "broadcast_forwarding":
@@ -496,7 +455,7 @@ def _verify_export(method: str, pending: Path, params: dict, cwd: Path) -> dict:
             # The recipe-specific XML check already verified all parameters and endpoints.
             meta["unverified_args"] = []
             sanity.update(meta)
-    if "threshold" in params or "max_loss_pct" in params:
+    if {"threshold", "max_loss_pct", "max_latency_us"} & params.keys():
         sanity["thresholds_in_xml"] = False
     return sanity
 
@@ -638,6 +597,8 @@ def _run_live_execution(
     )
     sanity["port_links"] = json.loads(links_json)
     _apply_detected_port_speeds(profile, method, params, sanity)
+    if job.cancelled:
+        return []
 
     if method in {"rfc2544", "rfc2889"}:
         bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
@@ -705,6 +666,8 @@ def _run_live_execution(
             "stage2_native_live_kind $::stage2_ports",
             timeout_s=30, start_if_needed=False,
         ).strip()
+        if job.cancelled:
+            return []
         if exec_kind == "sequencer":
             bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
             sanity["traffic_sent"] = True
@@ -734,48 +697,47 @@ def _run_live_execution(
     return []
 
 
-def _emergency_release(
-    runtime, chassis: str, ports: list[str], cwd: Path, log: Path, revoke_owner: bool = True,
-) -> dict:
+def _emergency_release(runtime, chassis: str, ports: list[str], cwd: Path, log: Path) -> dict:
     """Release reserved chassis ports in a fresh Tcl process if the main bridge died."""
-    env = runtime.environment(cwd)
-    env["STC_DEFER_PACKAGE_LOAD"] = "1"
-    emergency = TclBridge(
-        str(runtime.tclsh), str(runtime.app), env=env, cwd=cwd, log_path=log, boot_timeout=30,
-    )
+    emergency = None
     try:
+        env = runtime.environment(cwd)
+        env["STC_DEFER_PACKAGE_LOAD"] = "1"
+        emergency = TclBridge(
+            str(runtime.tclsh), str(runtime.app), env=env, cwd=cwd, log_path=log, boot_timeout=30,
+        )
         emergency.start()
         script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
-        revoke_flag = 1 if revoke_owner else 0
         script += [
             f"source {literal((VENDOR / 'session.tcl').as_posix())}",
-            f"stage2_emergency_release {literal(chassis)} {literal(ports)} {revoke_flag}",
+            f"stage2_emergency_release {literal(chassis)} {literal(ports)}",
         ]
-        return json.loads(emergency.eval("\n".join(script), timeout_s=30, start_if_needed=False))
+        result = json.loads(emergency.eval("\n".join(script), timeout_s=30, start_if_needed=False))
+        if not isinstance(result, dict):
+            raise ValueError(f"Invalid release receipt: {result!r}")
+        return result
     except Exception as exc:
         _append_log(log, f"emergency port release failed: {exc}")
         return {"ports_released": False, "errors": [str(exc)]}
     finally:
-        with_exc = None
         try:
-            emergency.close()
+            if emergency is not None:
+                emergency.close()
         except Exception as exc:
-            with_exc = exc
-        if with_exc is not None:
-            _append_log(log, f"emergency bridge close warning: {with_exc}")
+            _append_log(log, f"emergency bridge close warning: {exc}")
 
 
 def _release_live_session(
     bridge: TclBridge | None, runtime, chassis: str, ports: list[str],
-    cwd: Path, sanity: dict, log: Path, revoke_owner: bool = True,
+    cwd: Path, sanity: dict, log: Path,
 ) -> Exception | None:
-    """Stop any live traffic/sequencer/protocols and release chassis ports reliably."""
-    released = False
+    """Only the original session can observe a stop. Release is separate evidence."""
+    sanity.update(stopped_observed=False, ports_released=False)
     if bridge is not None:
         try:
             cleanup = json.loads(bridge.eval(
-                "set _s [stage2_live_stop]; "
                 "set _p [expr {[info exists ::stage2_ports] ? $::stage2_ports : {}}]; "
+                f"set _s [stage2_live_stop $_p {literal(ports)}]; "
                 f"set _r [stage2_live_release {literal(chassis)} {literal(ports)} $_p]; "
                 "stage2_json_obj [list stop $_s release $_r]",
                 timeout_s=30, start_if_needed=False,
@@ -783,31 +745,32 @@ def _release_live_session(
             stop_info = cleanup.get("stop", {})
             rel_info = cleanup.get("release", {})
             sanity["stop_receipt"] = stop_info
-            sanity["stopped_observed"] = bool(stop_info.get("stopped_observed", False))
-            released = bool(rel_info.get("ports_released", False))
-            sanity["ports_released"] = released
+            sanity["release_receipt"] = rel_info
+            sanity["stopped_observed"] = (
+                stop_info.get("stopped_observed") is True and not stop_info.get("errors")
+            )
+            sanity["ports_released"] = rel_info.get("ports_released") is True
             if rel_info.get("errors"):
                 _append_log(log, f"live release errors: {rel_info['errors']}")
         except Exception as exc:
+            sanity["cleanup_error"] = _failure_text(exc)
             _append_log(log, f"graceful live stop/release failed: {exc}")
-    if not released and bridge is not None:
+    if not sanity["ports_released"] and bridge is not None:
         try:
             bridge.close()
         except Exception as exc:
             _append_log(log, f"bridge close before emergency release warning: {exc}")
-    if not released and runtime is not None and cwd is not None:
-        fallback = _emergency_release(
-            runtime, chassis, ports, cwd, log, revoke_owner=revoke_owner,
-        )
-        sanity["ports_released"] = bool(fallback.get("ports_released", False))
+    if not sanity["ports_released"] and runtime is not None and cwd is not None:
+        fallback = _emergency_release(runtime, chassis, ports, cwd, log)
         sanity["emergency_release"] = fallback
-        if isinstance(fallback.get("stop"), dict) and "stopped_observed" in fallback["stop"]:
-            sanity["stopped_observed"] = bool(fallback["stop"]["stopped_observed"])
-        elif "stopped_observed" not in sanity and sanity["ports_released"]:
-            sanity["stopped_observed"] = False
-        if not sanity["ports_released"]:
-            return RuntimeError(f"Failed to release chassis ports {ports}: {fallback}")
-    return None
+        sanity["ports_released"] = fallback.get("ports_released") is True
+    errors = []
+    if not sanity["stopped_observed"]:
+        detail = sanity.get("cleanup_error") or sanity.get("stop_receipt", {})
+        errors.append(f"Live stop not confirmed for {ports}: {detail}")
+    if not sanity["ports_released"]:
+        errors.append(f"Failed to release chassis ports {ports}: {sanity.get('emergency_release')}")
+    return RuntimeError(" ".join(errors)) if errors else None
 
 
 def _execute(
@@ -838,7 +801,6 @@ def _execute(
     verified = False
     session_opened = False
     live_open_attempted = False
-    break_locks = 0
     rows: list[dict] = []
     failure: Exception | None = None
     rel_err: Exception | None = None
@@ -862,13 +824,20 @@ def _execute(
             job.bridge = bridge
         bridge.start()
         modules = [VENDOR / "session.tcl", VENDOR / (SCRIPTS[method] + ".tcl")]
-        if mode == "live" and method == "native":
-            modules.append(VENDOR / "traffic.tcl")
+        if method == "fib" or (mode == "live" and method == "native"):
+            modules.insert(1, VENDOR / "traffic.tcl")
         script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
         script += [f"source {literal(p.as_posix())}" for p in modules]
         native_readback = ""
         if method == "native" and "steps" in params:
             native_readback = " " + literal(cwd.as_posix())
+        elif method == "fib" and params.get("kind") == "ospf_fib_search":
+            native_readback = " " + literal(json.dumps(judgment(params["route_count"])))
+        elif method == "methodology":
+            case_file = folder / "methodology.json"
+            save_json(case_file, methodology.test_case(params))
+            result["test_case_json"] = str(case_file)
+            native_readback = " " + literal(case_file.as_posix())
 
         if mode == "offline":
             script += [
@@ -881,15 +850,18 @@ def _execute(
             result["sanity"] = _verify_export(method, pending, params, cwd)
             verified = True
         else:
-            break_locks = 1 if (profile or {}).get("break_locks") else 0
+            if job.cancelled:
+                raise InterruptedError()
             open_script = script + [
                 f"set ::stage2_ports [stage2_open {literal(chassis)} "
-                f"{literal(params['ports'])} \"live\" {break_locks}]",
+                f"{literal(params['ports'])} \"live\"]",
             ]
             live_open_attempted = True
             open_out = bridge.eval("\n".join(open_script), timeout_s=120, start_if_needed=False)
             _append_log(log, open_out)
             session_opened = True
+            if job.cancelled:
+                raise InterruptedError()
             cfg_script = [
                 f"puts [stage2_{method} {literal(params)} $::stage2_ports{native_readback}]",
                 f"stage2_save {literal(pending.as_posix())}",
@@ -911,27 +883,17 @@ def _execute(
     except Exception as exc:
         failure = exc
     finally:
-        should_release = mode == "live" and (
-            session_opened
-            or (
-                live_open_attempted
-                and (
-                    job.cancelled
-                    or isinstance(failure, TimeoutError)
-                    or (
-                        isinstance(failure, MCPError)
-                        and failure.code in {"E_TCL_TIMEOUT", "E_TCL_INTERRUPTED", "E_TCL_DIED"}
-                    )
-                )
-            )
-        )
-        if should_release:
+        if session_opened:
             rel_err = _release_live_session(
                 bridge, runtime, chassis, params["ports"], cwd, result["sanity"], log,
-                revoke_owner=bool(session_opened or break_locks),
             )
-            if failure is None and rel_err is not None:
-                failure = rel_err
+        elif live_open_attempted:
+            result["sanity"].update(stopped_observed=False, ports_released=False)
+            rel_err = RuntimeError("Port reservation and release unconfirmed after failed open.")
+        if rel_err is not None:
+            if failure is not None and not isinstance(failure, InterruptedError):
+                rel_err = RuntimeError(f"{_failure_text(failure)}. {rel_err}")
+            failure = rel_err
         try:
             if bridge:
                 bridge.close()
@@ -944,11 +906,13 @@ def _execute(
             _clean_scratch(scratch, log)
         with _lock:
             if job.cancelled:
-                result.update(state="stopped", rows=rows)
+                result.update(state="stopped", cancelled=True, rows=rows)
+                if mode == "live" and not live_open_attempted:
+                    result["state"] = "cancelled"
                 if verified:
                     result["params"] = params
                 if rel_err is not None:
-                    result["error"] = _failure_text(rel_err)
+                    result.update(state="error", error=_failure_text(rel_err))
             elif verified:
                 if rows:
                     result["rows"] = rows
@@ -1056,7 +1020,7 @@ def export_docx_bundle(
         case_params = receipt.get("params") or manifest.get("params") or {}
         case_mode = receipt.get("mode") or manifest.get("mode") or "offline"
         case_profile = deepcopy(all_labs.get(lab_name)) if lab_name in all_labs else None
-        if case_profile is None and _is_custom_chassis(lab_name):
+        if case_profile is None and case_mode == "live" and "." in lab_name:
             case_profile = {
                 "chassis": lab_name,
                 "ports": list(case_params.get("ports") or []),

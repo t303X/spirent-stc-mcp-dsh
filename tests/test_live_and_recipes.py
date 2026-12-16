@@ -13,7 +13,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from pydantic import ValidationError
 
 from spirent_mcp import benchmark_xml, native_plan, runs, server, traffic_xml, verdict
-from spirent_mcp.bench_models import RFC2544
+from spirent_mcp.bench_models import RFC2544, RFC2889
 from spirent_mcp.bridge.tcl_bridge import TclBridge
 from spirent_mcp.traffic_models import Protocol, Traffic
 
@@ -436,6 +436,54 @@ def test_errored_filtering_and_igmpv2_validation_and_xml(monkeypatch, tmp_path):
     assert igmp_sanity["igmp_version"] == "IGMP_V2"
 
 
+def test_silent_requires_transmission_and_valid_signature_counter(vlan_broadcast):
+    vlan_broadcast["streams"][0]["rx_ports"] = []
+    params = Traffic.model_validate({
+        **vlan_broadcast, "expect": {"1/2": "silent"}, "duration_sec": 10,
+    }).model_dump(exclude_none=True)
+    silent = {"row_type": "port", "port": "1/2", "rx_sig_frames": 0}
+    sent = {"row_type": "stream", "tx_port": "1/1", "rx_ports": [], "tx_frames": 100}
+    assert verdict.evaluate_verdict("traffic", params, [silent, sent])[0] == "PASS"
+    for rows in (
+        [silent], [silent, {**sent, "tx_frames": 0}], [silent, {**sent, "tx_frames": None}],
+        [silent, {**sent, "tx_port": "1/3"}], [sent, {"row_type": "port", "port": "1/2"}],
+        [sent, {**silent, "rx_sig_frames": None}], [sent, {**silent, "rx_sig_frames": "NaN"}],
+    ):
+        status, details = verdict.evaluate_verdict("traffic", params, rows)
+        assert status == "NOT_EVALUATED" and details["missing"]
+    assert verdict.evaluate_verdict(
+        "protocol", {**params, "require_protocol_up": False}, [silent],
+    )[0] == "NOT_EVALUATED"
+
+
+def test_rfc_verdict_requires_each_requested_size_load_and_trial():
+    params = RFC2544(
+        ports=["1/1", "1/2"], test_type="throughput", frame_sizes=[64, 1518],
+        threshold={"metric": "throughput_pct", "comparison": "at_least", "value": 95},
+    ).model_dump(exclude_none=True)
+    row = {"frame_size": 64, "trial": 1, "throughput_pct": 100}
+    status, details = verdict.evaluate_verdict("rfc2544", params, [row, row])
+    assert status == "NOT_EVALUATED"
+    assert details["missing_point"] == {"frame_size": 1518, "trial": 1}
+    assert verdict.evaluate_verdict(
+        "rfc2544", {**params, "threshold": None}, [row],
+    )[0] == "OBSERVED"
+
+    params = RFC2889(
+        ports=["1/1", "1/2"], test_type="max_forwarding", frame_sizes=[64, 128],
+        loads_pct=[10, 50], trials=2,
+        threshold={"metric": "forwarding_fps", "comparison": "at_least", "value": 100},
+    ).model_dump(exclude_none=True)
+    rows = [
+        {"frame_size": size, "iteration": trial, "load_pct": load, "forwarding_fps": 150}
+        for size in (64, 128) for trial in (1, 2) for load in (10, 50)
+    ]
+    assert verdict.evaluate_verdict("rfc2889", params, rows)[0] == "PASS"
+    status, details = verdict.evaluate_verdict("rfc2889", params, rows[:-1])
+    assert status == "NOT_EVALUATED"
+    assert details["missing_point"] == {"frame_size": 128, "load_pct": 50, "trial": 2}
+
+
 def test_verdict_evaluation_and_wiring_summary():
     assert verdict.evaluate_verdict("rfc2544", {}, [])[0] == "NOT_EVALUATED"
     assert verdict.evaluate_verdict(
@@ -470,10 +518,11 @@ def test_verdict_evaluation_and_wiring_summary():
         {"row_type": "protocol", "protocol": "dhcp", "port": "1/3",
          "currently_bound": 5, "num_sessions": 5},
         {"row_type": "port", "port": "1/2", "rx_sig_frames": 50},
-        {"row_type": "stream", "rx_ports": ["1/2"], "tx_frames": 50, "frame_loss_pct": 0.0},
+        {"row_type": "stream", "tx_port": "1/1", "rx_ports": ["1/2"], "tx_frames": 50},
     ]
     assert verdict.evaluate_verdict(
-        "protocol", {"streams": [{"tx_port": "1/1"}], "expect": {"1/2": "receive"}}, proto_rows,
+        "protocol", {"streams": [{"tx_port": "1/1", "rx_ports": ["1/2"]}],
+                     "expect": {"1/2": "receive"}}, proto_rows,
     )[0] == "PASS"
     assert verdict.evaluate_verdict(
         "protocol",
@@ -486,7 +535,7 @@ def test_verdict_evaluation_and_wiring_summary():
         "rfc2544",
         {"threshold": {"metric": "throughput_pct", "comparison": "at_least", "value": 95}},
         [{"throughput_pct": 100.0}, {"frame_size": 128}],
-    )[0] == "FAIL"
+    )[0] == "NOT_EVALUATED"
     assert verdict.evaluate_verdict(
         "native",
         {"threshold": {"metric": "join_latency_us", "comparison": "at_most", "value": 500}},
@@ -517,9 +566,11 @@ def test_verdict_evaluation_and_wiring_summary():
             "currently_bound": 2, "num_sessions": 5,
         },
     ])[0] == "FAIL"
-    assert verdict.evaluate_verdict("protocol", {}, [
-        {"row_type": "port", "port": "1/1", "rx_sig_frames": 1},
-    ])[0] == "FAIL"
+    sessions = {"sessions": [{"protocol": "bgp", "port": "1/1"},
+                             {"protocol": "ospf", "port": "1/2"}]}
+    assert verdict.evaluate_verdict("protocol", sessions, proto_rows[:1])[0] == "NOT_EVALUATED"
+    assert verdict.evaluate_verdict("protocol", sessions, proto_rows[:2])[0] == "PASS"
+    assert verdict.evaluate_verdict("protocol", sessions, proto_rows[3:])[0] == "NOT_EVALUATED"
 
     # Empty rx_by_port must not reject valid expect=receive streams
     assert verdict.evaluate_verdict(
@@ -801,7 +852,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert res_err["verdict"] == "NOT_EVALUATED"
     assert res_err["sanity"]["ports_released"] is True
 
-    # 3. Stop / panic triggers graceful live cleanup & emergency fallback if bridge release fails
+    # 3. A fallback release cannot observe the original session's traffic.
     bridge_stop = Mock(spec=TclBridge)
     emergency = Mock(spec=TclBridge)
     polling_started = threading.Event()
@@ -822,7 +873,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
 
     bridge_stop.eval.side_effect = eval_stop
     emergency.eval.return_value = json.dumps({
-        "stop": {"stopped_observed": True}, "ports_released": True, "errors": [],
+        "ports_released": True, "errors": [],
     })
     _live_mock_runtime(monkeypatch, tmp_path / "s", bridge_stop, [emergency])
     monkeypatch.setattr(runs, "_verify_export", Mock(return_value={"xml_fields_verified": True}))
@@ -835,11 +886,13 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     panic_res = runs.panic()
     worker.join(timeout=5)
     assert panic_res["mode"] == "live"
-    assert out["state"] == "stopped"
-    assert out["sanity"]["stopped_observed"] is True
+    assert out["state"] == "error"
+    assert out["cancelled"] is True
+    assert "primary bridge lost" in out["error"]
+    assert out["sanity"]["stopped_observed"] is False
     assert out["sanity"]["ports_released"] is True
     assert out["sanity"]["emergency_release"]["ports_released"] is True
-    assert Path(out["docx"]).is_file()
+    assert "docx" not in out
     bridge_stop.close.assert_called()
     bridge_stop.interrupt.assert_not_called()
 
@@ -875,9 +928,8 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert res_rf["sanity"]["ports_released"] is False
     assert "Failed to release" in res_rf["error"]
 
-    # 5. Live open timeout uses revoke_owner=0 in emergency cleanup (never revoking other owners)
+    # 5. A timed-out open has no confirmed reservation. Do not release by location.
     bridge_open_to = Mock(spec=TclBridge)
-    emerg_open = Mock(spec=TclBridge)
 
     def eval_open_to(cmd: str, **_kwargs):
         if "stage2_open" in cmd:
@@ -885,14 +937,15 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
         return "OK"
 
     bridge_open_to.eval.side_effect = eval_open_to
-    emerg_open.eval.return_value = json.dumps({"ports_released": True, "errors": []})
-    _live_mock_runtime(monkeypatch, tmp_path / "ot", bridge_open_to, [emerg_open])
+    _live_mock_runtime(monkeypatch, tmp_path / "ot", bridge_open_to)
     res_ot = runs.run("rfc2544", "live-demo", params, "live")
     assert res_ot["state"] == "error"
-    assert (
-        'stage2_emergency_release "10.0.0.10" [list "1/1" "1/2"] 0'
-        in emerg_open.eval.call_args.args[0]
-    )
+    bridge_open_to.eval.assert_called_once()
+    runs.TclBridge.assert_called_once()
+    assert res_ot["sanity"]["stopped_observed"] is False
+    assert res_ot["sanity"]["ports_released"] is False
+    assert "tcl command timed out" in res_ot["error"]
+    assert "reservation" in res_ot["error"]
 
     # 6. Streamless protocol & traffic live lifecycle paths execute cleanly
     bridge_proto = Mock(spec=TclBridge)
@@ -1138,7 +1191,42 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert res_nat["sanity"]["xml_fields_verified"] is True
     assert Path(res_nat["docx"]).is_file()
 
-    # Cancelled run with failed release still marks state=stopped AND surfaces release error
+
+def test_cancel_before_open_is_not_an_observed_live_stop(monkeypatch, tmp_path):
+    bridge = Mock(spec=TclBridge)
+    _live_mock_runtime(monkeypatch, tmp_path, bridge)
+
+    def cancel_while_starting():
+        with runs._lock:
+            (job,) = runs._jobs.values()
+            runs._mark_cancelled(job)
+
+    bridge.start.side_effect = cancel_while_starting
+    result = runs.run("rfc2544", "live-demo", {"ports": ["1/1", "1/2"]}, "live")
+    assert result["state"] == "cancelled"
+    assert "stopped_observed" not in result["sanity"]
+    bridge.eval.assert_not_called()
+
+
+def test_live_xml_without_receipt_cannot_confirm_traffic_or_release(monkeypatch, tmp_path):
+    monkeypatch.setattr(runs, "RUNS", tmp_path)
+    folder = tmp_path / "20261201T000000Z-abcdef012345"
+    folder.mkdir()
+    (folder / "params.json").write_text('{"mode":"live"}', encoding="utf-8")
+    (folder / "config.xml").write_text("<StcSystem/>", encoding="utf-8")
+    result = runs.status(folder.name)
+    assert result["state"] == "error"
+    assert result["sanity"] == {}
+    assert "unknown" in result["error"]
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+@pytest.mark.parametrize("released", [True, False])
+def test_live_cancel_requires_observed_stop_and_release(monkeypatch, tmp_path, stopped, released):
+    params = RFC2544(ports=["1/1", "1/2"], test_type="throughput").model_dump(
+        mode="json", exclude_none=True,
+    )
+    monkeypatch.setattr(runs, "_verify_export", Mock(return_value={"xml_fields_verified": True}))
     bridge_cf = Mock(spec=TclBridge)
     emerg_cf = Mock(spec=TclBridge)
     cf_poll = threading.Event()
@@ -1155,8 +1243,8 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
             return json.dumps({"running": True, "state": "RUNNING"})
         if "stage2_live_release" in cmd:
             return json.dumps({
-                "stop": {"stopped_observed": False, "errors": []},
-                "release": {"ports_released": False, "errors": ["locked"]},
+                "stop": {"stopped_observed": stopped, "errors": []},
+                "release": {"ports_released": released, "errors": [] if released else ["locked"]},
             })
         return "OK"
 
@@ -1169,9 +1257,15 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert cf_poll.wait(timeout=3)
     runs.panic()
     w_cf.join(timeout=5)
-    assert out_cf["state"] == "stopped"
-    assert "Failed to release" in out_cf["error"]
-    assert out_cf["sanity"]["ports_released"] is False
+    assert runs.status(out_cf["run_id"]) == out_cf
+    assert out_cf["cancelled"] is True
+    assert out_cf["state"] == ("stopped" if stopped and released else "error")
+    assert out_cf["sanity"]["stopped_observed"] is stopped
+    assert out_cf["sanity"]["ports_released"] is released
+    if not stopped:
+        assert "Live stop not confirmed" in out_cf["error"]
+    if not released:
+        assert "Failed to release" in out_cf["error"]
 
 
 def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
@@ -1193,7 +1287,8 @@ def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
         namespace eval ::stc {
             proc get {h attr} {
                 switch -- "$h:$attr" {
-                    "system1:-children-Sequencer" {return ""}
+                    "system1:-children-Sequencer" {return "seq1"}
+                    "seq1:-State" {return "IDLE"}
                     "system1:-children-Project" {return "project1"}
                     "project1:-children-Port" {return "port1"}
                     "port1:-Location" {return "//10.0.0.1/1/1"}
@@ -1204,12 +1299,17 @@ def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
                     default {return ""}
                 }
             }
+            proc perform {cmd args} {
+                if {$cmd eq "GetObjectsCommand"} {return [dict create -ObjectList {}]}
+                error "unexpected command: $cmd"
+            }
         }
-        set stop_out [stage2_live_stop]
+        set stop_out [stage2_live_stop {port1} {1/1}]
         set poll_out [stage2_traffic_live_poll {port1}]
         stage2_json_obj [list stop $stop_out poll $poll_out]
         """
         parsed = json.loads(bridge.eval(stub, timeout_s=15, start_if_needed=False))
+        assert parsed["stop"]["stopped_observed"] is True
         assert parsed["stop"]["generator_states"] == {"1/1": "STOPPED"}
         assert parsed["stop"]["analyzer_states"] == {"1/1": "STOPPED"}
         assert parsed["poll"]["generator_states"] == {"1/1": "STOPPED"}
@@ -1226,18 +1326,21 @@ def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
                     "seq1:-TestState" {return "NONE"}
                     "seq1:-CurrentCommand" {return "cmd1"}
                     "system1:-children-Project" {return "project1"}
-                    "project1:-children-Port" {return ""}
+                    "port1:-children-Generator" {return "gen1"}
+                    "port1:-children-Analyzer" {return "ana1"}
+                    "gen1:-State" - "ana1:-State" {return "STOPPED"}
                     default {return ""}
                 }
             }
             proc perform {cmd args} {
                 variable seq_state
                 if {$cmd eq "SequencerStop"} {set seq_state "IDLE"}
+                if {$cmd eq "GetObjectsCommand"} {return [dict create -ObjectList {}]}
                 return [dict create -State COMPLETED]
             }
         }
         set poll_wait [stage2_sequencer_live_poll]
-        set stop_wait [stage2_live_stop]
+        set stop_wait [stage2_live_stop {port1} {1/1}]
         set poll_idle [stage2_sequencer_live_poll]
         stage2_json_obj [list poll_wait $poll_wait stop_wait $stop_wait poll_idle $poll_idle]
         """
@@ -1247,6 +1350,28 @@ def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
         assert seq_res["stop_wait"]["stopped_observed"] is True
         assert seq_res["stop_wait"]["sequencer_state"] == "IDLE"
         assert seq_res["poll_idle"]["running"] is False
+
+        # Unknown, missing and unreadable states are never evidence of a stop.
+        fail_stub = r"""
+        namespace eval ::stc {
+            rename get get_known
+            proc get {h attr} {
+                if {"$h:$attr" eq $::missing} {error "missing $::missing"}
+                return [get_known $h $attr]
+            }
+        }
+        set results {}
+        foreach missing {seq1:-State port1:-children-Generator gen1:-State ana1:-State} {
+            lappend results [stage2_live_stop {port1} {1/1}]
+        }
+        lappend results [stage2_live_stop {} {1/1}]
+        stage2_json_arr $results
+        """
+        failed = json.loads(bridge.eval(fail_stub, timeout_s=15, start_if_needed=False))
+        assert all(row["stopped_observed"] is False and row["errors"] for row in failed)
+        assert "missing seq1:-State" in failed[0]["errors"][0]
+        assert failed[2]["generator_states"] == {"1/1": ""}
+        assert failed[3]["analyzer_states"] == {"1/1": ""}
 
         # Regression: 100% loss (rx_frames=0) must not be masked by DroppedFrameCount=0.
         loss_stub = r"""
@@ -1291,51 +1416,53 @@ def test_vendor_tcl_json_map_keys_are_not_double_quoted(tmp_path):
         assert srow["frame_lost"] == 512.0
         assert srow["frame_loss_pct"] == 100.0
 
-        # Regression: stage2_emergency_release must not pass -RevokeOwner to ReleasePort,
-        # and only falls back to ReservePort -RevokeOwner TRUE when revoke_owner=1.
+        # Missing analyzer results and unreadable counts must not produce a measured zero.
+        assert rows[1]["rx_sig_frames"] is None
+        unreadable = r"""
+        rename ::stc::get ::stc::get_saved
+        proc ::stc::get {h attr} {
+            if {$attr eq "-FrameCount"} {error "counts unavailable"}
+            return [::stc::get_saved $h $attr]
+        }
+        proc ::sth::traffic_stats {args} {error "no HLT statistics"}
+        stage2_traffic_live_collect {port1 port2}
+        """
+        missing = json.loads(bridge.eval(unreadable, timeout_s=15, start_if_needed=False))
+        assert missing[-1]["tx_frames"] is None and missing[-1]["rx_frames"] is None
+        assert missing[-1]["frame_loss_pct"] is None
+
+        # No fallback may reserve a port. A failed command receipt also means unreleased.
         emerg_stub = r"""
         package provide SpirentTestCenter 5.18
         namespace eval ::stc {
             variable log {}
-            variable owned 1
             proc connect {args} {return ""}
             proc disconnect {args} {return ""}
             proc perform {cmd args} {
                 variable log
-                variable owned
-                lappend log [list $cmd $args]
-                if {$cmd eq "ReleasePort"} {
-                    if {[lsearch -exact $args "-RevokeOwner"] >= 0} {
-                        error "invalid releaseportcommand attribute \"revokeowner\""
-                    }
-                    if {$owned} {error "port still owned by dead session"}
-                    return [dict create -State COMPLETED]
-                }
-                if {$cmd eq "ReservePort"} {
-                    if {[lsearch -exact $args "-RevokeOwner"] >= 0} {set owned 0}
-                    return [dict create -State COMPLETED]
-                }
-                return [dict create -State COMPLETED]
+                lappend log [stage2_json_str [list $cmd {*}$args]]
+                if {$::reply eq "busy"} {error "port still owned by another session"}
+                return [dict create -State $::reply]
             }
         }
-        set no_rev [stage2_emergency_release "10.0.0.10" {1/1 1/2} 0]
-        set with_rev [stage2_emergency_release "10.0.0.10" {1/1 1/2} 1]
-        set calls {}
-        foreach item $::stc::log {
-            lappend calls [stage2_json_str [join $item " "]]
+        set results {}
+        foreach reply {busy FAILED COMPLETED} {
+            lappend results [stage2_emergency_release "10.0.0.10" {1/1 1/2}]
         }
-        stage2_json_obj [list no_rev $no_rev with_rev $with_rev calls [stage2_json_arr $calls]]
+        stage2_json_obj [list results [stage2_json_arr $results] \
+            calls [stage2_json_arr $::stc::log]]
         """
         emerg_res = json.loads(bridge.eval(emerg_stub, timeout_s=15, start_if_needed=False))
-        assert emerg_res["no_rev"]["ports_released"] is False
-        assert emerg_res["with_rev"]["ports_released"] is True
-        assert any("ReservePort" in c and "-RevokeOwner TRUE" in c for c in emerg_res["calls"])
-        assert not any("ReleasePort" in c and "-RevokeOwner" in c for c in emerg_res["calls"])
+        busy, failed, released = emerg_res["results"]
+        assert not busy["ports_released"] and "another session" in busy["errors"][0]
+        assert not failed["ports_released"] and "FAILED" in failed["errors"][0]
+        assert released["ports_released"] is True
+        assert emerg_res["calls"] == ["ReleasePort -Location {10.0.0.10/1/1 10.0.0.10/1/2}"] * 3
     finally:
         bridge.close()
 
 
-def test_custom_chassis_resolution_probe_and_live_speed_detection(monkeypatch, tmp_path):
+def test_configured_chassis_and_live_speed_detection(monkeypatch, tmp_path):
     import asyncio
 
     assert runs.parse_line_speed_bps("SPEED_100M") == 100_000_000
@@ -1344,30 +1471,23 @@ def test_custom_chassis_resolution_probe_and_live_speed_detection(monkeypatch, t
     assert runs.parse_line_speed_bps("SPEED_10G") == 10_000_000_000
     assert runs.parse_line_speed_bps("None") is None
 
-    profile, chassis = runs.resolve_lab_profile("10.132.238.189", ["1/1", "1/2"], mode="live")
-    assert chassis == "10.132.238.189"
-    assert profile["break_locks"] is False
-    assert profile["dynamic_chassis"] is True
-    assert profile["port_speed_bps"] == {"1/1": None, "1/2": None}
+    from spirent_mcp.core.errors import MCPError
 
-    with pytest.raises(ValueError, match="requires mode='live'"):
-        runs.resolve_lab_profile("10.132.238.189", ["1/1"], mode="offline")
+    monkeypatch.setattr(runs, "discover_runtime", lambda: pytest.fail("unexpected vendor access"))
     with pytest.raises(ValueError, match="Unknown lab"):
-        runs.resolve_lab_profile("nonexistent-lab", ["1/1"], mode="live")
+        asyncio.run(server.stc_labs(chassis="192.0.2.11"))
+    with pytest.raises(ValueError, match="Unknown lab"):
+        runs.resolve_lab_profile("192.0.2.11", ["1/1"], "live")
+    with pytest.raises(ValueError, match="configured for mode"):
+        runs.probe_chassis("offline-demo")
+    monkeypatch.setattr(runs, "labs", lambda: LIVE_LAB)
+    with pytest.raises(MCPError, match="E_PORT_NOT_ALLOWLISTED"):
+        runs.resolve_lab_profile("10.0.0.10", ["1/5"], "live")
 
     async def exercise_server():
-        monkeypatch.setattr(
-            runs,
-            "probe_chassis",
-            lambda ip: {"chassis": [{"hostname": ip}], "available_ports": ["1/1", "1/2"]},
-        )
-        labs_res = await server.stc_labs(chassis="10.132.238.189")
-        assert labs_res["supports_custom_chassis_in_live"] is True
-        assert labs_res["chassis_inventory"]["available_ports"] == ["1/1", "1/2"]
-
         with pytest.raises(ValueError, match="confirmed_by_user=True"):
             await server.stc_rfc2544(
-                lab="10.132.238.189",
+                lab="10.0.0.10",
                 params=RFC2544(ports=["1/1", "1/2"], test_type="throughput"),
                 mode="live",
                 confirmed_by_user=False,
@@ -1375,7 +1495,7 @@ def test_custom_chassis_resolution_probe_and_live_speed_detection(monkeypatch, t
 
         pv = await server.stc_api(server.Preview(
             action="plan",
-            lab="10.132.238.189",
+            lab="10.0.0.10",
             mode="live",
             plan={
                 "kind": "broadcast_forwarding",
@@ -1387,8 +1507,8 @@ def test_custom_chassis_resolution_probe_and_live_speed_detection(monkeypatch, t
                 "max_pct": 90,
             },
         ))
-        assert pv["wiring"]["chassis"] == "10.132.238.189"
-        assert pv["wiring"]["ports"][0]["chassis_location"] == "10.132.238.189/1/1"
+        assert pv["wiring"]["chassis"] == "10.0.0.10"
+        assert pv["wiring"]["ports"][0]["chassis_location"] == "10.0.0.10/1/1"
 
     asyncio.run(exercise_server())
 
@@ -1421,10 +1541,11 @@ def test_custom_chassis_resolution_probe_and_live_speed_detection(monkeypatch, t
 
     bridge.eval.side_effect = eval_speed
     _live_mock_runtime(monkeypatch, tmp_path / "spd", bridge)
+    monkeypatch.setitem(LIVE_LAB["live-demo"], "port_speed_bps", {})
     monkeypatch.setattr(runs, "check_traffic_export", lambda _p, _q: ["1/1 -> 1/2"])
     monkeypatch.setattr(runs, "traffic_verified_scope", lambda _q: ["ports"])
     monkeypatch.setattr(runs, "LIVE_POLL_SECONDS", 0.01)
-    res = runs.run("traffic", "10.132.238.189", {
+    res = runs.run("traffic", "10.0.0.10", {
         "ports": ["1/1", "1/2"],
         "duration_sec": 0.02,
         "streams": [{

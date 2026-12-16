@@ -154,7 +154,10 @@ def test_native_failure_keeps_original_receipt_and_requires_fresh_confirmation(m
             await server.stc_api(confirm.model_copy(
                 update={"plan_id": revised["plan_id"], "confirmed_by_user": False},
             ))
-        runner.assert_called_once_with("native", "offline-demo", original["parameters"], "offline")
+        runner.assert_called_once_with(
+            "native", "offline-demo", original["parameters"], "offline",
+            include_charts=True, save_raw_results=True,
+        )
 
     asyncio.run(exercise())
 

@@ -10,12 +10,12 @@
 | back_to_back | 10 秒，100% 线速 | burst_frames |
 | forwarding | 30 秒，线速二分 1%–100%，10% 起始，分辨率 1%，步进参数 10% | forwarding_fps |
 | max_forwarding | 30 秒，负载 10/20/30/40/50% | forwarding_fps |
-| addr_caching | address_count 的 min_count/initial_count/max_count 为 1/20480/65536，learning_rate_fps=1000 | address_count |
-| addr_learning | learning_rate 的 mac_count=1 个地址/发送口，min_fps/initial_fps/max_fps 为 1488/1488/14880 学习帧/秒 | learning_fps |
+| addr_caching | 固定学习速率，搜索地址数。只填 `address_count={min_count:1, initial_count:20480, max_count:65536, learning_rate_fps:1000}`，不传 `learning_rate` | address_count |
+| addr_learning | 固定地址数，搜索学习速率。只填 `learning_rate={mac_count:1, min_fps:1488, initial_fps:1488, max_fps:14880}`，不传 `address_count` | learning_fps |
 
 地址容量与学习速率测试推荐使用三口 pair，按测试口、学习口、监听口填写。两口也可配置和测试，省略监听口时只能观察学习口的转发，无法核验独立监听口上的泛洪。学习帧从学习口发出，验证帧从测试口发往学习口。按 RFC 2889 §5.8 核验学习速率时，每轮保持地址数不变，验证帧应全部正确转发至学习口，若有监听口，其收到的测试泛洪帧应为零。物理线速未知时，1488 fps 只按学习帧速率表述。以满足这些条件的最高学习速率报告结果。简报只需写这一项待测条件。[RFC 2889 §5.8](https://www.rfc-editor.org/rfc/rfc2889.html#section-5.8)
 
-RFC 2544 与 RFC 2889 默认帧长 64/128/256/512/1024/1280/1518 字节（含 FCS）；RFC 2544 及 RFC 2889（`pair`/`backbone`）均默认单向、试次 1 次（`trials` 统一写“试次 N 次”或“运行 N 轮”，严禁写“往返 N 次试次”）。普通流 `traffic` 的 `frame_size` 必填，`traffic`/`protocol` 没有 `trials`/`direction` 参数。RFC 门槛可省；用户指定时填写 `threshold={metric,comparison,value}`，`comparison` 用 `at_least` 或 `at_most`。百分数负载/速率用 `0`–`100`（`> 0` 且 `<= 100`）的数字。threshold 和 max_loss_pct 只保存在运行参数及回执中，原厂 XML 不含这两个判定条件（`sanity.thresholds_in_xml=false`）。离线只保留条件，尚未判定。
+RFC 2544 与 RFC 2889 默认帧长 64/128/256/512/1024/1280/1518 字节（含 FCS）；RFC 2544 及 RFC 2889（`pair`/`backbone`）均默认单向、试次 1 次（`trials` 统一写“试次 N 次”或“运行 N 轮”，严禁写“往返 N 次试次”）。普通流 `traffic` 的 `frame_size` 必填，`traffic`/`protocol` 没有 `trials`/`direction` 参数。RFC 门槛可省；用户指定时填写 `threshold={metric,comparison,value}`，`comparison` 用 `at_least` 或 `at_most`。百分数负载/速率用 `0`–`100`（`> 0` 且 `<= 100`）的数字。门槛 `threshold`、`max_loss_pct`、`max_latency_us` 和判定范围 `loss_scope` 保存在运行参数及回执中，原厂 XML 不含这些判定条件（`sanity.thresholds_in_xml=false`）。离线只保留条件，尚未判定。
 
 **字段别混用。** RFC 使用 `frame_sizes` 列表；搜索用 `search.min_pct/start_pct/max_pct`，`latency`/`frame_loss`/`max_forwarding` 用 `loads_pct`，`back_to_back` 固定负载用 `rate_pct`。普通流 `Stream` 使用 `frame_size`、`tx_port/rx_ports`、`mac_src/mac_dst`，速率三选一 `rate_pps/rate_bps/rate_percent`，标签优先级用 `vlan_user_priority`，IPv4 地址用 `ip_src_addr`/`ip_dst_addr`，IPv6 地址用 `ipv6_src_addr`/`ipv6_dst_addr`，四层传输用 `l4_protocol`（`"tcp"`/`"udp"`）配合 `tcp_src_port`/`tcp_dst_port` 或 `udp_src_port`/`udp_dst_port`。RFC 2544 自定义 `stream` 用 `src_mac/dst_mac`、`src_ip/dst_ip`、`vlan_pcp`。观测时长与静默预期保存在回执参数中。真机按流签名计数。配置了 `vlan_id` 发送带 802.1Q 标签的流时，接线拓扑中 DUT 对接端口应建议为放行对应 VLAN 的 Trunk/Tagged 口（切勿写成不带 Tag 的 Access 口）；未配置 `vlan_id` 的流只表述为“导出流配置不带 VLAN 标签”，严禁写成“输出口未进行去标签处理”；仅在配置带标签流且测试出口去标签时说明期望收帧已去标签并按流签名匹配，不能同时称接收口收到带标签帧。
 
@@ -23,11 +23,11 @@ RFC 2544 的 `learning` 默认 `none`，二层 MAC 学习用 `l2`，三层学习
 
 RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbone` 由首个业务口向其余业务口发送。用户明确双向时用 `direction="bidirectional"`。多口全互发用 `mesh`。专用 `monitor_port` 列入 `ports`，三口 pair 默认第三口监听。报告按回执 sanity.traffic_paths 逐口写明“A 发送、B（与 C）接收”。direction="unidirectional"（或 sanity.direction="unidirectional"）时严禁写 ↔、“互发”、“双向”或“往返”。
 
-地址容量 `addr_caching` 仅用 `address_count`（含固定的 `learning_rate_fps`），学习速率 `addr_learning` 仅用 `learning_rate`。两者均不支持 `duration_sec`。学习速率请求未明确时，一次问清测试、学习和监听口，目标 MAC 数与学习速率最小/初始/最大值，以及是否需要最低合格速率。已明确采用服务默认值的项目可直接使用。
+地址容量 `addr_caching` 仅用 `address_count`（含固定的 `learning_rate_fps`），学习速率 `addr_learning` 仅用 `learning_rate`。两者均不支持 `duration_sec`。按表中默认值补齐用户未指定的学习参数。合格速率单独填 `threshold.metric="learning_fps"`，离线也适用。
 
 普通流的 IPv4/IPv6 组播目的 MAC 分别按 IP 映射成 01:00:5e / 33:33 地址。IPv4 广播 MAC 为 FF:FF:FF:FF:FF:FF，定向广播另填 `ip_dst_prefix_length`（`1–30`）。固定流 `frame_size` 范围为 `64–16383` 字节。IPv4 DSCP 用六位 `ip_dscp`（0–63），802.1p 用 VLAN 标签中的 `vlan_user_priority`（0–7），优先级层次不明时问清后再配置。指定 l3_protocol 为 ipv4 或 ipv6 时禁止填写 ether_type。纯 IPv4 流省略 L4 类型及端口；明确要求 TCP 或 UDP 时才明示类型并填写两个传输端口。跨网段三层转发/DSCP QoS 场景可在 `stc_traffic` 选配 `hosts`（每项含 `port`、`ip_addr`、`prefix_length`、`gateway`、`mac_addr`、可选 `vlan_id`/`vlan_user_priority`/`enable_ping_response`）并在 IPv4 流中填写 `gateway`（此时 `mac_dst` 可省略，由真机发流前自动执行 ARP 解析目的 MAC 并响应 DUT ARP；可选 `arp_resolve` 默认在配置了 `hosts` 或 `stream.gateway` 时自动启用）。同口多条流建议填写区分性 `name`（如 `High`/`Medium`/`Low`），图表与报表将优先按 `name` 展示。
 
-预期全丢时流内 `rx_ports=[]`，观测口在 `expect` 标 `silent`。`expect` 仅填写 `receive` 或明确需观察无收包/隔离/丢弃的 `silent` 端口，TX-only 发送口必须从 `expect` 中省略。正常收流用 `receive`，只有用户指定最大丢包率时才填写 `max_loss_pct`。**注意：`stc_traffic` 只要设置了 `expect`（`receive` 或 `silent`）或 `max_loss_pct`，真机执行就会按它们判定 `PASS`/`FAIL`；只有两者都未设置时才输出 `OBSERVED`（切勿把已设 `expect` 的用例写成“仅输出实测，不作 PASS/FAIL 判定”）。**百分比是发送口线速的比例。只有各发送口与出端口物理速率均相等，才可直接相加发送百分比衡量出口负载。线速未知时说明这个前提，不得断言一定拥塞。队列保底和丢弃取决于硬件队列与调度配置，须实测。含糊的拥塞/QoS 多流需求一次归并最多三问：① 收发端口及角色；② 各流的优先级类型和取值、源/目的 IP 与 MAC；③ 各流帧长和速率。提问中严禁编造占位 MAC/IP 序列或推荐未经实测的默认优先级方案，不单独问时长，不把跨口汇聚当作必然拥塞。
+预期全丢时流内 `rx_ports=[]`，观测口在 `expect` 标 `silent`。`expect` 仅填写 `receive` 或明确需观察无收包/隔离/丢弃的 `silent` 端口，TX-only 发送口必须从 `expect` 中省略。正常收流用 `receive`，仅给定上限时填丢包率 `max_loss_pct`、最大时延 `max_latency_us`。两者可同时设置，时延按每条应收流的最大值核对。总体丢包率用 `loss_scope="aggregate"`（总丢帧数除以总应收帧数，每个应收口计一份，静默流不计）。省略时按每流、每应收口检查。真机分别判定收包、丢包和时延，缺测不可判通过，均未设置才仅报告观测。百分比是发送口线速的比例。只有各发送口与出端口物理速率均相等，才可直接相加发送百分比衡量出口负载。线速未知时说明这个前提，不得断言一定拥塞。队列保底和丢弃取决于硬件队列与调度配置，须实测。含糊的拥塞/QoS 多流需求一次归并最多三问：① 收发端口及角色；② 各流的优先级类型和取值、源/目的 IP 与 MAC；③ 各流帧长和速率。提问中严禁编造占位 MAC/IP 序列或推荐未经实测的默认优先级方案，不单独问时长，不把跨口汇聚当作必然拥塞。
 
 **协议必填项。**
 - **单口模式**：`protocol`、台架端口列表 `ports`、单个运行协议的 `port`（配合下列字段），可选 `streams` 与 `require_protocol_up`（真机默认 `true`，校验协议建链/绑定，可显式设 `false` 仅观测）。
@@ -40,6 +40,14 @@ RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbon
 | dhcp | mac_addr、num_sessions、request_rate、release_rate |
 
 协议与配合流用一次 `stc_protocol` 调用，按普通流字段填写同一个 `params.streams`，`ports` 包含所有协议口、收发口及观察口（任何协议口不得在 `expect` 标为 `silent`）；有流时才填写相应的 `expect` 和观测时长（`mode="live"` 带流时 `duration_sec` 必填）。离线纯协议方案省略观测预期、时长及丢包门槛；但**注意 `stc_protocol` 的 `require_protocol_up` 默认为 `true`**（未显式传 `false` 时，真机执行默认校验 BGP `ESTABLISHED` / OSPF `FULL` / DHCP `currently_bound == num_sessions` 并判 `PASS`/`FAIL`），仅当显式设 `require_protocol_up=false` 且无流门槛时真机才判 `OBSERVED`。
+
+**三种仅供离线配置的高层协议方案。** 使用 `stc_protocol(lab, mode="offline", params)`，以下 `protocol`、`ports` 与各参数同级，省略 `streams` 和 `require_protocol_up`。不调用原生计划或控制命令。
+
+- OSPFv2 以下方案均填 `ports`、按端口顺序的 `sessions`（每项含 `port`、`protocol:"ospf"` 及上表的完整 OSPF 参数）、`prefix_start`（首个网络地址不带斜线）、`prefix_length`、`route_count`。各链路网段分开，Router ID 各异。
+- `protocol:"ospf_convergence"` 为原厂撤路向导，第一口为入口，第二口为主出口，可选第三口为备用出口。各口区域与网络类型相同。默认 `frame_size=128`、`load_pct=10`、`max_convergence_sec=70`（等待上限）。测试流、撤路、采样、测量与恢复由厂商序列完成。两口只观察撤路影响。无测量数据时不给毫秒数。
+- `protocol:"ospf_fib"` 限两口，第二口通告 Summary LSA，第一口逐前缀发流，另填 `frame_size` 和总速率 `rate_pps`，`metric` 默认 1。只覆盖指定档位。
+- FIB 最大规模走 `stc_api` 的 `request={"action":"plan","mode":"offline","lab":"台架名","plan":{"kind":"ospf_fib_search",...}}`。plan 平铺上述两口 ospf_fib 字段，route_count 是搜索上限，另填每档 `duration_s`，`min_routes` 默认 1，`settle_s` 默认 5 秒，原厂二分精度 1 条。每档按前缀独立流验证预期口收发相等且无重复。离线导出不能判定容量。
+- `protocol:"http"` 按客户端、服务端列两个口。每个 `profiles` 数组元素填 `metric`（`cps` 新建连接/秒、`concurrent` 并发连接数、`tps` HTTP 事务/秒）、`client`、`server`（各含 `ip_addr`、`gateway`、`prefix_length` 默认24、`mac_addr`）、`phases`（1–8 段，每段 `target`、`steady_sec`、可选 `ramp_sec` 默认0）。每组独立 IP 与 MAC。每组可设 `server_port` 默认80、`response_bytes` 默认64、`max_open_connections` 默认4096。并发目标不得超过连接上限。HTTP/1.1，CPS 关闭长连接，其他开启，各组关闭流水线。多组为独立负载，不等于串行测得各自峰值。
 
 **原生计划。** `stc_api` 的外层仅有 `request`。查目录用 `{action:"search"或"describe",query}`：`search` 会同时返回匹配的 `config_types` 与 `commands`（含 `kinds`、`creatable_in_plan`、`performable_in_plan` 与 `truncated`）；`describe` 返回完整参数规格及可执行标志。查特定 RFC 基准时可按 RFC 编号（如 `"3918"`、`"2889"`）与协议名同时检索；先确认关键对象/命令的 `creatable_in_plan`/`performable_in_plan` 均为 `true` 才可预览，为 `false` 或端口不足时直接说明缺口并停止。预览用 `{action:"plan",lab,plan,mode:"offline"|"live"}`：
 
@@ -61,13 +69,14 @@ RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbon
 ## TestCenter 测试用例：<测试名称>
 
 ### 1. 基本信息与状态
-- **测试方法 / 工具**：<方法或配方名称>
+- **测试方法 / 工具**：<方法或配方名称。涉及原生基准时，点名对应高层工具及其缺失的测试类型，再写原生配方支持的步骤。台架不足也须分别说明这两项。>
 - **目标台架 / 模式**：<lab>（<offline / live>）
 - **当前状态 / 结论**：<待用户确认真机接线与通过条件 / 待确认（plan_id=...） / 离线配置已导出（未发流） / verdict（PASS/FAIL/OBSERVED） / 已停止（stopped） / 失败（error）>
 - **配置文件（XML）**：<回执 xml 路径；预览或失败时填“未生成”>
 - **Word 用例文档（DOCX）**：<成功导出或已有 `xml` 后完成/停止执行时的回执 `docx` 路径（未生成 `xml` 时无此字段）；若使用 `stc_api` 的 `action="export_docx"` 合并导出，可传 `cases=[{run_id, case_id?, case_name?, objective?, complexity?}]`（`1–20` 条、`complexity` 限 `"低"`/`"中"`/`"高"`）、`title` 与单文件 `filename`（不含路径分隔符或保留设备名且以 `.docx` 结尾）并附返回 `docx` 路径>
 
 ### 2. 物理接线拓扑
+只写有依据的接线条件。流地址不能证明直连网段或 DUT 地址，未给出的掩码、网关和设备端口写未知。
 | 仪表端口 | 角色与流向 | DUT 接线建议 | 台架速率 / 介质 |
 |---|---|---|---|
 | 1/1 | <如 TX 发送口 / TX/RX 双向 / Protocol:OSPF> | <接入 DUT 对应接口描述> | <已配置值或“未配置”> |
@@ -78,7 +87,7 @@ RFC 2889 单向 `pair` 由第一个业务口向第二个发送，单向 `backbon
 | <帧长 / 步长 / 搜索或负载 / 试次 / 时长 / 地址学习 / 流或协议明细> | <实际数值，标明单向或双向> | <用户指定 / 服务默认值 / 暂用参考值（待确认）> |
 
 ### 4. 通过条件与核对/实测结果
-- **通过条件**：<threshold / expect / max_loss_pct / require_protocol_up；未提供时写“未配置门槛（真机仅输出实测 OBSERVED）” >
+- **通过条件**：<threshold / expect / max_loss_pct / max_latency_us / require_protocol_up；原厂 Methodology 列出 Expected 开头的各项下限。BGP 分别列每端口邻居和路由数，DHCP 列搜索收敛速率或会话数。离线只说明判据，达标情况待测。无判据时写“未配置门槛”>
 - **核对与结果**：
   - 离线：列出 `sanity.verified_scope`、`sanity.absent_layers`（如有）、`sanity.unverified_args`（仅命令完成未逐字段核对 XML），明确未发流及真机待观测指标。
   - 真机：如实汇总端口链接、`rows` 实测数据、对照通过条件的判定依据，以及停流/释放状态（`sanity.stopped_observed`、`sanity.ports_released`）。

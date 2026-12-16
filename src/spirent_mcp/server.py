@@ -11,6 +11,10 @@ from pydantic import Field, StrictBool
 
 from . import native_plan, runs
 from .bench_models import RFC2544, RFC2889
+from .convergence import ConvergenceTest
+from .fib import FibSearch, FibTest
+from .http_test import HttpTest
+from .methodology_models import FIELDS, MethodologyPlan, default_value, setting_specs
 from .report_docx import sanitize_docx_filename
 from .traffic_models import Protocol, Traffic
 from .vendor_runtime import discover_runtime
@@ -18,6 +22,13 @@ from .verdict import build_wiring_summary
 
 mcp = FastMCP("stc")
 Mode = Literal["offline", "live"]
+LiveConfirmation = Annotated[StrictBool, Field(
+    description="True for live runs after the user confirms wiring and criteria.",
+)]
+IncludeCharts = Annotated[StrictBool, Field(description="Embed measured charts in Word reports.")]
+SaveRawResults = Annotated[StrictBool, Field(
+    description="Save results.csv and any vendor result database for live runs.",
+)]
 
 
 def _available_modes() -> list[str]:
@@ -33,17 +44,17 @@ async def stc_labs(
         str | None,
         Field(
             description=(
-                "Optional chassis IP/hostname to inspect read-only via ChassisConnect "
+                "Configured live lab or its unique chassis address to inspect read-only "
                 "(lists available vs reserved/active ports without reserving any port)."
             ),
         ),
     ] = None,
 ) -> dict[str, Any]:
-    """Return configured labs, modes, and optional read-only inventory for a custom chassis IP."""
+    """Return configured labs, modes, and optional inventory of authorized live ports."""
     result: dict[str, Any] = {
         "labs": runs.labs(),
         "available_modes": _available_modes(),
-        "supports_custom_chassis_in_live": True,
+        "supports_custom_chassis_in_live": False,
     }
     if check_runtime:
         result["runtime"] = await asyncio.to_thread(
@@ -54,9 +65,56 @@ async def stc_labs(
     return result
 
 
+def _methodology_index(query: str) -> dict[str, Any]:
+    """Read the reviewed inventory without loading vendor code or a TestCenter session."""
+    path = runs.ROOT / "capabilities/methodologies.json"
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    result = {
+        "source": "TestCenter 5.18 Methodology/Packages · 2026-12-16",
+        "scope": "清单查询只读。题号仅表示选型关联。仅 offline_plans 中的包可按原生计划离线导出。",
+        "offline_plans": list(FIELDS),
+        "total": len(catalog),
+    }
+    term = query.strip().casefold()
+    if term == "*":
+        groups: dict[str, list[str]] = {}
+        for key, item in catalog.items():
+            groups.setdefault(item["group"], []).append(key)
+        return {**result, "groups": groups}
+    if not term:
+        raise ValueError("Specify a methodology key, topic, #NN or *")
+    if term.upper() in catalog:
+        key = term.upper()
+        matches = {key: catalog[key]}
+        if key in FIELDS:
+            result["offline_scope"] = (
+                "IPv4 BGP, west and east traffic disabled" if key == "RTRSCALEBGP"
+                else "DHCPv4, server emulation and traffic enabled, TrafficDuration > 0"
+            )
+            result["settings"] = {
+                name: {"default": default_value(spec),
+                       **{k: spec[k] for k in ("minimum", "maximum", "acceptable_values")
+                          if k in spec}}
+                for name, spec in setting_specs(key).items()
+            }
+    else:
+        matches = {
+            key: item for key, item in catalog.items()
+            if term in {f"#{case}" for case in item.get("cases", [])}
+            or any(term in x.casefold() for x in (key, item["title"], item["group"], item["scope"]))
+        }
+    return {**result, "matches": matches}
+
+
 @mcp.tool()
-async def stc_methods() -> dict[str, Any]:
-    """Return the current parameter schemas and supported methods. No parameters."""
+async def stc_methods(
+    methodology: Annotated[str | None, Field(
+        max_length=96, description="Read-only 5.18 inventory: *, package key, topic or #NN."
+    )] = None,
+) -> dict[str, Any]:
+    """Return service schemas or query the separate, read-only vendor methodology inventory."""
+    if methodology is not None:
+        return _methodology_index(methodology)
     tools = await mcp.list_tools()
     return {"methods": {t.name: t.inputSchema for t in tools if t.name in
                         {"stc_rfc2544", "stc_rfc2889", "stc_traffic", "stc_protocol"}},
@@ -64,13 +122,14 @@ async def stc_methods() -> dict[str, Any]:
                           "native_object": "Rfc2889BroadcastFrameForwardingConfig",
                           "requires_user_confirmed_plan": True},
             "native_recipes": {
+                "ospf_fib_search": "OSPFv2 per-prefix binary search (offline)",
                 "broadcast_forwarding": "Rfc2889SetupBroadcastFrameForwardingTest",
                 "errored_frames_filtering": "Rfc2889SetupErroredFramesFilteringTest",
                 "igmpv2_join_leave": "Rfc3918SetupJoinLeaveLatencyTest",
                 "requires_user_confirmed_plan": True,
             },
             "live_requires_confirmed_wiring": True,
-            "supports_custom_chassis_in_live": True,
+            "supports_custom_chassis_in_live": False,
             "docx_report": {
                 "per_run_field": "docx",
                 "multi_case_tool": "stc_api(request={'action': 'export_docx', ...})",
@@ -90,16 +149,14 @@ async def export(
     save_raw_results: bool = True,
 ):
     data = params.model_dump(mode="json", exclude_none=True)
-    profile, _ = runs.resolve_lab_profile(lab, data["ports"], mode)
     if mode == "live" and not confirmed_by_user:
+        profile, _ = runs.resolve_lab_profile(lab, data["ports"], mode)
         wiring = build_wiring_summary(profile, method, data)
         raise ValueError(
             "Live execution requires confirmed_by_user=True after presenting the physical "
             "wiring topology, test parameters, and pass criteria to the user. "
             f"Wiring summary: {json.dumps(wiring, ensure_ascii=False)}"
         )
-    if include_charts and save_raw_results:
-        return await asyncio.to_thread(runs.run, method, lab, data, mode)
     return await asyncio.to_thread(
         runs.run,
         method,
@@ -116,18 +173,9 @@ async def stc_rfc2544(
     lab: str,
     params: RFC2544,
     mode: Mode = "offline",
-    confirmed_by_user: Annotated[
-        StrictBool,
-        Field(description="Must be true for mode='live' after user confirms wiring and criteria."),
-    ] = False,
-    include_charts: Annotated[
-        StrictBool,
-        Field(description="Embed result table & chart PNG in testcase.docx (default true)."),
-    ] = True,
-    save_raw_results: Annotated[
-        StrictBool,
-        Field(description="Save raw .db (if any) and results.csv in live runs (default true)."),
-    ] = True,
+    confirmed_by_user: LiveConfirmation = False,
+    include_charts: IncludeCharts = True,
+    save_raw_results: SaveRawResults = True,
 ) -> dict[str, Any]:
     """Run or export RFC 2544 for lab and port pair (custom stream: L2/VLAN or IPv4 only)."""
     return await export(
@@ -140,18 +188,9 @@ async def stc_rfc2889(
     lab: str,
     params: RFC2889,
     mode: Mode = "offline",
-    confirmed_by_user: Annotated[
-        StrictBool,
-        Field(description="Must be true for mode='live' after user confirms wiring and criteria."),
-    ] = False,
-    include_charts: Annotated[
-        StrictBool,
-        Field(description="Embed result table & chart PNG in testcase.docx (default true)."),
-    ] = True,
-    save_raw_results: Annotated[
-        StrictBool,
-        Field(description="Save raw .db (if any) and results.csv in live runs (default true)."),
-    ] = True,
+    confirmed_by_user: LiveConfirmation = False,
+    include_charts: IncludeCharts = True,
+    save_raw_results: SaveRawResults = True,
 ) -> dict[str, Any]:
     """Run or export RFC 2889 for lab, test_type and ports in params."""
     return await export(
@@ -164,18 +203,9 @@ async def stc_traffic(
     lab: str,
     params: Traffic,
     mode: Mode = "offline",
-    confirmed_by_user: Annotated[
-        StrictBool,
-        Field(description="Must be true for mode='live' after user confirms wiring and criteria."),
-    ] = False,
-    include_charts: Annotated[
-        StrictBool,
-        Field(description="Embed result table & chart PNG in testcase.docx (default true)."),
-    ] = True,
-    save_raw_results: Annotated[
-        StrictBool,
-        Field(description="Save results.csv in live runs (default true)."),
-    ] = True,
+    confirmed_by_user: LiveConfirmation = False,
+    include_charts: IncludeCharts = True,
+    save_raw_results: SaveRawResults = True,
 ) -> dict[str, Any]:
     """Run or export fixed streams for lab; rx_ports lists receivers, omit TX-only from expect."""
     return await export(
@@ -186,24 +216,20 @@ async def stc_traffic(
 @mcp.tool()
 async def stc_protocol(
     lab: str,
-    params: Protocol,
+    params: Protocol | ConvergenceTest | FibTest | HttpTest,
     mode: Mode = "offline",
-    confirmed_by_user: Annotated[
-        StrictBool,
-        Field(description="Must be true for mode='live' after user confirms wiring and criteria."),
-    ] = False,
-    include_charts: Annotated[
-        StrictBool,
-        Field(description="Embed result table & chart PNG in testcase.docx (default true)."),
-    ] = True,
-    save_raw_results: Annotated[
-        StrictBool,
-        Field(description="Save results.csv in live runs (default true)."),
-    ] = True,
+    confirmed_by_user: LiveConfirmation = False,
+    include_charts: IncludeCharts = True,
+    save_raw_results: SaveRawResults = True,
 ) -> dict[str, Any]:
-    """Run or export single/multi-port BGP, OSPFv2, or DHCPv4 emulation and optional streams."""
+    """BGP, OSPFv2 or DHCPv4. Offline only: ospf_convergence, ospf_fib and HTTP load profiles."""
+    method = {ConvergenceTest: "convergence", FibTest: "fib", HttpTest: "http"}.get(
+        type(params), "protocol"
+    )
+    if method in runs.OFFLINE_PROTOCOLS and mode != "offline":
+        raise ValueError(f"{method} supports offline configuration only")
     return await export(
-        "protocol", lab, params, mode, confirmed_by_user, include_charts, save_raw_results,
+        method, lab, params, mode, confirmed_by_user, include_charts, save_raw_results,
     )
 
 
@@ -240,6 +266,8 @@ class Preview(native_plan.StrictModel):
         native_plan.Broadcast
         | native_plan.ErroredFramesFiltering
         | native_plan.Igmpv2JoinLeave
+        | MethodologyPlan
+        | FibSearch
         | native_plan.Objects,
         Field(discriminator="kind"),
     ]
@@ -252,14 +280,8 @@ class Confirm(native_plan.StrictModel):
         description="True only after the user explicitly approves this exact plan_id; "
         "approval does not carry over to revised plans.",
     )
-    include_charts: StrictBool = Field(
-        default=True,
-        description="Embed result table & chart PNG in testcase.docx (default true).",
-    )
-    save_raw_results: StrictBool = Field(
-        default=True,
-        description="Save raw .db (if any) and results.csv in live runs (default true).",
-    )
+    include_charts: IncludeCharts = True
+    save_raw_results: SaveRawResults = True
 
 
 class DocxCaseItem(native_plan.StrictModel):
@@ -282,10 +304,7 @@ class ExportDocx(native_plan.StrictModel):
             description="Single output filename ending in .docx (saved under output/reports/).",
         ),
     ] = None
-    include_charts: StrictBool = Field(
-        default=True,
-        description="Embed result tables & chart PNGs in exported .docx (default true).",
-    )
+    include_charts: IncludeCharts = True
 
     @native_plan.field_validator("filename")
     @classmethod
@@ -303,19 +322,12 @@ async def stc_api(
     if isinstance(request, Lookup):
         return native_plan.lookup(request.query, request.action == "describe")
     if isinstance(request, ExportDocx):
-        if request.include_charts:
-            return await asyncio.to_thread(
-                runs.export_docx_bundle,
-                [item.model_dump(exclude_none=True) for item in request.cases],
-                request.title,
-                request.filename,
-            )
         return await asyncio.to_thread(
             runs.export_docx_bundle,
             [item.model_dump(exclude_none=True) for item in request.cases],
             request.title,
             request.filename,
-            include_charts=False,
+            include_charts=request.include_charts,
         )
     if isinstance(request, Preview):
         receipt = native_plan.preview(request.lab, request.plan, mode=request.mode)
@@ -330,21 +342,17 @@ async def stc_api(
         f"This plan ID has been consumed. {native_plan.CONFIRMATION_FAILURE_GUIDANCE}"
     )
     try:
-        if request.include_charts and request.save_raw_results:
-            result = await asyncio.to_thread(runs.run, "native", lab, params, mode)
-        else:
-            result = await asyncio.to_thread(
-                runs.run,
-                "native",
-                lab,
-                params,
-                mode,
-                include_charts=request.include_charts,
-                save_raw_results=request.save_raw_results,
-            )
+        result = await asyncio.to_thread(
+            runs.run, {"methodology": "methodology", "ospf_fib_search": "fib"}.get(
+                params["kind"], "native"
+            ),
+            lab, params, mode,
+            include_charts=request.include_charts,
+            save_raw_results=request.save_raw_results,
+        )
     except Exception as error:
         raise RuntimeError(f"{error}\n{failure_guidance}") from error
-    if result["state"] in {"error", "stopped"}:
+    if result["state"] in {"error", "stopped", "cancelled"}:
         return {
             **result,
             "plan_id": request.plan_id,

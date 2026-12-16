@@ -28,6 +28,8 @@ py -3.10 -m venv .venv
 
 ## 能做什么
 
+[原厂方法包清单与 30 题对照](docs/methodology-5.18.md)收录 TestCenter 5.18 的 75 个包。用 `stc_methods(methodology="*")` 查看分类，传包名或 `"#27"` 查用途与限制。BGP 路由规模、DHCPv4 接入速率和会话容量可通过同一 `stc_api` 计划离线配置。确认后导出原厂用例 JSON、XML 和 Word，回读搜索范围、端口和判据。其余 72 个包可查清单。
+
 | 需求 | 工具 |
 | --- | --- |
 | 选择台架、查看方法和参数 | `stc_labs`、`stc_methods` |
@@ -35,22 +37,26 @@ py -3.10 -m venv .venv
 | 转发、最大转发、MAC 容量与学习速率 | `stc_rfc2889` |
 | 固定负载、普通广播与 VLAN 隔离 | `stc_traffic` |
 | 单/多端口 BGP、OSPFv2、DHCPv4 仿真与伴随流配置 | `stc_protocol` |
+| OSPFv2 撤路收敛、指定数量的前缀转发、有状态 HTTP/1.1 | `stc_protocol`（仅离线） |
 | 查询、停止单次任务、停止本服务所有活动任务 | `stc_status`、`stc_stop`、`stc_panic` |
 | 查询原生 API、预览或确认原生计划/配方，以及多用例 `.docx` 汇总 | `stc_api`（`broadcast_forwarding`、`errored_frames_filtering`、`igmpv2_join_leave`、通用 `objects` 与 `export_docx`） |
 
-台架及允许使用的端口见 [labs.json](config/labs.json)（默认仅含离线演示台架 `offline-demo`）。同时也支持在 `mode="live"` 下由用户提供任意真机机箱 IP：先通过 `stc_labs(chassis="<ip>")` 只读盘点空闲端口与在用/连线端口（不预约端口），确认后直接以 `lab="<ip>"` 发起真机测试（强制 `break_locks=false`），并在连接后由服务现场读取 `LineSpeedStatus` 自动换算实际 `bps` 写入回执与 `testcase.docx`。演示台架的端口角色由需求指定，每口的物理速率均未知。百分比折算为精确 bps 需要实际端口速率。离线会话通过 `sth::connect -offline 1` 建立；真机台架 `mode="live"` 需先向用户完整确认物理接线、参数与通过门槛后再传入 `confirmed_by_user=true`。每次成功运行在 `output/runs/<run_id>/` 保存请求参数、日志、原厂 XML、结果回执与课程模板 `testcase.docx`（含动态拓扑图）；多用例汇总报告保存于 `output/reports/`。普通广播验证逐口核对预期；需要 RFC 2889 广播转发速率、错帧过滤、IGMPv2 入离组或目录支持的原生对象/向导步骤时，助手先通过 `stc_api` 展示完整原生计划，确认后才生成配置。
+[labs.json](config/labs.json) 预置四口 `offline-demo`（1/1–1/4）和八口 `offline-8`（1/1–1/8）。未指定台架时，选能覆盖请求的最小离线台架。八口真机的接线和分批方案见[真机清单](docs/real-device-checklist.md#八口固定接线)。端口角色由需求指定，物理速率未知。离线使用 `sth::connect -offline 1` 和 `SaveAsXml`。每次成功运行在 `output/runs/<run_id>/` 保存参数、日志、原厂 XML、回执和 `testcase.docx`。合并报告在 `output/reports/`。
 
 `state=exported` 表示配置已被 TestCenter 接受。离线的 `rows` 为空，`verdict=NOT_EVALUATED`。核对字段、端口绑定和报文头可以发现配置错误；设备的吞吐、收发、丢包及通过条件留待仪表实测。
 
 RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习模式选择。背靠背默认试次时长 10 秒。RFC 2889 转发支持两口、多口全互联和骨干拓扑。学习速率与地址容量按标准方案使用学习、测试、监听三口。原厂离线 XML 导出后，服务从主序列沿 CommandList 核对可执行循环和结果写入命令。[RFC 2889 地址容量与学习方法](https://www.rfc-editor.org/rfc/rfc2889.html#section-5.7)
 
-普通流支持 IPv4/IPv6 组播、IPv4 有限和定向广播。定向广播需给目的前缀长度。全丢包预期用空的 `rx_ports` 配合静默观察口，有应收口时可设 `max_loss_pct`。地址映射、帧长和角色在导出时校验，丢包门槛留待实测。
+普通流支持 IPv4/IPv6 组播、IPv4 有限和定向广播。定向广播需给目的前缀长度。全丢包预期用空的 `rx_ports` 配合静默观察口，有应收口时可设 `max_loss_pct`，默认逐流、逐应收口判定。总体丢包率另传 `loss_scope="aggregate"`，按所有应收帧合计，排除预期全丢的流。最大时延门槛用 `max_latency_us`，可与丢包门槛同时保留。每条应收流都需要有效接收帧和最大时延实测值。
+
+`stc_protocol` 的 `ospf_convergence` 可配置两口撤路或三口主备切换。`ospf_fib` 为一个指定数量的 Summary LSA 配置逐前缀流量。`http` 可配置有状态 HTTP/1.1 的连接速率、并发数与事务速率。需要搜索 OSPFv2 转发容量时，使用 `stc_api` 的 `ospf_fib_search` 离线计划。原厂二分迭代器同步变更通告数和目的地址数，逐流比较预期端口收发。离线只生成配置，设备 FIB 上限、HTTP 峰值及 RFC 3511 合规性仍待实测。详见[批次 I 与 J](docs/real-device-checklist.md#八口固定接线)和[离线依据](docs/stage5-acceptance.md#补充配置与原厂依据)。
 
 ## 真机边界
 
-离线交付只验证配置是否被 TestCenter 接受：`state=exported`、`verdict=NOT_EVALUATED`、`rows` 为空、`traffic_sent=false`。真机模式下需先对机箱做只读盘点并由用户确认物理接线与门槛；端口速率由现场 `LineSpeedStatus` 实测换算（不再依赖静态写死速率）。
-
-目前（2026-12-03）已在开放的 2 口真机链路（`10.132.238.189` Slot 1 `1/1`–`1/2` 接 `SW2`，`100M`）上实测通过 R1–R7、R10、R13 及 `#23` 原生对象；R8（`rfc2889`）、R9/R11（需 3–4 口接线）、R12（需协议对端）及 8 口错帧等其余项的进展与待测边界见[真机测试清单](docs/real-device-checklist.md)。
+- 仅开放 `config/labs.json` 中明确配置为 `mode="live"` 的台架及其端口。台架名和唯一匹配的机箱地址均可用。单独提供 IP 不能启用真机。
+- 用 `stc_labs(chassis="台架名")` 只读盘点。向用户确认接线、参数与通过条件后才能执行。预约前复查端口，状态未知、占用或对端活跃时停止，不抢锁。速率从 `LineSpeedStatus` 读取。
+- 真机停流和释放分别看 `sanity.stopped_observed`、`sanity.ports_released`。预约前取消为 `cancelled`，无法确认停流或释放为 `error`，原始错误保存在回执及日志中。
+- 缺少必要测量时不能判通过。历史两口、三口验证和待测边界见[真机测试清单](docs/real-device-checklist.md)。
 
 ## 开发与核实
 
@@ -61,7 +67,7 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 测试使用已保存的原厂 XML 核对关键字段，并覆盖真实 MCP stdio、参数边界和取消行为。工作约定见 [AGENTS.md](AGENTS.md)。阶段证据见[离线能力核实](docs/offline-5.18/原厂离线能力核实.pdf)、[单一服务核实报告](docs/stage2/阶段2核实报告.pdf)和[阶段 3–4 验收报告](docs/stage3-4/阶段3-4验收报告.pdf)。
 
-阶段 5 的 30 题验收按真实需求逐条记录。2026-11-30 在隔离 DSH 宿主、`ecd0947` 上全量运行 29 题（`#06` 复测后 29/29）；2026-12-01 完成 `stc_api` 通用化及后续加固后，合并基线累计 30/30 通过。**2026-12-02 升级 `mode="live"` 真机链路、`stc_protocol` 多口仿真、`errored_frames_filtering`/`igmpv2_join_leave` 原生配方与课程模板 `.docx`/Markdown 用例后，在隔离 DSH 宿主重跑全套 30 题查漏并完成 `#15/#19/#22/#23` 定向修补复测（均产出并核验 XML + `testcase.docx`），`.venv` 全量单元测试经项目审核加固后达 256 项全部通过**。当前[config/labs.json](config/labs.json) 仍保持仅 `offline-demo` 禁用真机，[真机测试清单](docs/real-device-checklist.md) 中的真实机箱与 `port_speed_bps` 实测待开放实验室后完成。各轮评分、覆盖范围与边界见[阶段 5 验收现状](docs/stage5-acceptance.md)。需要在本机重跑时，用 [scripts/verify](scripts/verify/README.md) 的隔离宿主与 Playwright 脚本，运行产物写入 `output/verify/`。当前 TestCenter 预设会话暴露 12 个允许工具，另有 4 个 DSH 调用方作用域只读工具为已知告警（不含文件/Shell/glob）。
+[阶段 5](docs/stage5-acceptance.md) 逐题核对选型、追问和配置一致性。历史 30/30 为多轮合并成绩。使用[隔离复测脚本](scripts/verify/README.md)保留每轮会话。核对原始需求与首次调用的参数，再回读 XML。验收门槛保存在请求、回执和用例中。
 
 ### API catalog 的来源与重建
 

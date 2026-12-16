@@ -26,6 +26,8 @@ from pydantic import (
     model_validator,
 )
 
+from .fib import FibSearch
+from .methodology_models import MethodologyPlan
 from .runs import ROOT, validate_lab
 
 Ref = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
@@ -1028,10 +1030,27 @@ def _prune_pending(now: float) -> None:
         del _pending[oldest]
 
 
-def preview(lab: str, plan: Objects | RecipePlan, mode: str = "offline") -> dict:
+def preview(
+    lab: str, plan: Objects | RecipePlan | MethodologyPlan | FibSearch, mode: str = "offline"
+) -> dict:
     validate_lab(lab, plan.ports, mode)
     parameters = plan.model_dump(mode="json", exclude_none=True)
-    if isinstance(plan, Objects):
+    if isinstance(plan, FibSearch):
+        if mode != "offline":
+            raise ValueError("OSPF FIB search is offline only")
+        steps = plan.steps()
+    elif isinstance(plan, MethodologyPlan):
+        if mode != "offline":
+            raise ValueError("Methodologies support offline configuration only")
+        parameters["settings"] = plan.effective_settings()
+        steps = [
+            {"op": "configure", "methodology": plan.methodology,
+             "ports": plan.ports, "bring_online": False},
+            {"op": "RunMethodologyTest", "EnableSequencerStart": False,
+             "EnableResourceCheck": False},
+            {"op": "SaveAsXml", "expected_sequencer": "IDLE"},
+        ]
+    elif isinstance(plan, Objects):
         _validate_steps(plan.ports, plan.steps)
         steps = [step.model_dump(mode="json", exclude_none=True) for step in plan.steps]
         parameters["steps"] = deepcopy(steps)
