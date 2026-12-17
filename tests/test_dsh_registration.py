@@ -276,6 +276,36 @@ def test_register_requires_a_profile(tmp_path: Path) -> None:
     assert not (tmp_path / "cordis.patch.yml").exists()
 
 
+def test_unregister_preserves_other_plugins_and_subsequent_edits(profile):
+    patch = profile / "cordis.patch.yml"
+    prefix = b'\xef\xbb\xbf- {"id":"other"}\r\n\r\n'
+    suffix = b'- {"id":"newer"}\r\n'
+    patch.write_bytes(prefix)
+    register_dsh.register(profile)
+    patch.write_bytes(patch.read_bytes() + suffix)
+    register_dsh.register(profile, remove=True)
+    register_dsh.register(profile, remove=True)
+    assert patch.read_bytes() == prefix + suffix
+
+
+def test_unregister_preserves_an_installation_from_another_directory(profile, monkeypatch):
+    register_dsh.register(profile)
+    patch = profile / "cordis.patch.yml"
+    old = patch.read_bytes()
+    monkeypatch.setattr(register_dsh, "ROOT", profile / "older")
+    with pytest.raises(ValueError, match="另一个目录"):
+        register_dsh.register(profile, remove=True)
+    assert patch.read_bytes() == old
+
+
+def test_profile_override(monkeypatch, tmp_path):
+    monkeypatch.delenv("DSH_PROFILE_DIR", raising=False)
+    monkeypatch.setenv("DSH_HOME", str(tmp_path))
+    assert register_dsh.default_profile() == tmp_path / "profiles/desktop"
+    monkeypatch.setenv("DSH_PROFILE_DIR", str(tmp_path / "custom"))
+    assert register_dsh.default_profile() == tmp_path / "custom"
+
+
 def test_tool_scope_module_exports_a_local_plugin() -> None:
     source = (ROOT / "dsh" / "tool-scope.mjs").read_text(encoding="utf-8")
     assert re.search(r"export const inject = \['tools', 'agentPresets'\]", source)

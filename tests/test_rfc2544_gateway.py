@@ -57,10 +57,11 @@ def test_routed_offline_wizard_verifies_both_gateways(tmp_path, monkeypatch):
         discover_runtime()
     except VendorRuntimeError as exc:
         pytest.skip(f"TestCenter 5.18 unavailable: {exc}")
-    monkeypatch.setattr(runs, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(runs, "RUNS", tmp_path / "中文 目录" / "runs")
     params = RFC2544(**routed_pair())
     result = asyncio.run(server.stc_rfc2544("offline-demo", params, mode="offline"))
     assert result["state"] == "exported", result.get("error")
+    assert Path(result["xml"]).is_relative_to(runs.RUNS)
     assert "ipv4_next_hops" in result["sanity"]["verified_scope"]
     xml = Path(result["xml"]).read_bytes()
     changed = tmp_path / "changed.xml"

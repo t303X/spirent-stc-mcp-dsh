@@ -10,8 +10,6 @@ import sys
 import time
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import register_dsh  # noqa: E402
@@ -19,37 +17,7 @@ import register_dsh  # noqa: E402
 VERIFY = ROOT / "output" / "verify"
 WORKSPACE_ID = "11111111-1111-4111-8111-111111111111"
 
-PATCH_HEAD = """\
-- id: llm-pi-ai
-  config:
-    providers:
-      opencode-go:
-        displayName: OpenCode Go
-        apiKeyEnv: OPENCODE_GO_API_KEY
-        api: openai-completions
-        baseURL: https://opencode.ai/inference/go/openai/v1
-        headers:
-          x-opencode-session: dsh-desktop
-        compat:
-          supportsDeveloperRole: false
-          supportsReasoningEffort: true
-          thinkingFormat: deepseek
-        models:
-        - id: deepseek-v4.1-flash
-          name: DeepSeek V4.1 Flash
-          contextWindow: 1000000
-          maxTokens: 384000
-          input:
-          - text
-          - image
-"""
-
 PATCH_TAIL = """\
-- config:
-    model: deepseek-v4.1-flash
-    provider: opencode-go
-    reasoningEffort: max
-  id: agent-default-model
 - id: ui-settings-account
   config:
     version: 1
@@ -111,30 +79,76 @@ def testcenter_section(source: Path) -> str:
     return section.strip()
 
 
-def api_key() -> str:
-    path = Path.home() / ".dsh" / ".credentials.yaml"
-    credentials = yaml.safe_load(path.read_text(encoding="utf-8"))
-    ref = (credentials.get("refs") or {}).get("OPENCODE_GO_API_KEY")
-    secret = None
-    if isinstance(ref, str):
-        record = (credentials.get("records") or {}).get(ref)
-        if isinstance(record, dict):
-            secret = (record.get("payload") or {}).get("secret")
-        if not secret:
-            secret = ref
-    if not isinstance(secret, str) or not secret:
-        raise RuntimeError(f"Missing OPENCODE_GO_API_KEY in {path}")
-    return secret
+def desktop_executable(override: Path | None) -> Path:
+    name = "DeepSeek Harness.exe"
+    if override:
+        if override.is_file():
+            return override.resolve()
+        raise SystemExit("Invalid --dsh-exe. Supply the path to DeepSeek Harness.exe")
+    for folder in os.get_exec_path():
+        candidate = Path(folder) / name
+        if candidate.is_absolute() and candidate.is_file():
+            return candidate
+    if sys.platform == "win32":
+        import winreg
+
+        uninstall = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, uninstall) as root:
+                    for index in range(winreg.QueryInfoKey(root)[0]):
+                        try:
+                            with winreg.OpenKey(root, winreg.EnumKey(root, index)) as app:
+                                if winreg.QueryValueEx(app, "DisplayName")[0] != "DeepSeek Harness":
+                                    continue
+                                location = winreg.QueryValueEx(app, "InstallLocation")[0]
+                                candidate = Path(location) / name
+                                if candidate.is_absolute() and candidate.is_file():
+                                    return candidate
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    raise SystemExit("DeepSeek Harness not found. Supply --dsh-exe or STC_VERIFY_DSH_EXE")
+
+
+def model_patch(selection: dict, key_env: str) -> str:
+    """Use DSH's built-in provider catalog. The isolated patch holds only a key reference."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env):
+        raise SystemExit("--key-env must name an environment variable")
+    if not os.getenv(key_env):
+        raise SystemExit(f"Set {key_env} in the launching environment before verification")
+    entries = [
+        {"id": "llm-pi-ai", "config": {
+            "providers": {selection["provider"]: {"apiKeyEnv": key_env}},
+        }},
+        {"id": "agent-default-model", "config": selection},
+    ]
+    return "".join("- " + json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--foreground", action="store_true")
+    parser.add_argument("--dsh-exe", type=Path, default=os.getenv("STC_VERIFY_DSH_EXE"))
+    parser.add_argument("--provider", default=os.getenv("STC_VERIFY_PROVIDER"))
+    parser.add_argument("--model", default=os.getenv("STC_VERIFY_MODEL"))
+    parser.add_argument("--model-name", default=os.getenv("STC_VERIFY_MODEL_NAME"),
+                        help="display name if the model picker does not show the model ID")
+    parser.add_argument("--effort", default=os.getenv("STC_VERIFY_EFFORT"))
+    parser.add_argument("--key-env", default=os.getenv("STC_VERIFY_KEY_ENV"),
+                        help="name of provider key variable, never the key itself")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--profile", "--section-file", type=Path)
     source.add_argument("--repo", action="store_true", help="build from this checkout")
     args = parser.parse_args()
-    profile = args.profile or Path.home() / ".dsh/profiles/desktop/cordis.patch.yml"
+    if not args.provider or not args.model or not args.effort:
+        parser.error("set --provider, --model and --effort or STC_VERIFY_PROVIDER/MODEL/EFFORT")
+    selection = {"provider": args.provider, "model": args.model, "reasoningEffort": args.effort}
+    key_env = args.key_env or re.sub("[^A-Z0-9]+", "_", args.provider.upper()) + "_API_KEY"
+    head = model_patch(selection, key_env)
+    app = desktop_executable(args.dsh_exe)
+    profile = args.profile or register_dsh.default_profile() / "cordis.patch.yml"
     section = register_dsh.build_patch_section() if args.repo else testcenter_section(profile)
     batch = os.getenv("STC_VERIFY_BATCH") or datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", batch):
@@ -144,22 +158,20 @@ def main() -> None:
     print(f"Batch: {run}", flush=True)
     write_workspace(run)
     patch = run / "web.yml"
-    patch.write_text(PATCH_HEAD + section + "\n" + PATCH_TAIL, encoding="utf-8")
+    patch.write_text(head + section + "\n" + PATCH_TAIL, encoding="utf-8")
+    (run / "model.json").write_text(
+        json.dumps({**selection, "displayName": args.model_name}), encoding="utf-8"
+    )
 
-    app = Path(r"D:\DSH\DeepSeek Harness.exe")
     # cli.js lives inside app.asar; Python cannot stat it, but Electron resolves
     # paths inside the archive, so only the desktop executable is checked here.
     cli = app.parent / (
         "resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"
     )
-    if not app.exists():
-        raise SystemExit(f"DSH desktop host not found under {app.parent}")
-
     env = dict(
         os.environ,
         ELECTRON_RUN_AS_NODE="1",
         DSH_HOME=str(run / "dsh-home"),
-        OPENCODE_GO_API_KEY=api_key(),
     )
     log_path = run / "host.log"
     with log_path.open("wb") as log:
@@ -202,7 +214,7 @@ def main() -> None:
         if url:
             (VERIFY / "current.txt").write_text(batch, encoding="utf-8")
         else:
-            print(text[-1500:])
+            print("DSH failed to start. Inspect the local host.log.")
             process.terminate()
             raise SystemExit(1)
 

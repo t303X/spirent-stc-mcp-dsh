@@ -26,10 +26,11 @@ from pydantic import (
     model_validator,
 )
 
+from ._paths import ROOT
 from .fib import FibSearch
 from .method_discovery import fixed_settings, key_settings
 from .methodology_models import MethodologyPlan, session_ports
-from .runs import ROOT, validate_lab
+from .runs import validate_lab
 
 Ref = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
 Port = Annotated[str, Field(pattern=r"^[1-9][0-9]*/[1-9][0-9]*$")]

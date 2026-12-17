@@ -4,6 +4,8 @@ __pycache__/
 .ruff_cache/
 .venv/
 dist/
+build/
+/runtime/
 output/
 *.egg-info/
 # third-party course reference materials (large binaries, not ours to publish)

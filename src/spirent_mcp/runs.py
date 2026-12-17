@@ -20,6 +20,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import benchmark_xml, convergence, fib, http_test, live_results, methodology
+from ._paths import OUTPUT, ROOT
 from .bridge.tcl_bridge import TclBridge
 from .core.errors import MCPError
 from .core.safety import allowlisted, validate_chassis
@@ -37,11 +38,10 @@ from .report_docx import (
 from .traffic_xml import check_export as check_traffic_export
 from .traffic_xml import verified_scope as traffic_verified_scope
 from .tx_rates import TxRates, attach_rates
-from .vendor_runtime import discover_runtime
+from .vendor_runtime import discover_runtime, work_root
 from .verdict import build_wiring_summary, evaluate_verdict
 
-ROOT = Path(__file__).resolve().parents[2]
-RUNS = ROOT / "output" / "runs"
+RUNS = OUTPUT / "runs"
 VENDOR = Path(__file__).with_name("vendor")
 OFFLINE_ONLY = {"methodology", "http"}
 EXPORT_CHECKS = {
@@ -136,7 +136,7 @@ def _read_chassis(
 ) -> dict:
     RUNS.parent.mkdir(parents=True, exist_ok=True)
     runtime = discover_runtime()
-    with tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="tc-probe-") as tmp:
+    with tempfile.TemporaryDirectory(dir=work_root(RUNS.parent), prefix="tc-probe-") as tmp:
         cwd = Path(tmp)
         env = runtime.environment(cwd)
         env["STC_DEFER_PACKAGE_LOAD"] = "1"
@@ -544,7 +544,8 @@ def _clean_scratch(scratch: tempfile.TemporaryDirectory, log: Path) -> None:
 def _methodology_profile():
     # STAK installs its bundled runtime here. Keep it private to this service process.
     # Each export still owns its Tcl session, current directory and result files.
-    return tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="stak-", ignore_cleanup_errors=True)
+    return tempfile.TemporaryDirectory(
+        dir=work_root(RUNS.parent), prefix="stak-", ignore_cleanup_errors=True)
 
 
 def _settle_pending(pending: Path, result: dict, job: Job, log: Path) -> None:
@@ -886,7 +887,7 @@ def _execute(
                 raise InterruptedError()
             job.phase = "running"
         runtime = discover_runtime()
-        scratch = tempfile.TemporaryDirectory(dir=RUNS.parent, prefix="tc-")
+        scratch = tempfile.TemporaryDirectory(dir=work_root(RUNS.parent), prefix="tc-")
         cwd = Path(scratch.name)
         uses_stak = method == "methodology" or params.get("kind") == "ospf_fib_search"
         profile_dir = Path(_methodology_profile().name) if uses_stak else cwd
@@ -919,6 +920,8 @@ def _execute(
             save_json(case_file, methodology.test_case(params))
             result["test_case_json"] = str(case_file)
             arguments = {"methodology": params["methodology"]}
+            if not str(case_file).isascii():
+                case_file = Path(shutil.copyfile(case_file, cwd / case_file.name))
             native_readback = " " + literal(case_file.as_posix())
 
         if mode == "offline":

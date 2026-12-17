@@ -6,7 +6,13 @@
 
 例如，可以说「用演示台架离线配一份吞吐测试，1/1 发到 1/2，64 和 512 字节，从 50% 线速开始，在 10% 到 90% 之间搜索」。如果只说「测下 MAC 学习」，助手应先确认想看转发是否正确、容量还是学习速率。
 
-## 桌面接入
+## 在 DeepSeek Harness 中使用
+
+拿到完整交付包后，按[安装说明](INSTALL.md)解压并双击 **TestCenter.cmd**。新建任务时点 **标准模式 → TestCenter**。在设置的 **Agent 预设 → 自定义** 里也可以查看。服务名为 `stc`，Skill 为 `testcenter`。用户自行在 DSH 选择账号、模型和思考强度。项目不需要读取桌面凭据库。
+
+运行 `.\TestCenter.cmd check` 检查环境及注册，`.\TestCenter.cmd uninstall` 移除本项目的注册和安装器创建的虚拟环境，保留实验记录。每台电脑独立安装，在本机通过 stdio 启动。请勿复制某台电脑的配置、凭据或虚拟环境。
+
+## 从源码开发
 
 本项目从 Windows 上的 Git 工作副本运行。先安装 64 位 TestCenter 5.18 及其 Automation Tcl、HLTAPI 组件，再建立 Python 3.10 或更高版本的环境。
 
@@ -96,7 +102,7 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 ### API catalog 的来源与重建
 
-`capabilities/api_catalog.json`（约 4.8 MB / 5,046,326 字节）由 `scripts/build_api_catalog.py` 从厂商 `stc::help` 文本导出生成，再经 `scripts/enrich_api_catalog.py` 幂等补充数值 `min`/`max`、命令 `handle_args` 与 `file_args`。原始 dump 约 6.6 MB，只在本机重建时需要，因体积且内容与机器环境相关而不入库（`output/` 已被忽略）。阶段 5 使用的快照在 `output/legacy-20261114/api_catalog_raw.txt`。
+`capabilities/api_catalog.json`（约 4.8 MB）由 `scripts/build_api_catalog.py` 从厂商 `stc::help` 文本导出生成，再经 `scripts/enrich_api_catalog.py` 幂等补充数值 `min`/`max`、命令 `handle_args` 与 `file_args`。原始 dump 约 6.6 MB，只在本机重建时需要，因体积且内容与机器环境相关而不入库（`output/` 已被忽略）。阶段 5 使用的快照在 `output/legacy-20261114/api_catalog_raw.txt`。
 
 ```powershell
 .\.venv\Scripts\python scripts\build_api_catalog.py <stc-help-dump.txt> capabilities\api_catalog.json
@@ -107,40 +113,14 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 阶段 5 前复核修正了两条历史结论。阶段 2 的监听口样本只把端口写进了未执行的结果循环。阶段 3 的原生广播样本使用了重复的仿真地址。回归测试保留两份原件并要求识别这些问题。当前正确样本见[执行循环中的学习速率监听口](docs/pre-stage5/rfc2889-learning-monitor.xml)和[各端口地址独立的原生广播](docs/pre-stage5/native-2889-broadcast.xml)。
 
-## 工作区清理与交付边界
+## 制作交付包
 
-以下分类基于当前 `main` 的实际状态。删除或移动任何条目之前仍需负责人确认。
+在 Git 工作副本运行 [打包脚本](scripts/package_delivery.py)。它收集项目运行源码、默认离线台架、原厂目录、报告模板、预设、安装器和使用说明。开发验收工具、个人配置、历史证据、虚拟环境和运行结果留在本机。真机台架请另存并通过 `STC_LABS_FILE` 指定。不要直接压缩工作树。
 
-### 可删（可重建或本机缓存）
-
-| 位置 | 说明 |
-| --- | --- |
-| 本仓 `.pytest_cache/`、`.ruff_cache/`、`__pycache__/`、`node_modules/` | 测试、lint、Python 字节码与本地 Node 依赖，均可重建；均已被 `.gitignore` 覆盖 |
-| 本仓 `Microsoft/` | PowerShell 终端留下的模块缓存，非项目源码；已忽略，可直接删 |
-| 上一级部署目录的 `.ruff_cache`、`__pycache__` | 同上，属于旧部署副本 |
-| 本仓 `output/retired-*`、`output/tc-*`、旧工具探针目录 | 历史残留；先核对是否被总结或报告引用，确认无引用后再删 |
-
-### 应保留（证据与来源）
-
-| 位置 | 说明 |
-| --- | --- |
-| `output/verify/`、`output/stage5-verify/` | 隔离宿主复跑（含阶段 5 全集 30 题证据）与历史 9 会话；`output/` 整体不入库，原件保留 |
-| `output/stage5-{acceptance,final,followup,retest}/` | 各轮评分 JSON、一页汇总与复测进度；`docs/stage5-acceptance.md` 只汇总并指向，不复制 |
-| `output/runs/`、`docs/` | 逐次真实运行证据与阶段样本/报告，保留并另议留存期 |
-| 上一级旧部署包与两个工作区 ZIP、`E:\DSH_WORK\MCP_Dev\spirent-dsh-deploy-20261127`（历史路径，若仍存在） | 原始交接来源，保留来源副本；TestCenter 5.18 安装程序另作安装介质保留 |
-| `E:\GPT_WORK\运行版本\`、`E:\GPT_WORK\交付\`、`C:\spirent-stc-mcp` | 旧运行副本、候选目录与 ZIP、安装树；保留指定的 TestCenter518-R9，其余逐项确认后再处理 |
-
-### 应移出仓库（不作为交付内容）
-
-| 位置 | 说明 |
-| --- | --- |
-| 仓库根 `spirent-stc-mcp-dsh-20261129.zip`（约 969 MB / 924 MiB） | 整个工作树的快照，含 `.git/`、`.venv/`、`output/`、`dsh/profile-desktop/`，不是干净交付包；已由 `*.zip` 忽略，**原件保留不删**，待负责人移出或归档 |
-| 仓库上一级 `install.ps1`、`register-dsh-desktop.ps1`、`dsh/`、`python-vendor/`、`DEPLOY.md`、`MANIFEST.sha256` | 旧部署包；当前入口为仓内 `scripts/register_dsh.py`，建议随旧包统一归档 |
-| `E:\GPT_WORK\src\spirent_mcp\vendor`、`E:\DSH_WORK\MCP_Dev\_diag`、外层部署目录的 `output/` | 源码树外的 Tcl 残件、旧桌面诊断脚本和审计记录；先核对来源再归档或清理 |
-
-交付包通过 [scripts/package_delivery.py](scripts/package_delivery.py) 生成（默认输出到 `output/dist/`，仅打包 Git 追踪的干净源码、配置、目录、Skill、文档与测试，排除 `.git/`、`.venv/`、`output/`、`node_modules/`、`Microsoft/`、`参考资料/`、`*.zip`）；不要直接压缩当前工作树。
+完整包使用已准备好的 [Tcl 扩展目录](docs/vendor-runtime.md)，带上运行文件和相应许可说明。默认生成到 `output/dist/spirent-stc-mcp-delivery.zip`。省略 `--tcl-runtime` 可打精简包，接收方须自行准备相同扩展。两种包都需要用户自行安装 TestCenter 5.18。
 
 ```powershell
-.\.venv\Scripts\python scripts\package_delivery.py --dry-run
-.\.venv\Scripts\python scripts\package_delivery.py
+.\.venv\Scripts\python.exe scripts\package_delivery.py --tcl-runtime "$HOME\AppData\Local\SpirentSTCMCP\runtime\5.18"
 ```
+
+独立 MCP 客户端还可使用普通 wheel。执行 `python -m pip wheel --no-deps .` 即可构建，内含服务、台架、目录和模板。安装后用 `python -I -m spirent_mcp` 启动，结果默认保存在 `%LOCALAPPDATA%\SpirentSTCMCP\output`。DSH 用户请选择完整交付包，以便安装预设和 Skill。

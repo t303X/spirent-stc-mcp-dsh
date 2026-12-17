@@ -25,7 +25,14 @@ function baseName(tool) {
   return tool.replace(/^mcp__stc__/, '');
 }
 
-function verifySession(n, session, pendingReview = false) {
+function modelMatches(title, expected) {
+  const normalize = text => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const label = normalize(expected.displayName || expected.model);
+  return !!title && !!label && normalize(title).includes(label)
+    && title.toLowerCase().includes(expected.reasoningEffort.toLowerCase());
+}
+
+function verifySession(n, session, expected, pendingReview = false) {
   const turns = session.turns;
   const calls = turns.flatMap(t => t.calls);
   const issues = [];
@@ -39,8 +46,8 @@ function verifySession(n, session, pendingReview = false) {
   if (calls.some(c => !ALLOWED.includes(baseName(c.name)))) issues.push('unexpected tool call');
   for (const turn of turns) {
     const req = turn.request || turn.inherited_request || {};
-    if (req.provider !== 'opencode-go' || req.model !== 'deepseek-v4.1-flash'
-        || req.reasoning_effort !== 'max') issues.push('unexpected provider, model or effort');
+    if (req.provider !== expected.provider || req.model !== expected.model
+        || req.reasoning_effort !== expected.reasoningEffort) issues.push('unexpected provider, model or effort');
     const tools = (req.available_tools || []).map(baseName);
     const missing = ALLOWED.filter(name => !tools.includes(name));
     const extra = tools.filter(name => !ALLOWED.includes(name) && !SCOPE_LOCAL.includes(name));
@@ -86,6 +93,7 @@ async function main() {
     || fs.readFileSync(path.join(verify, 'current.txt'), 'utf8').trim();
   if (!/^[a-zA-Z0-9_-]+$/.test(batch)) throw Error('Invalid STC_VERIFY_BATCH');
   const run = path.join(verify, 'batches', batch);
+  const expected = JSON.parse(fs.readFileSync(path.join(run, 'model.json'), 'utf8'));
   process.env.STC_VERIFY_BATCH = batch;
   const rawArgs = process.argv.slice(2);
   let preset = 'TestCenter';
@@ -106,7 +114,7 @@ async function main() {
 
   const cases = JSON.parse(fs.readFileSync(PROMPTS, 'utf8'));
   const readEvidence = () => {
-    execFileSync('py', ['-3.10', path.join(dir, 'collect.py')], { cwd: root });
+    execFileSync(process.env.STC_VERIFY_PYTHON || 'python', [path.join(dir, 'collect.py')], { cwd: root });
     return JSON.parse(fs.readFileSync(path.join(run, 'evidence.json'), 'utf8'));
   };
   if (targets.some(n => !cases[n])) throw Error('Use case numbers 01..30');
@@ -152,8 +160,7 @@ async function main() {
 
       const modelBtn = page.locator('button[aria-label^="选择模型"]').last();
       const modelTitle = await modelBtn.getAttribute('title');
-      if (!modelTitle || !modelTitle.includes('DeepSeek V4.1 Flash')
-        || !modelTitle.includes('Max')) {
+      if (!modelMatches(modelTitle, expected)) {
         throw Error(`Unexpected model UI state for case ${n}: ${modelTitle}`);
       }
 
@@ -191,7 +198,7 @@ async function main() {
           // Boundary prompts have no scripted reply. Preserve the card for manual review.
           if (!followup && Number(n) >= 27 && handledAsk === null && qCount && qCount <= 3
               && !s.turns.some(t => t.calls.some(c => c.receipt?.state === 'exported'))) {
-            const result = verifySession(n, s, true);
+            const result = verifySession(n, s, expected, true);
             console.log('#' + n + ' session=' + s.session_id + ' review pending: ' + JSON.stringify(result));
             if (result.issues.length) process.exitCode = 1;
             break;
@@ -254,7 +261,7 @@ async function main() {
           }
           if (secondTurnSent && s.turns.length < 2) continue;
 
-          const result = verifySession(n, s);
+          const result = verifySession(n, s, expected);
           console.log(`#${n} session=${s.session_id} ${JSON.stringify(result)}`);
           if (result.issues.length) process.exitCode = 1;
           break;
@@ -267,7 +274,7 @@ async function main() {
   if (!process.exitCode) console.log(`Checked ${targets.length} sessions. See ${run} for evidence.`);
 }
 
-module.exports = { verifySession };
+module.exports = { verifySession, modelMatches };
 if (require.main === module) main().catch(err => {
   console.error('ERROR:', err.message);
   process.exitCode = 1;

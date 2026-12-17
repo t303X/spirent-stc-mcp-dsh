@@ -28,11 +28,18 @@ SPACE_META_RE = re.compile(
 )
 INT_LITERAL_RE = re.compile(r"^-?(?:0[xX][0-9a-fA-F]+|\d+)$")
 INT_TYPE_NAMES = frozenset({"u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64"})
+LOCAL_DEFAULTS = {
+    ("CSSynchronizeFiles", "DefaultDownloadDir"),
+    ("CSTestSessionConnect", "OwnerId"),
+}
 
 
-def _normalize_attr_types(entry: dict) -> None:
-    """Repair docgen enum/bool metadata where string Values carry empty or u8-style Type."""
-    for attr in entry["writable"].values():
+def _normalize_attributes(entry: dict) -> None:
+    """Omit host-specific defaults and repair docgen enum/bool types."""
+    for key, attr in entry["writable"].items():
+        # stc::help inserts the collecting Windows user's directory and login.
+        if (entry["name"], key) in LOCAL_DEFAULTS:
+            attr["default"] = ""
         values = attr.get("values") or []
         if not values:
             continue
@@ -134,7 +141,7 @@ def parse_block(kind: str, name: str, lines: list[str]) -> dict:
                 else stripped
             )
     entry["description"] = " ".join(description).strip()
-    _normalize_attr_types(entry)
+    _normalize_attributes(entry)
     return entry
 
 

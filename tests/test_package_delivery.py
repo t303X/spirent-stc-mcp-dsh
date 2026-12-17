@@ -24,9 +24,10 @@ def test_collect_delivery_files_excludes_runtime_and_cache_artifacts() -> None:
     as_posix = {path.as_posix() for path in files}
     for required in package_delivery.REQUIRED_FILES:
         assert required in as_posix
-    for path in files:
-        assert not set(path.parts) & package_delivery.EXCLUDED_PARTS
-        assert path.suffix.lower() not in package_delivery.EXCLUDED_SUFFIXES
+    assert {p for p in as_posix if p.startswith("scripts/")} == {
+        "scripts/register_dsh.py", "scripts/setup_dsh.py",
+    }
+    assert not any(p.startswith(("tests/", "output/", "runtime/")) for p in as_posix)
 
 
 @_REQUIRES_GIT
@@ -34,13 +35,34 @@ def test_build_and_verify_package_roundtrip(tmp_path: Path) -> None:
     archive = tmp_path / "delivery.zip"
     package_delivery.build_package(archive, ROOT)
     names = package_delivery.verify_archive(archive)
-    assert any(name == "project/README.md" for name in names)
+    assert "project/TestCenter.cmd" in names
     assert not any(name.startswith("project/output/") for name in names)
+
+
+@_REQUIRES_GIT
+def test_delivery_includes_only_requested_runtime_with_notices(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    for name in (*package_delivery.TCL_REQUIRED, "tcllib/json/json.tcl", "licenses/local.txt",
+                 "tdom0.9.6/session.log", "secrets/foo.tcl"):
+        path = runtime / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.touch()
+    archive = package_delivery.build_package(tmp_path / "pkg.zip", tcl_runtime=runtime)
+    names = package_delivery.verify_archive(archive)
+    assert "project/runtime/5.18/tcllib/json/json.tcl" in names
+    assert not any(n.endswith(("local.txt", "session.log", "foo.tcl")) for n in names)
+    (runtime / "licenses/tclx-license.txt").unlink()
+    with pytest.raises(ValueError, match="tclx-license"):
+        package_delivery.build_package(archive, tcl_runtime=runtime)
 
 
 def test_verify_archive_rejects_excluded_artifact(tmp_path: Path) -> None:
     for excluded_path in (
         "project/scripts/verify/node_modules/pkg/index.js",
+        "project/scripts/verify/start.py",
+        "project/.dsh/.credentials.yaml",
+        "project/config/labs-live.json",
+        "project/tests/data/stage5-prompts.json",
         "project/.git/HEAD",
         "project/.venv/Scripts/python.exe",
         "project/output/runs/run1/config.xml",

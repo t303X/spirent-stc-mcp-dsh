@@ -14,6 +14,33 @@ import build_api_catalog  # noqa: E402
 import enrich_api_catalog  # noqa: E402
 
 
+def test_generated_and_shipped_catalog_omit_host_defaults(tmp_path: Path) -> None:
+    source = tmp_path / "help.txt"
+    source.write_text(
+        """===== COMMAND CSSynchronizeFiles =====
+ Writable Attributes:
+  DefaultDownloadDir - Default Download Directory
+   Default: C:/Users/example-account/Documents/TestCenter/
+===== COMMAND CSTestSessionConnect =====
+ Writable Attributes:
+  OwnerId - Owner ID
+      Type string Default example-account
+  Port - TCP port
+   Default: 80
+""",
+        encoding="utf-8",
+    )
+    target = tmp_path / "catalog.json"
+    assert build_api_catalog.main(["build", str(source), str(target)]) == 0
+    text = target.read_text(encoding="utf-8")
+    assert "example-account" not in text
+    generated = {item["name"]: item for item in json.loads(text)["commands"]}
+    assert generated["CSTestSessionConnect"]["writable"]["Port"]["default"] == "80"
+    for commands in (generated, native_plan.commands()):
+        assert commands["CSSynchronizeFiles"]["writable"]["DefaultDownloadDir"]["default"] == ""
+        assert commands["CSTestSessionConnect"]["writable"]["OwnerId"]["default"] == ""
+
+
 def test_enriched_catalog_bounds_and_command_indexes() -> None:
     frame_list = native_plan.config_types()["Rfc3918Config"]["writable"][
         "CustomMulticastFrameSizeList"

@@ -80,7 +80,11 @@ proc stage2_open {chassis locations {mode offline} {peers {}}} {
 }
 
 proc stage2_save {xml} {
-    set receipt [stc::perform SaveAsXml -Config system1 -FileName $xml -SaveDefault true]
+    # SaveAsXml 5.18 can mangle UTF-8 paths even when it reports COMPLETED.
+    set target $xml
+    if {![string is ascii $xml]} {set target [file join [pwd] [file tail $xml]]}
+    set receipt [stc::perform SaveAsXml -Config system1 -FileName $target -SaveDefault true]
+    if {$target ne $xml && [file isfile $target]} {file rename $target $xml}
     if {![dict exists $receipt -State] || [dict get $receipt -State] ne "COMPLETED"
         || ![file isfile $xml] || [file size $xml] == 0} {
         error "SaveAsXml did not complete: $receipt"

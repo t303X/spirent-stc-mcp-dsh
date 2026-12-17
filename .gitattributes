@@ -1,2 +1,3 @@
 # Keep TestCenter's original encoding, line endings and formatting in XML evidence.
 docs/**/*.xml -text -whitespace
+*.cmd text eol=crlf

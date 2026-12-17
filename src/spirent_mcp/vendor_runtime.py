@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ._paths import OUTPUT, ROOT
 from .bridge.job_object import JobObject, confined_flags, contain
 
 _PACKAGE_DIRS = ("tclx8.6", "tdom0.9.6", "tcllib")
@@ -84,7 +85,7 @@ class VendorRuntime:
         """Load exact runtime packages and optionally verify the local vendor session."""
         holder = None
         try:
-            scratch = _check_work_root() if verify_application else None
+            scratch = work_root(OUTPUT) if verify_application else None
             holder = tempfile.TemporaryDirectory(prefix="stc-", dir=scratch)
             work = Path(holder.name).resolve()
             script = work / "check.tcl"
@@ -186,17 +187,21 @@ def _log_check_warning(message: str) -> None:
 
 
 def _runtime_directory() -> Path:
+    local = ROOT / "runtime" / "5.18"
+    if local.is_dir():
+        return local
     return Path.home() / "AppData" / "Local" / "SpirentSTCMCP" / "runtime" / "5.18"
 
 
-def _check_work_root() -> Path | None:
-    """Use the same project volume as vendor exports in a source installation."""
-    project = Path(__file__).resolve().parents[2]
-    if not (project / "pyproject.toml").is_file():
-        return None
-    scratch = project / "output"
-    scratch.mkdir(exist_ok=True)
-    return scratch
+def work_root(preferred: Path) -> Path:
+    """TestCenter 5.18 needs ASCII paths for native file operations."""
+    for path in (preferred, Path(tempfile.gettempdir())):
+        if str(path).isascii():
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+    raise VendorRuntimeError(
+        "TestCenter 5.18 requires an ASCII working path. Set TEMP to a writable ASCII path."
+    )
 
 
 def _installed_tcl_defaults() -> dict[str, str]:

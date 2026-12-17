@@ -12,11 +12,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ._paths import ROOT
 from .traffic_models import Port
 
 PACKAGES = (Path(os.environ.get("ProgramData", "C:/ProgramData")) / "Spirent"
             / "TestCenter 5.18" / "Methodology" / "Packages")
-INDEX = Path(__file__).resolve().parents[2] / "capabilities/methodologies.json"
+INDEX = ROOT / "capabilities/methodologies.json"
 Scalar = int | float | bool | str
 Setting = Scalar | list[Scalar] | list[list[Scalar | list[Scalar]]]
 _DHCP = ("EnableTraffic", "TrafficDuration", "TrafficLoad", "TrafficLoadUnit",

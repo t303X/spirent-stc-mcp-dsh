@@ -131,14 +131,15 @@ def build_patch_section(original: str = "") -> str:
     return eol.join((BEGIN, "- " + entries, END))
 
 
-def merge_patch(original: str) -> str:
+def merge_patch(original: str, *, remove: bool = False) -> str:
     """Return patch content with this project's section inserted or replaced."""
-    section = build_patch_section(original)
     eol = "\r\n" if "\r\n" in original else "\n"
     if BEGIN in original or END in original:
         if original.count(BEGIN) != 1 or original.count(END) != 1:
             raise ValueError("Incomplete or duplicate TestCenter section")
         start, end = original.index(BEGIN), original.index(END) + len(END)
+        if end <= start:
+            raise ValueError("Incomplete or duplicate TestCenter section")
         lines = original[start:end].splitlines()
         payloads = [line[2:] for line in lines if line.startswith("- {")]
         if payloads and len(payloads) == len(lines) - 2:
@@ -152,21 +153,31 @@ def merge_patch(original: str) -> str:
                           not re.fullmatch(r"stc-skill-[0-9a-f]{16}", i) and
                           not i.startswith("stc-adapter-") for i in ids):
             raise ValueError("Unrecognized entry inside TestCenter section")
-        return original[:start] + section + original[end:]
+        if remove:
+            # An older copy must not unregister a newer one installed elsewhere.
+            cwd = re.search(r'"cwd"\s*:\s*("(?:[^"\\]|\\.)*")', original[start:end])
+            if cwd and Path(json.loads(cwd[1])).resolve() != ROOT:
+                raise ValueError("当前 TestCenter 注册指向另一个目录，请在对应目录卸载。")
+            rest = original[:start] + original[end:].removeprefix(eol)
+            return rest if rest.lstrip("\ufeff").strip() else "[]" + eol
+        return original[:start] + build_patch_section(original) + original[end:]
+    if remove:
+        return original
+    section = build_patch_section(original)
     if original.lstrip("\ufeff").strip() in {"", "[]"}:
         return section + eol
-    return original.rstrip("\r\n") + eol + section + eol
+    return original + ("" if original.endswith("\n") else eol) + section + eol
 
 
-def register(profile: Path) -> None:
+def register(profile: Path, *, remove: bool = False) -> None:
     """Write the section into one profile, keeping its other patch content intact."""
     python = _python_executable()
-    if not python.is_file() or not (profile / "cordis.yml").is_file():
+    if (not remove and not python.is_file()) or not (profile / "cordis.yml").is_file():
         raise ValueError("Expected a DSH profile and a Python 3.10+ interpreter")
     path = profile / "cordis.patch.yml"
     old = path.read_bytes() if path.exists() else b""
     original = old.decode("utf-8")
-    updated = merge_patch(original)
+    updated = merge_patch(original, remove=remove)
     if updated == original:
         return
     with tempfile.NamedTemporaryFile(dir=profile, delete=False) as file:
@@ -180,7 +191,15 @@ def register(profile: Path) -> None:
         staged.unlink(missing_ok=True)
 
 
+def default_profile() -> Path:
+    if os.environ.get("DSH_PROFILE_DIR"):
+        return Path(os.environ["DSH_PROFILE_DIR"])
+    return Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "profiles" / "desktop"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", type=Path, default=Path.home() / ".dsh/profiles/desktop")
-    register(parser.parse_args().profile)
+    parser.add_argument("--profile", type=Path, default=default_profile())
+    parser.add_argument("--unregister", action="store_true")
+    args = parser.parse_args()
+    register(args.profile, remove=args.unregister)
