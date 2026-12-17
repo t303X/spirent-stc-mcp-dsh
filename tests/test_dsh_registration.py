@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,14 @@ def patch_payload(section: str) -> dict:
 
 
 @pytest.fixture
-def profile(tmp_path: Path) -> Path:
+def profile(tmp_path: Path, monkeypatch) -> Path:
+    root = tmp_path / "TestCenter 项目"
+    shutil.copytree(ROOT / "dsh", root / "dsh", ignore=shutil.ignore_patterns("cordis.patch.yml"))
+    monkeypatch.setattr(register_dsh, "ROOT", root)
+    (tmp_path / "package.json").write_text(json.dumps({
+        "dsh": {"profile": {"bundles": ["another-plugin"]}},
+        "dependencies": {"another-plugin": "0.9.0"},
+    }))
     (tmp_path / "cordis.yml").write_text("- {}\n", encoding="utf-8")
     return tmp_path
 
@@ -96,7 +104,8 @@ def test_skill_content_and_docx_template_bump_versions(
     assert after_docx[0]["config"]["env"]["STC_SERVICE_REVISION"] != rev1
 
 
-def test_dsh_skill_and_tool_scope_plugins_execute_in_node() -> None:
+@pytest.mark.parametrize("api", ["schemas", "getAll"])
+def test_dsh_skill_and_tool_scope_plugins_execute_in_node(api) -> None:
     import json
     import shutil
     import subprocess
@@ -117,7 +126,7 @@ const published = [
   {{ name: 'shell' }},
 ];
 const ctx = {{
-  tools: {{ schemas: () => published }},
+  tools: {{ {api}: () => published }},
   agentPresets: {{ presetForSession: () => 'testcenter' }},
   on: (evt, fn) => {{ handlers[evt] = fn; }},
   logger: {{ warn: () => {{}} }},
@@ -170,8 +179,14 @@ def test_section_omits_tool_scope_when_the_bundle_module_is_missing(
 
 def test_register_writes_only_into_the_given_profile(profile: Path) -> None:
     register_dsh.register(profile)
-    assert {path.name for path in profile.iterdir()} == {"cordis.yml", "cordis.patch.yml"}
-    text = (profile / "cordis.patch.yml").read_text(encoding="utf-8")
+    assert register_dsh.plugin_status(profile)
+    assert not (profile / "cordis.patch.yml").exists()
+    package = json.loads((profile / "package.json").read_bytes())
+    assert package["dsh"]["profile"]["bundles"] == ["another-plugin", "dsh-testcenter"]
+    assert package["dependencies"]["dsh-testcenter"].startswith("link:")
+    bundle = profile / "node_modules/dsh-testcenter"
+    assert bundle.resolve() == register_dsh.ROOT / "dsh"
+    text = (bundle / "cordis.patch.yml").read_text(encoding="utf-8")
     assert text.count(register_dsh.BEGIN) == 1
     assert text.count(register_dsh.END) == 1
     assert "tool-scope" in text
@@ -179,7 +194,7 @@ def test_register_writes_only_into_the_given_profile(profile: Path) -> None:
 
 def test_register_is_idempotent(profile: Path) -> None:
     register_dsh.register(profile)
-    target = profile / "cordis.patch.yml"
+    target = profile / "package.json"
     first = target.read_bytes()
     before = target.stat()
     register_dsh.register(profile)
@@ -187,17 +202,48 @@ def test_register_is_idempotent(profile: Path) -> None:
     assert target.stat().st_mtime_ns == before.st_mtime_ns
 
 
-def test_register_keeps_unrelated_content_and_crlf(tmp_path: Path) -> None:
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    (profile / "cordis.yml").write_text("- {}\n", encoding="utf-8")
+def test_migrate_direct_registration_keeps_crlf_and_other_plugins(profile):
     patch = profile / "cordis.patch.yml"
-    patch.write_bytes(b'# user content\r\n- {"insert":[]}\r\n')
+    original = b'# user content\r\n- {"insert":[]}\r\n'
+    legacy = register_dsh.merge_patch(original.decode())
+    patch.write_bytes(legacy.encode())
     register_dsh.register(profile)
-    data = patch.read_bytes()
-    assert data.startswith(b"# user content\r\n")
-    assert b"\r\n# BEGIN TESTCENTER OFFLINE DESKTOP\r\n" in data
-    assert data.count(b"# BEGIN TESTCENTER OFFLINE DESKTOP") == 1
+    assert patch.read_bytes() == original
+    assert register_dsh.plugin_status(profile)
+
+
+def test_disabled_plugin_stays_disabled_on_upgrade_then_uninstalls(profile):
+    manifest = profile / "package.json"
+    original = json.loads(manifest.read_bytes())
+    register_dsh.register(profile)
+    config = json.loads(manifest.read_bytes())
+    config["dsh"]["profile"]["bundles"].remove(register_dsh.NAME)
+    manifest.write_text(json.dumps(config))
+    assert not register_dsh.plugin_status(profile)
+    assert not register_dsh.register(profile)
+    assert not register_dsh.plugin_status(profile)
+    register_dsh.register(profile, remove=True)
+    assert json.loads(manifest.read_bytes()) == original
+    assert not (profile / "node_modules/dsh-testcenter").exists()
+    assert (register_dsh.ROOT / "dsh/package.json").is_file()
+
+
+def test_install_failure_restores_old_layer(profile, monkeypatch):
+    overlay = profile / "cordis.patch.yml"
+    old = register_dsh.build_patch_section().encode()
+    overlay.write_bytes(old)
+    replace = register_dsh._replace
+
+    def fail(path, previous, new):
+        if path == profile / "package.json":
+            raise PermissionError()
+        replace(path, previous, new)
+
+    monkeypatch.setattr(register_dsh, "_replace", fail)
+    with pytest.raises(PermissionError):
+        register_dsh.register(profile)
+    assert overlay.read_bytes() == old
+    assert not (profile / "node_modules/dsh-testcenter").exists()
 
 
 def legacy_section(*ids: str) -> str:
@@ -290,7 +336,7 @@ def test_unregister_preserves_other_plugins_and_subsequent_edits(profile):
 
 def test_unregister_preserves_an_installation_from_another_directory(profile, monkeypatch):
     register_dsh.register(profile)
-    patch = profile / "cordis.patch.yml"
+    patch = profile / "package.json"
     old = patch.read_bytes()
     monkeypatch.setattr(register_dsh, "ROOT", profile / "older")
     with pytest.raises(ValueError, match="另一个目录"):

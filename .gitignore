@@ -6,6 +6,7 @@ __pycache__/
 dist/
 build/
 /runtime/
+/dsh/cordis.patch.yml
 output/
 *.egg-info/
 # third-party course reference materials (large binaries, not ours to publish)

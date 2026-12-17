@@ -36,6 +36,11 @@ function warn(ctx, message) {
   }
 }
 
+function visibleNames(tools, agent) {
+  const items = typeof tools.getAll === 'function' ? tools.getAll(agent) : tools.schemas(agent);
+  return items.map(item => item.name);
+}
+
 function enforce(ctx, agent) {
   let names;
   let preset;
@@ -47,7 +52,7 @@ function enforce(ctx, agent) {
   }
   if (preset !== PRESET_ID) return true; // Another preset's agent: leave its tools alone.
   try {
-    names = ctx.tools.schemas(agent).map(schema => schema.name);
+    names = visibleNames(ctx.tools, agent);
   } catch (error) {
     warn(ctx, `cannot read the published tools for ${agent.id}: ${error instanceof Error ? error.message : String(error)}`);
     return false;
@@ -61,8 +66,6 @@ function enforce(ctx, agent) {
   }
   try {
     agent.ctx.tools.restrict({ allow });
-    const after = ctx.tools.schemas(agent).map(schema => schema.name);
-    warn(ctx, `restricted ${agent.id}: allow=${allow.join(',')} visibleBefore=${names.length} visibleAfter=${after.length}`);
     return true;
   } catch (error) {
     warn(ctx, `cannot restrict ${agent.id}: ${error instanceof Error ? error.message : String(error)}; visible=${names.join(',')}`);

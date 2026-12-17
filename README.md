@@ -1,6 +1,6 @@
 # DSH 的 Spirent TestCenter 测试助手
 
-在 DeepSeek Harness 普通聊天里描述要验证的网络行为。DSH 的 `testcenter` Skill 负责理解需求和追问，一个名为 `stc` 的 MCP 服务调用本机 TestCenter 5.18。当前默认台架 `offline-demo` 生成并回读原厂离线 XML，同时支持在开放 `mode="live"` 台架后按确认计划执行真机测试、实时停流与门槛判定，并自动产出课程模板 Word 测试用例（`testcase.docx`）。
+在 DeepSeek Harness 的 TestCenter 模式里描述要验证的网络行为。DSH 的 `testcenter` Skill 负责理解需求和追问，一个名为 `stc` 的 MCP 服务调用本机 TestCenter 5.18。当前默认台架 `offline-demo` 生成并回读原厂离线 XML，同时支持在开放 `mode="live"` 台架后按确认计划执行真机测试、实时停流与门槛判定，并自动产出课程模板 Word 测试用例（`testcase.docx`）。
 
 普通测试会话一次加载选型说明和完整参数表。助手根据 MCP 的最终回执，输出标准 Markdown 测试用例并附带原厂 `xml` 与 `docx` 文件路径，明确端口、关键参数和待测/实测判定项。缺少关键条件时一次最多追问三项。
 
@@ -8,7 +8,7 @@
 
 ## 在 DeepSeek Harness 中使用
 
-拿到完整交付包后，按[安装说明](INSTALL.md)解压并双击 **TestCenter.cmd**。新建任务时点 **标准模式 → TestCenter**。在设置的 **Agent 预设 → 自定义** 里也可以查看。服务名为 `stc`，Skill 为 `testcenter`。用户自行在 DSH 选择账号、模型和思考强度。项目不需要读取桌面凭据库。
+拿到完整交付包后，按[安装说明](INSTALL.md)解压并双击 **TestCenter.cmd**。重启 Harness，在插件列表中开启 **TestCenter**（`dsh-testcenter`），新建任务时点 **标准模式 → TestCenter**。在设置的 **Agent 预设 → 自定义** 里也可以查看。服务名为 `stc`，Skill 为 `testcenter`。用户自行在 DSH 选择账号、模型和思考强度。项目不需要读取桌面凭据库。
 
 运行 `.\TestCenter.cmd check` 检查环境及注册，`.\TestCenter.cmd uninstall` 移除本项目的注册和安装器创建的虚拟环境，保留实验记录。每台电脑独立安装，在本机通过 stdio 启动。请勿复制某台电脑的配置、凭据或虚拟环境。
 
@@ -21,13 +21,13 @@ py -3.10 -m venv .venv
 .\.venv\Scripts\python -m pip install -e ".[dev]"
 ```
 
-按[本机运行环境说明](docs/vendor-runtime.md)准备 TclX、tDOM 和 Tcllib。随后在项目根目录执行一次注册。注册脚本将原生 stdio 连接器和 Skill 接入桌面普通聊天，指向当前工作副本。
+按[本机运行环境说明](docs/vendor-runtime.md)准备 TclX、tDOM 和 Tcllib。随后在项目根目录执行一次注册。注册脚本通过 [Harness 组合包机制](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.zh.md) 将 MCP、Skill 和预设挂到同一个插件开关，指向当前工作副本。
 
-更新源码或说明后再次运行注册脚本。它会分别检测 Python/Tcl 服务和 Skill 正文、参数表的变化，让桌面加载对应版本。
+项目内的 `dsh/cordis.patch.yml` 在目标电脑生成。它包含本机路径，不提交或分发。更新源码后可运行注册脚本刷新插件，保留用户启用状态。首次安装或升级 Harness 后建议用以下命令检查宿主版本和原厂环境。
 
 ```powershell
-.\.venv\Scripts\python -m spirent_mcp.vendor_runtime check
-.\.venv\Scripts\python scripts/register_dsh.py
+.\TestCenter.cmd install
+.\TestCenter.cmd check
 ```
 
 要交给其它 DSH 机器安装时，按[安装与接入说明](INSTALL.md)准备交付包、备份并注册 profile、做首次验收，以及需要时的卸载回滚。

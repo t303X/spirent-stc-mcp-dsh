@@ -1,0 +1,21 @@
+{
+  "name": "dsh-testcenter",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Spirent TestCenter 5.18 for DeepSeek Harness on Windows",
+  "icon": "./icon.svg",
+  "exports": {
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "engines": { "dsh": ">=0.2.2-rc.1" },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": ["win32"],
+      "listedByDefault": true
+    }
+  }
+}

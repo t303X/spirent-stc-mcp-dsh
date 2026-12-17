@@ -12,8 +12,11 @@ registration = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts
 @pytest.fixture(autouse=True)
 def project(tmp_path, monkeypatch):
     root = tmp_path / "project"
-    for relative in [".venv/Scripts/python.exe", "dsh/skill.mjs", "dsh/testcenter/SKILL.md",
-                     "dsh/testcenter/references/methods-and-report.md"]:
+    (tmp_path / "package.json").write_text('{"dsh":{"profile":{"bundles":[]}}}')
+    for relative in [
+        "dsh/package.json", ".venv/Scripts/python.exe", "dsh/skill.mjs",
+        "dsh/testcenter/SKILL.md", "dsh/testcenter/references/methods-and-report.md",
+    ]:
         fixture = root / relative
         fixture.parent.mkdir(parents=True, exist_ok=True)
         fixture.touch()
@@ -33,9 +36,10 @@ def test_desktop_registers_connector_skill_and_preset_and_is_idempotent(tmp_path
     )
     patch.write_bytes(prefix)
     registration["register"](tmp_path)
-    installed = patch.read_bytes()
-    assert installed.startswith(prefix)
-    records = json.loads(installed[len(prefix):].decode().splitlines()[1][2:])["insert"]
+    assert patch.read_bytes() == prefix
+    generated = tmp_path / "node_modules/dsh-testcenter/cordis.patch.yml"
+    installed = generated.read_bytes()
+    records = json.loads(installed.decode().splitlines()[1][2:])["insert"]
     connector, skill, preset = records
     assert connector["id"] == "stc-mcp"
     assert skill["id"] == "stc-skill-" + skill["name"].split("?v=")[1]
@@ -59,15 +63,15 @@ def test_desktop_registers_connector_skill_and_preset_and_is_idempotent(tmp_path
     assert [child["id"] for child in compaction["config"]] == [
         "compaction-basic", "command-compact", "tool-result-pruner",
     ]
-    assert b"selectedDefault: standard" in installed
+    assert b"selectedDefault: standard" in patch.read_bytes()
     registration["register"](tmp_path)
-    assert patch.read_bytes() == installed
+    assert generated.read_bytes() == installed
     reference = tmp_path / "project/dsh/testcenter/references/methods-and-report.md"
     reference.write_text("new reference", encoding="utf-8")
     registration["register"](tmp_path)
-    assert patch.read_bytes() != installed
+    assert generated.read_bytes() != installed
     assert patch.read_bytes().startswith(prefix)
-    updated = json.loads(patch.read_bytes()[len(prefix):].decode().splitlines()[1][2:])["insert"]
+    updated = json.loads(generated.read_bytes().decode().splitlines()[1][2:])["insert"]
     assert updated[0] == connector
     assert updated[1]["config"]["contentVersion"] != skill["config"]["contentVersion"]
     assert updated[2] == preset
@@ -75,7 +79,7 @@ def test_desktop_registers_connector_skill_and_preset_and_is_idempotent(tmp_path
     source.parent.mkdir(parents=True)
     source.write_text("# changed vendor code", encoding="utf-8")
     registration["register"](tmp_path)
-    refreshed = json.loads(patch.read_bytes()[len(prefix):].decode().splitlines()[1][2:])["insert"]
+    refreshed = json.loads(generated.read_bytes().decode().splitlines()[1][2:])["insert"]
     assert refreshed[1] == updated[1]
     assert refreshed[2] == preset
     assert refreshed[0]["config"]["env"] != connector["config"]["env"]

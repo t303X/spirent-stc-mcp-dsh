@@ -26,6 +26,7 @@ def test_collect_delivery_files_excludes_runtime_and_cache_artifacts() -> None:
         assert required in as_posix
     assert {p for p in as_posix if p.startswith("scripts/")} == {
         "scripts/register_dsh.py", "scripts/setup_dsh.py",
+        "scripts/dsh_runtime.py", "scripts/check_dsh.mjs",
     }
     assert not any(p.startswith(("tests/", "output/", "runtime/")) for p in as_posix)
 
@@ -60,6 +61,7 @@ def test_verify_archive_rejects_excluded_artifact(tmp_path: Path) -> None:
     for excluded_path in (
         "project/scripts/verify/node_modules/pkg/index.js",
         "project/scripts/verify/start.py",
+        "project/dsh/cordis.patch.yml",
         "project/.dsh/.credentials.yaml",
         "project/config/labs-live.json",
         "project/tests/data/stage5-prompts.json",

@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import register_dsh  # noqa: E402
+from dsh_runtime import desktop_executable  # noqa: E402
 
 VERIFY = ROOT / "output" / "verify"
 WORKSPACE_ID = "11111111-1111-4111-8111-111111111111"
@@ -79,39 +80,6 @@ def testcenter_section(source: Path) -> str:
     return section.strip()
 
 
-def desktop_executable(override: Path | None) -> Path:
-    name = "DeepSeek Harness.exe"
-    if override:
-        if override.is_file():
-            return override.resolve()
-        raise SystemExit("Invalid --dsh-exe. Supply the path to DeepSeek Harness.exe")
-    for folder in os.get_exec_path():
-        candidate = Path(folder) / name
-        if candidate.is_absolute() and candidate.is_file():
-            return candidate
-    if sys.platform == "win32":
-        import winreg
-
-        uninstall = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
-        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-            try:
-                with winreg.OpenKey(hive, uninstall) as root:
-                    for index in range(winreg.QueryInfoKey(root)[0]):
-                        try:
-                            with winreg.OpenKey(root, winreg.EnumKey(root, index)) as app:
-                                if winreg.QueryValueEx(app, "DisplayName")[0] != "DeepSeek Harness":
-                                    continue
-                                location = winreg.QueryValueEx(app, "InstallLocation")[0]
-                                candidate = Path(location) / name
-                                if candidate.is_absolute() and candidate.is_file():
-                                    return candidate
-                        except OSError:
-                            continue
-            except OSError:
-                continue
-    raise SystemExit("DeepSeek Harness not found. Supply --dsh-exe or STC_VERIFY_DSH_EXE")
-
-
 def model_patch(selection: dict, key_env: str) -> str:
     """Use DSH's built-in provider catalog. The isolated patch holds only a key reference."""
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env):
@@ -147,8 +115,13 @@ def main() -> None:
     selection = {"provider": args.provider, "model": args.model, "reasoningEffort": args.effort}
     key_env = args.key_env or re.sub("[^A-Z0-9]+", "_", args.provider.upper()) + "_API_KEY"
     head = model_patch(selection, key_env)
-    app = desktop_executable(args.dsh_exe)
-    profile = args.profile or register_dsh.default_profile() / "cordis.patch.yml"
+    try:
+        app = desktop_executable(args.dsh_exe)
+    except ValueError as exc:
+        parser.error(str(exc))
+    desktop = register_dsh.default_profile()
+    plugin = desktop / "node_modules" / register_dsh.NAME / "cordis.patch.yml"
+    profile = args.profile or (plugin if plugin.exists() else desktop / "cordis.patch.yml")
     section = register_dsh.build_patch_section() if args.repo else testcenter_section(profile)
     batch = os.getenv("STC_VERIFY_BATCH") or datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", batch):

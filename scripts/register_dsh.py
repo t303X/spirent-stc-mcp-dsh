@@ -1,4 +1,4 @@
-"""Register the TestCenter service and ordinary-chat skill in the DSH desktop profile."""
+"""Install a local DSH bundle for TestCenter, migrating the former desktop overlay."""
 import argparse
 import hashlib
 import json
@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+NAME = "dsh-testcenter"
 BEGIN = "# BEGIN TESTCENTER OFFLINE DESKTOP"
 END = "# END TESTCENTER OFFLINE DESKTOP"
 # Top-level rows plus the plugin ids nested inside preset-testcenter: DSH may
@@ -169,26 +170,129 @@ def merge_patch(original: str, *, remove: bool = False) -> str:
     return original + ("" if original.endswith("\n") else eol) + section + eol
 
 
-def register(profile: Path, *, remove: bool = False) -> None:
-    """Write the section into one profile, keeping its other patch content intact."""
-    python = _python_executable()
-    if (not remove and not python.is_file()) or not (profile / "cordis.yml").is_file():
-        raise ValueError("Expected a DSH profile and a Python 3.10+ interpreter")
-    path = profile / "cordis.patch.yml"
-    old = path.read_bytes() if path.exists() else b""
-    original = old.decode("utf-8")
-    updated = merge_patch(original, remove=remove)
-    if updated == original:
+def _replace(path: Path, old: bytes | None, data: bytes | None) -> None:
+    if data == old:
         return
-    with tempfile.NamedTemporaryFile(dir=profile, delete=False) as file:
+    if (path.read_bytes() if path.exists() else None) != old:
+        raise RuntimeError(f"配置已变化，请关闭 DSH 后重试。{path.name}")
+    if data is None:
+        path.unlink()
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
         staged = Path(file.name)
-        file.write(updated.encode("utf-8"))
+        file.write(data)
     try:
-        if (path.read_bytes() if path.exists() else b"") != old:
-            raise RuntimeError("DSH changed the patch during registration, retry.")
         os.replace(staged, path)
     finally:
         staged.unlink(missing_ok=True)
+
+
+def _link(bundle: Path, link: Path) -> None:
+    link.parent.mkdir(exist_ok=True)
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(str(bundle), str(link))
+    else:
+        link.symlink_to(bundle, target_is_directory=True)
+
+
+def _unlink(link: Path) -> None:
+    # Remove only the junction/symlink. Never recurse into a linked project.
+    if link.is_symlink():
+        link.unlink()
+    elif os.name == "nt":
+        link.rmdir()
+
+
+def _profile(profile: Path):
+    manifest = profile / "package.json"
+    if not (profile / "cordis.yml").is_file() or not manifest.is_file():
+        raise ValueError("Expected a DSH profile，请先启动一次 DSH 或指定 --profile。")
+    raw = manifest.read_bytes()
+    doc = json.loads(raw)
+    settings = doc.get("dsh", {}).get("profile", {})
+    bundles = settings.get("bundles")
+    if not isinstance(bundles, list) or not isinstance(doc.get("dependencies", {}), dict):
+        raise ValueError("Harness 配置未初始化或版本不兼容，缺少 dsh.profile.bundles。")
+    return manifest, raw, doc, doc.setdefault("dependencies", {}), bundles
+
+
+def _linked_here(link: Path, bundle: Path) -> bool:
+    if not os.path.lexists(link):
+        return False
+    if link.resolve() != bundle.resolve():
+        raise ValueError("当前 TestCenter 注册指向另一个目录，请先卸载旧插件。")
+    return True
+
+
+def plugin_status(profile: Path) -> bool:
+    """Return the user's on/off choice; missing or stale files are separate errors."""
+    _, _, _, deps, selected = _profile(profile)
+    bundle = ROOT / "dsh"
+    overlay = profile / "cordis.patch.yml"
+    if overlay.exists() and BEGIN in overlay.read_text(encoding="utf-8"):
+        raise ValueError("检测到旧版直接注册，请运行 TestCenter.cmd install 迁移。")
+    patch = bundle / "cordis.patch.yml"
+    if (deps.get(NAME) != f"link:{bundle.as_posix()}"
+            or not _linked_here(profile / "node_modules" / NAME, bundle)
+            or not patch.is_file()
+            or patch.read_text(encoding="utf-8") != build_patch_section() + "\n"):
+        raise ValueError("插件未安装或版本已变化，请运行 TestCenter.cmd install。")
+    return NAME in selected
+
+
+def register(profile: Path, *, remove: bool = False) -> bool:
+    """The plugin manager owns selection. Reinstallation preserves a disabled bundle."""
+    manifest, old, doc, deps, selected = _profile(profile)
+    overlay = profile / "cordis.patch.yml"
+    original = overlay.read_bytes() if overlay.exists() else None
+    migrated = merge_patch((original or b"").decode("utf-8"), remove=True).encode("utf-8")
+    bundle = ROOT / "dsh"
+    link = profile / "node_modules" / NAME
+    linked = _linked_here(link, bundle)
+    ref = f"link:{bundle.as_posix()}"
+    if NAME in deps and deps[NAME] != ref:
+        raise ValueError("已有同名插件指向另一个目录，请在原目录卸载。")
+    was_installed = NAME in deps
+    if remove:
+        deps.pop(NAME, None)
+        selected[:] = [item for item in selected if item != NAME]
+    else:
+        if not (bundle / "package.json").is_file() or not _python_executable().is_file():
+            raise ValueError("缺少插件清单或 Python 解释器，请重新解压完整包。")
+        deps[NAME] = ref
+        if not was_installed and NAME not in selected:
+            selected.append(NAME)
+    updated = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if json.loads(old) == doc:
+        updated = old
+    changes = []
+    if not remove:
+        patch = bundle / "cordis.patch.yml"
+        changes.append((patch, patch.read_bytes() if patch.exists() else None,
+                        (build_patch_section() + "\n").encode("utf-8")))
+    if original is not None:
+        changes.append((overlay, original, migrated))
+    changes.append((manifest, old, updated))
+    applied = []
+    created = False
+    try:
+        if not remove and not linked:
+            _link(bundle, link)
+            created = True
+        for path, previous, new in changes:
+            if previous != new:
+                _replace(path, previous, new)
+                applied.append((path, new, previous))
+        if remove and linked:
+            _unlink(link)
+    except Exception:
+        for undo in reversed(applied):
+            _replace(*undo)
+        if created:
+            _unlink(link)
+        raise
+    return NAME in selected
 
 
 def default_profile() -> Path:

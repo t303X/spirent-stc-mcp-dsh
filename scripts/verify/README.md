@@ -19,7 +19,7 @@ node scripts/verify/run_verify.cjs 25 11
 - `--provider`、`--model`、`--effort` 也可用 `STC_VERIFY_PROVIDER`、`STC_VERIFY_MODEL`、`STC_VERIFY_EFFORT` 设置，命令行优先。缺少选择时停止。若模型按钮显示的名称与模型 ID 有显著差异，传 `--model-name` 指定界面名称。
 - 密钥变量名默认按供应商 ID 大写并把连接符换为下划线，再加 `_API_KEY`。可用 `--key-env` 指定其他变量名。独立宿主继承启动环境，脚本只把变量名写入补丁。
 - DSH 程序从 PATH 和 Windows 安装记录查找，也可传 `--dsh-exe` 或设置 `STC_VERIFY_DSH_EXE`。如需为 Node 的采集步骤单独指定 Python 解释器，设置 `STC_VERIFY_PYTHON`。
-- `--repo` 用当前仓库的注册逻辑生成隔离配置。省略时读取 `~/.dsh/profiles/desktop/cordis.patch.yml` 的 TestCenter 段，也可用 `--profile` 或 `--section-file` 传入文件。版本标记与 `register_dsh.service_revision()` 不一致时只警告。证据里的版本来自配置文件，无法证明服务实际加载的版本。
+- `--repo` 用当前仓库的注册逻辑生成隔离配置。省略时优先读取已安装的 `node_modules/dsh-testcenter/cordis.patch.yml`，旧版回退到配置目录里的 `cordis.patch.yml`。仅用于独立开发验收，也可用 `--profile` 或 `--section-file` 传入文件。版本标记与 `register_dsh.service_revision()` 不一致时只警告。证据里的版本来自配置文件，无法证明服务实际加载的版本。
 - 每次启动新建 `output/verify/batches/<批次>/`，包含 `web.yml`、宿主日志和 PID、独立 DSH_HOME、工作区、浏览器配置和 `evidence.json`。同名目录存在时启动失败，以免覆盖。未指定批次时启动端自动生成，复测端读 `output/verify/current.txt`。并发运行需各自指定批次。历史 `output/verify/evidence.json` 保留，XML 等产物仍按 run_id 保存到 `output/runs/`。
 - `--foreground` 让启动脚本等待宿主退出。Node 默认无头运行，可加 `--headed`。复测结束后按需重新采集并停止本批次的宿主。
 
