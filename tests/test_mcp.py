@@ -27,7 +27,8 @@ def test_real_stdio_surface_and_offline_guards():
         root = Path(__file__).resolve().parents[1]
         config = StdioServerParameters(
             command=sys.executable, args=["-m", "spirent_mcp"], cwd=root,
-            env={"PYTHONPATH": str(root / "src")},
+            env={"PYTHONPATH": str(root / "src"),
+                 "STC_LABS_FILE": str(root / "config/labs.json")},
         )
         async with stdio_client(config) as streams, ClientSession(*streams) as client:
             await client.initialize()
@@ -40,6 +41,12 @@ def test_real_stdio_surface_and_offline_guards():
                 return result.structuredContent
 
             labs = await call("stc_labs")
+            assert not labs["can_add_local_lab"]
+            blocked = await client.call_tool("stc_labs", {
+                "action": "add", "chassis": "192.0.2.45", "ports": ["2/1"],
+                "confirmed_by_user": True,
+            })
+            assert blocked.isError and "STC_LABS_FILE" in blocked.content[0].text
             assert labs["available_modes"] == ["offline"]
             assert labs["supports_custom_chassis_in_live"] is False
             assert labs["labs"]["offline-demo"]["ports"] == ["1/1", "1/2", "1/3", "1/4"]
@@ -181,6 +188,54 @@ def test_real_stdio_surface_and_offline_guards():
             assert unknown.isError
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+
+
+def test_add_local_lab_via_stdio_survives_restart(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    config = StdioServerParameters(
+        command=sys.executable, args=["-m", "spirent_mcp"], cwd=root,
+        env={"PYTHONPATH": str(root / "src"), "LOCALAPPDATA": str(tmp_path)},
+    )
+    ip = "192.0.2.45"
+    ports = [f"2/{i}" for i in range(1, 17)]
+    add = {"action": "add", "chassis": ip, "ports": ports}
+    directory = tmp_path / "SpirentSTCMCP/labs"
+
+    async def exercise():
+        async with stdio_client(config) as streams, ClientSession(*streams) as client:
+            await client.initialize()
+            preview = (await client.call_tool("stc_labs", add)).structuredContent
+            assert preview["can_add_local_lab"] and not preview["lab_addition"]["saved"]
+            assert preview["available_modes"] == ["offline"]
+            for invalid in ({"ports": []}, {"ports": ["2/0"]}, {"ports": ["2/1", "2/1"]},
+                            {"chassis": "../lab"}, {"chassis": "127.0.0.1"},
+                            {"action": "list"}, {"confirmed_by_user": "true"}):
+                res = await client.call_tool("stc_labs", {**add, "confirmed_by_user": True,
+                                                          **invalid})
+                assert res.isError, invalid
+            assert not directory.exists()
+            saved = await client.call_tool("stc_labs", {**add, "confirmed_by_user": True})
+            assert not saved.isError, saved.content
+            assert saved.structuredContent["lab_addition"]["saved"]
+            assert "chassis_inventory" not in saved.structuredContent
+
+        async with stdio_client(config) as streams, ClientSession(*streams) as client:
+            await client.initialize()
+            duplicate = await client.call_tool("stc_labs", {
+                **add, "confirmed_by_user": True, "ports": ["1/1"],
+            })
+            assert duplicate.isError
+            result = (await client.call_tool("stc_labs", {})).structuredContent
+            assert result["available_modes"] == ["offline", "live"]
+            assert set(result["labs"]) == {"offline-demo", "offline-8", f"live-{ip}"}
+            assert result["labs"][f"live-{ip}"]["ports"] == ports
+
+    asyncio.run(exercise())
+    monkeypatch.setattr(runs, "LOCAL_LABS", directory)
+    monkeypatch.delenv("STC_LABS_FILE", raising=False)
+    assert runs.validate_lab(ip, ["2/16"], "live") == ip
+    with pytest.raises(runs.MCPError, match="not in lab allowlist"):
+        runs.validate_lab(f"live-{ip}", ["1/1"], "live")
 
 
 def test_confirm_consumes_exact_preview_once(monkeypatch):

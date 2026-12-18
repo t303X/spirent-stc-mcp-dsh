@@ -23,6 +23,10 @@
 
 预期能看到 `offline-demo` 和 `offline-8`。导出成功后，`output/runs/<运行编号>/` 中会有 `config.xml`、`testcase.docx` 和 `results.json`。离线回执为 `exported`、`NOT_EVALUATED`、`traffic_sent=false`，只说明配置被接受。实测数据需另行开放台架并确认接线和发流参数。
 
+## 添加本机台架
+
+在 TestCenter 模式说「添加测试仪表 192.0.2.45，允许使用第二槽位的 1 到 16 口」，换成自己的地址和允许范围。添加只在本机保存，后续会话可直接选用。保存不会连接或预约仪表。卸载插件会保留 `%LOCALAPPDATA%\SpirentSTCMCP\labs` 里的台架。使用 `STC_LABS_FILE` 时只读指定清单。
+
 ## 检测、升级与卸载
 
 在解压目录内打开 PowerShell，执行下列命令之一。

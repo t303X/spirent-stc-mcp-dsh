@@ -40,7 +40,7 @@ py -3.10 -m venv .venv
 
 | 需求 | 工具 |
 | --- | --- |
-| 选择台架、查看方法和参数 | `stc_labs`、`stc_methods` |
+| 添加或选择台架、查看方法和参数 | `stc_labs`、`stc_methods` |
 | 吞吐、时延、丢帧、背靠背 | `stc_rfc2544` |
 | 转发、最大转发、MAC 容量与学习速率 | `stc_rfc2889` |
 | 固定负载、普通广播与 VLAN 隔离 | `stc_traffic` |
@@ -83,7 +83,8 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 ## 真机边界
 
-- 默认读取 `config/labs.json`。服务进程可用环境变量 `STC_LABS_FILE` 指定本地台架文件，替换默认列表。仅开放文件中明确配置为 `mode="live"` 的台架及其端口。台架名和唯一匹配的机箱地址均可用。单独提供 IP 不能启用真机。
+- 在 TestCenter 模式说「添加测试仪表 192.0.2.45，允许使用 2/1 和 2/2」。`stc_labs(action="add", chassis="192.0.2.45", ports=["2/1","2/2"], confirmed_by_user=true)` 将范围保存在 `%LOCALAPPDATA%\SpirentSTCMCP\labs\live-192.0.2.45.json`。省略确认参数只预览。添加不连接仪表，不覆盖已有台架。之后按台架名或 IP 选择，保存范围不代表端口可用。
+- 默认合并 `config/labs.json` 和本机台架。若服务进程设置了 `STC_LABS_FILE`，只读取指定文件并停用对话添加。
 - 用 `stc_labs(chassis="台架名")` 只读盘点。若仪表能发现邻居，在本地台架中按口填写 `"expected_peers": {"2/13": ["Switch", "GigabitEthernet1/0/2"]}`。两个字段分别取自 `peer_chassis` 和 `peer_port`。发现未指定的邻居，或指定邻居消失、变化时，停止预约。
 - 向用户确认接线、参数与通过条件后执行。预约前复查所选端口的占用和发生器状态，不抢锁。挂载后须全部在线且链路 UP 才启动，速率从 `LineSpeedStatus` 读取。
 - 真机停流和释放分别看 `sanity.stopped_observed`、`sanity.ports_released`。预约前取消为 `cancelled`，无法确认停流或释放为 `error`，原始错误保存在回执及日志中。

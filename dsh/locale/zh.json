@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "TestCenter",
-    "description": "在新任务里选 TestCenter 模式，使用 Spirent TestCenter 5.18 配置网络测试、导出 XML 和 Word。默认离线，真机测试须单独开放台架。"
+    "description": "在 TestCenter 模式中使用 Spirent TestCenter 5.18 配置测试、导出 XML 和 Word。默认离线，可在对话里添加本机台架。"
   }
 }

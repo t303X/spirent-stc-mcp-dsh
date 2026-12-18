@@ -23,6 +23,19 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setitem(registration["register"].__globals__, "ROOT", root)
 
 
+def installed_entries(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[:2] == [registration["BEGIN"], "- insert:"]
+    assert lines[-1] == registration["END"]
+    rows = []
+    for i in range(2, len(lines) - 1, 3):
+        identifier, name, config = lines[i:i + 3]
+        rows.append({"id": identifier.removeprefix("    - id: "),
+                     "name": json.loads(name.removeprefix("      name: ")),
+                     "config": json.loads(config.removeprefix("      config: "))})
+    return rows
+
+
 def test_desktop_registers_connector_skill_and_preset_and_is_idempotent(tmp_path):
     (tmp_path / "cordis.yml").touch()
     patch = tmp_path / "cordis.patch.yml"
@@ -39,8 +52,7 @@ def test_desktop_registers_connector_skill_and_preset_and_is_idempotent(tmp_path
     assert patch.read_bytes() == prefix
     generated = tmp_path / "node_modules/dsh-testcenter/cordis.patch.yml"
     installed = generated.read_bytes()
-    records = json.loads(installed.decode().splitlines()[1][2:])["insert"]
-    connector, skill, preset = records
+    connector, skill, preset = installed_entries(generated)
     assert connector["id"] == "stc-mcp"
     assert skill["id"] == "stc-skill-" + skill["name"].split("?v=")[1]
     assert connector["config"]["args"][-2:] == ["-m", "spirent_mcp"]
@@ -71,7 +83,7 @@ def test_desktop_registers_connector_skill_and_preset_and_is_idempotent(tmp_path
     registration["register"](tmp_path)
     assert generated.read_bytes() != installed
     assert patch.read_bytes().startswith(prefix)
-    updated = json.loads(generated.read_bytes().decode().splitlines()[1][2:])["insert"]
+    updated = installed_entries(generated)
     assert updated[0] == connector
     assert updated[1]["config"]["contentVersion"] != skill["config"]["contentVersion"]
     assert updated[2] == preset
@@ -79,7 +91,7 @@ def test_desktop_registers_connector_skill_and_preset_and_is_idempotent(tmp_path
     source.parent.mkdir(parents=True)
     source.write_text("# changed vendor code", encoding="utf-8")
     registration["register"](tmp_path)
-    refreshed = json.loads(generated.read_bytes().decode().splitlines()[1][2:])["insert"]
+    refreshed = installed_entries(generated)
     assert refreshed[1] == updated[1]
     assert refreshed[2] == preset
     assert refreshed[0]["config"]["env"] != connector["config"]["env"]

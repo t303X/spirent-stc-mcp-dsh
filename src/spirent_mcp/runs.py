@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
+from ipaddress import IPv4Address
 from pathlib import Path
 from uuid import uuid4
 
@@ -42,6 +43,8 @@ from .vendor_runtime import discover_runtime, work_root
 from .verdict import build_wiring_summary, evaluate_verdict
 
 RUNS = OUTPUT / "runs"
+LOCAL_LABS = (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+              / "SpirentSTCMCP" / "labs")
 VENDOR = Path(__file__).with_name("vendor")
 OFFLINE_ONLY = {"methodology", "http"}
 EXPORT_CHECKS = {
@@ -77,7 +80,39 @@ def parse_line_speed_bps(status: str | None) -> int | None:
 
 def labs() -> dict:
     path = Path(os.environ.get("STC_LABS_FILE", ROOT / "config" / "labs.json"))
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    profiles = json.loads(path.read_text(encoding="utf-8-sig"))
+    if "STC_LABS_FILE" not in os.environ:
+        for local in sorted(LOCAL_LABS.glob("live-*.json")):
+            profile = json.loads(local.read_text(encoding="utf-8-sig"))
+            if (local.stem in profiles or profile.get("mode") != "live"
+                    or local.stem != f"live-{IPv4Address(profile['chassis'])}"):
+                raise ValueError(f"Invalid local lab: {local.name}")
+            profiles[local.stem] = profile
+    return profiles
+
+
+def add_lab(chassis: str, ports: list[str], confirmed: bool) -> dict:
+    """Register a port scope only. Chassis discovery stays a separate read-only operation."""
+    if "STC_LABS_FILE" in os.environ:
+        raise ValueError("STC_LABS_FILE controls the lab list. Local additions are disabled.")
+    ip = IPv4Address(chassis)
+    if ip.is_loopback or ip.is_multicast or ip.is_reserved or not ip.packed[0]:
+        raise ValueError("Supply one unicast chassis IPv4 address.")
+    if not ports or len(set(ports)) != len(ports):
+        raise ValueError("Supply a nonempty list of distinct slot/port locations.")
+    name = f"live-{ip}"
+    profiles = labs()
+    if name in profiles or any(p["chassis"] == chassis for p in profiles.values()):
+        raise ValueError("Chassis already configured. Existing ports have not been changed.")
+    profile = {"mode": "live", "chassis": str(ip), "ports": ports}
+    if confirmed:
+        LOCAL_LABS.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=LOCAL_LABS) as tmp:
+            pending = Path(tmp) / "lab.json"
+            pending.write_text(json.dumps(profile, indent=2), encoding="utf-8")
+            # Publish atomically without replacing another session's concurrent addition.
+            os.link(pending, LOCAL_LABS / f"{name}.json")
+    return {"name": name, "profile": profile, "saved": confirmed}
 
 
 def _profile(lab: str, mode: str) -> dict:

@@ -7,6 +7,12 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 
 用中文回答。测试会话只用本 Skill、stc 工具和 `ask_user_question`。只问能力时直接回答范围、必要条件和限制。实验编号只作线索，按实际测量对象选型。
 
+## 添加本机台架
+
+- 用户明确要求添加或保存台架，并给出仪表 IPv4 和允许的端口范围时，调用 `stc_labs(action="add", chassis="192.0.2.45", ports=["2/1","2/2"], confirmed_by_user=true)`，将示例替换成用户的值。范围逐口展开，第二槽位前 16 口就是 2/1 到 2/16 共 16 项。缺地址或范围就一次问齐。
+- 只问能力、提供 IP 或要求测试时不自动保存。只预览时不传 confirmed_by_user。只在 `lab_addition.saved` 为真时报告台架名和保存范围。已配置的地址不覆盖。若 `can_add_local_lab=false`，说明当前服务使用指定台架文件。
+- 添加只保存到本机，不连接、预约或发流。可用性另按下文只读盘点，添加许可不能作为测试确认。
+
 ## 选型与追问
 
 优先用能完整表达需求的厂商 RFC 工具，其次用原厂 Methodology、HLTAPI 或样例。仅在高层无法满足时用原生对象。向 MCP 提交结构化参数，不传整段需求。

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "TestCenter",
-    "description": "Choose TestCenter in a new task to configure Spirent TestCenter 5.18 and export XML and Word. Live hardware requires a separately configured lab."
+    "description": "Choose TestCenter to configure Spirent TestCenter 5.18 and export XML and Word. Start offline and add a local lab in chat."
   }
 }

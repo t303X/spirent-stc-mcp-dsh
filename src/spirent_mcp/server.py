@@ -28,7 +28,7 @@ from .methodology_models import (
 )
 from .report_docx import sanitize_docx_filename
 from .tool_schema import TestCenterMCP
-from .traffic_models import Protocol, Traffic
+from .traffic_models import Port, Protocol, Traffic
 from .vendor_runtime import discover_runtime
 from .verdict import build_wiring_summary
 
@@ -43,8 +43,9 @@ SaveRawResults = Annotated[StrictBool, Field(
 )]
 
 
-def _available_modes() -> list[str]:
-    modes = {profile.get("mode", "offline") for profile in runs.labs().values()}
+def _available_modes(profiles: dict | None = None) -> list[str]:
+    profiles = runs.labs() if profiles is None else profiles
+    modes = {profile.get("mode", "offline") for profile in profiles.values()}
     ordered = [mode for mode in ("offline", "live") if mode in modes]
     return ordered or ["offline"]
 
@@ -52,32 +53,42 @@ def _available_modes() -> list[str]:
 @mcp.tool()
 async def stc_labs(
     check_runtime: Annotated[bool, Field(description="Diagnose local Tcl packages")] = False,
-    chassis: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Configured live lab or its unique chassis address to inspect read-only "
-                "(lists available vs reserved/active ports without reserving any port)."
-            ),
-        ),
-    ] = None,
+    chassis: Annotated[str | None, Field(
+        description="Configured lab or address for inventory. For add use one chassis IPv4."
+    )] = None,
     protocol_licenses: Annotated[
         StrictBool, Field(description="Read Access and routing licenses without checkout")
     ] = False,
+    action: Literal["list", "add"] = "list",
+    ports: Annotated[list[Port] | None, Field(
+        description="Explicit allowed slot/port list for add, e.g. ['2/1', '2/2']."
+    )] = None,
+    confirmed_by_user: Annotated[StrictBool, Field(
+        description="Save the requested address and ports on this PC. False previews only."
+    )] = False,
 ) -> dict[str, Any]:
-    """Return configured labs, modes, and optional inventory of authorized live ports."""
-    result: dict[str, Any] = {
-        "labs": runs.labs(),
-        "available_modes": _available_modes(),
+    """List labs, inspect a configured chassis or add a local lab without connecting."""
+    result: dict[str, Any] = {}
+    if action == "add":
+        if not chassis or not ports or check_runtime or protocol_licenses:
+            raise ValueError("Specify chassis IPv4 and ports. Run diagnostics separately.")
+        result["lab_addition"] = runs.add_lab(chassis, ports, confirmed_by_user)
+    elif ports is not None or confirmed_by_user:
+        raise ValueError("Adding a local lab requires action=add.")
+    profiles = runs.labs()
+    result.update({
+        "labs": profiles,
+        "available_modes": _available_modes(profiles),
+        "can_add_local_lab": "STC_LABS_FILE" not in os.environ,
         "supports_custom_chassis_in_live": False,
-    }
+    })
     if check_runtime:
         result["runtime"] = await asyncio.to_thread(
             discover_runtime().check, verify_application=False)
         result["runtime"]["registered_revision"] = os.environ.get("STC_SERVICE_REVISION")
     if protocol_licenses and chassis is None:
         raise ValueError("protocol_licenses requires a configured live chassis")
-    if chassis is not None:
+    if action == "list" and chassis is not None:
         result["chassis_inventory"] = await asyncio.to_thread(
             runs.probe_chassis, chassis, protocol_licenses=protocol_licenses,
         )
