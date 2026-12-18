@@ -124,4 +124,6 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 .\.venv\Scripts\python.exe scripts\package_delivery.py --tcl-runtime "$HOME\AppData\Local\SpirentSTCMCP\runtime\5.18"
 ```
 
+如需在未安装 Python 的目标电脑上使用，制作 **Full 包**。在构建电脑上用 Windows x64 Python 3.11 虚拟环境执行上面的打包命令，另传 `--python-embed <官方嵌入版ZIP>` 和 `--wheels <依赖目录>`。依赖目录应包含与 CPython 3.11 x64 匹配的全部运行依赖 wheel。打包过程通过 pip 本地安装到临时目录，不复制开发虚拟环境。目标电脑保留整个解压目录，在其中运行 `TestCenter.cmd`。
+
 独立 MCP 客户端还可使用普通 wheel。执行 `python -m pip wheel --no-deps .` 即可构建，内含服务、台架、目录和模板。安装后用 `python -I -m spirent_mcp` 启动，结果默认保存在 `%LOCALAPPDATA%\SpirentSTCMCP\output`。DSH 用户请选择完整交付包，以便安装预设和 Skill。

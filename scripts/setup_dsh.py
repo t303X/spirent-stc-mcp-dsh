@@ -13,7 +13,8 @@ from dsh_runtime import preflight
 
 ROOT = register_dsh.ROOT
 ENV = ROOT / ".venv"
-PYTHON = ENV / "Scripts/python.exe"
+PYTHON = register_dsh.project_python()
+BUNDLED = PYTHON.is_relative_to(ROOT / "runtime")
 OWNED = ENV / ".testcenter-managed"
 
 
@@ -66,7 +67,7 @@ def check_runtime() -> None:
 
 def uninstall(profile: Path) -> None:
     register_dsh.register(profile, remove=True)
-    if OWNED.is_file() and ENV.resolve() == ROOT.resolve() / ".venv":
+    if not BUNDLED and OWNED.is_file() and ENV.resolve() == ROOT.resolve() / ".venv":
         if Path(sys.prefix).resolve() == ENV.resolve():
             print("当前正在使用项目环境，已保留 .venv。")
         else:
@@ -90,7 +91,9 @@ def main() -> int:
             return 0
         check_harness(profile, args.dsh_exe)
         check_runtime()
-        if args.action == "install":
+        if BUNDLED:
+            print("使用随包附带的 Python 和 MCP 依赖。", flush=True)
+        elif args.action == "install":
             install_dependencies()
         if not PYTHON.is_file():
             raise ValueError("未找到项目 Python 环境，请先运行 TestCenter.cmd install。")

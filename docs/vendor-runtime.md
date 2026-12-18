@@ -63,3 +63,7 @@ Magicsplat 1.18.0 的 `rest.tcl` 提供 1.8，但安装包索引登记的是 1.7
 安装器在本机副本中修正这条索引并检查加载结果。
 
 TclX、tDOM 和 Tcllib 的许可证随本机副本保留。TestCenter 安装文件由使用方从厂商获取。
+
+## Full 包的 Python 环境
+
+本版使用 [Python 3.11.9 Windows x64 嵌入版](https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip)。解释器许可在 `runtime/python/LICENSE.txt`，Python 依赖的版本和许可信息随 `Lib/site-packages` 下各项目的 `.dist-info` 目录提供。包内 `python311._pth` 采用相对路径，加入本项目源码、安装脚本和依赖。安装不修改系统 PATH。

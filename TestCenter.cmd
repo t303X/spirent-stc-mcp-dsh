@@ -1,6 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul
+if exist "%~dp0runtime\python\python.exe" goto bundled
 set "launcher=py -3"
 where py.exe >nul 2>nul || set "launcher=python"
 %launcher% -c "import sys; sys.exit(sys.version_info < (3, 10) or sys.maxsize < 2**32)" >nul 2>nul
@@ -10,6 +11,10 @@ if errorlevel 1 (
     goto done
 )
 %launcher% -X utf8 "%~dp0scripts\setup_dsh.py" %*
+goto result
+:bundled
+"%~dp0runtime\python\python.exe" -I -X utf8 "%~dp0scripts\setup_dsh.py" %*
+:result
 set "rc=%errorlevel%"
 :done
 if "%~1"=="" pause

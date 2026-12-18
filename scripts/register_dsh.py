@@ -37,13 +37,18 @@ def service_revision() -> str:
     return digest.hexdigest()[:16]
 
 
+def project_python() -> Path:
+    bundled = ROOT / "runtime/python/python.exe"
+    return bundled if bundled.is_file() else ROOT / ".venv/Scripts/python.exe"
+
+
 def _python_executable() -> Path:
-    venv = ROOT / ".venv" / "Scripts" / "python.exe"
-    if venv.is_file():
-        return venv
+    python = project_python()
+    if python.is_file():
+        return python
     if sys.version_info >= (3, 10) and Path(sys.executable).is_file():
         return Path(sys.executable)
-    return venv
+    return python
 
 
 def build_entries() -> list[dict]:

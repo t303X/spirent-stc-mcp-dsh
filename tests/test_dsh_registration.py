@@ -44,6 +44,16 @@ def profile(tmp_path: Path, monkeypatch) -> Path:
     return tmp_path
 
 
+def test_portable_registration_uses_extracted_python(profile: Path) -> None:
+    python = register_dsh.ROOT / "runtime/python/python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    register_dsh.register(profile)
+    config = register_dsh.build_entries()[0]["config"]
+    assert Path(config["command"]) == python
+    assert register_dsh.plugin_status(profile)
+
+
 def test_section_registers_connector_skill_preset_and_tool_scope() -> None:
     entries = patch_payload(register_dsh.build_patch_section())["insert"]
     assert entries[0]["id"] == "stc-mcp"

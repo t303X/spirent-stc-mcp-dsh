@@ -62,6 +62,22 @@ def test_delivery_includes_only_requested_runtime_with_notices(tmp_path: Path) -
         package_delivery.build_package(archive, tcl_runtime=runtime)
 
 
+def test_embedded_runtime_needs_dependencies_and_excludes_build_launchers(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="--python-embed and --wheels"):
+        package_delivery.build_package(tmp_path / "out.zip", python_embed=tmp_path / "embed.zip")
+    allowed = package_delivery._is_clean_relative
+    assert allowed(Path("runtime/python/Lib/site-packages/mcp/server/__init__.py"))
+    assert not allowed(Path("runtime/python/Lib/site-packages/bin/mcp.exe"))
+    assert not allowed(Path("runtime/python/Lib/site-packages/mcp/__pycache__/server.pyc"))
+    assert not allowed(Path("runtime/python/pyvenv.cfg"))
+    with zipfile.ZipFile(tmp_path / "partial.zip", "w") as archive:
+        for name in package_delivery.REQUIRED_FILES:
+            archive.writestr(f"project/{name}", "ok")
+        archive.writestr("project/runtime/python/python.exe", "incomplete")
+    with pytest.raises(ValueError, match="python311.dll"):
+        package_delivery.verify_archive(tmp_path / "partial.zip")
+
+
 def test_verify_archive_rejects_excluded_artifact(tmp_path: Path) -> None:
     for excluded_path in (
         "project/scripts/verify/node_modules/pkg/index.js",
