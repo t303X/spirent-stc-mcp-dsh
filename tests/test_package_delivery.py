@@ -1,6 +1,7 @@
 """Tests for scripts/package_delivery.py clean packaging boundaries."""
 from __future__ import annotations
 
+import json
 import sys
 import zipfile
 from pathlib import Path
@@ -37,6 +38,10 @@ def test_build_and_verify_package_roundtrip(tmp_path: Path) -> None:
     package_delivery.build_package(archive, ROOT)
     names = package_delivery.verify_archive(archive)
     assert "project/TestCenter.cmd" in names
+    with zipfile.ZipFile(archive) as package:
+        manifest = json.loads(package.read("project/dsh/package.json"))
+        assert manifest["main"] == manifest["exports"]["."] == "./skill.mjs"
+        assert package.read("project/dsh/skill.mjs")
     assert not any(name.startswith("project/output/") for name in names)
 
 

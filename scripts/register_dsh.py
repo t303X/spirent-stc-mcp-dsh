@@ -125,6 +125,18 @@ def build_entries() -> list[dict]:
     return [connector, skill, preset]
 
 
+def build_bundle_patch() -> str:
+    """Expose top-level row IDs to dshmarket's line-oriented activation check."""
+    lines = [BEGIN, "- insert:"]
+    for row in build_entries():
+        lines.extend((
+            f"    - id: {row['id']}",
+            f"      name: {json.dumps(row['name'], ensure_ascii=False)}",
+            f"      config: {json.dumps(row['config'], ensure_ascii=False)}",
+        ))
+    return "\n".join([*lines, END, ""])
+
+
 def build_patch_section(original: str = "") -> str:
     """Return the BEGIN/END block this project owns, matching the file's line endings."""
     eol = "\r\n" if "\r\n" in original else "\n"
@@ -236,7 +248,7 @@ def plugin_status(profile: Path) -> bool:
     if (deps.get(NAME) != f"link:{bundle.as_posix()}"
             or not _linked_here(profile / "node_modules" / NAME, bundle)
             or not patch.is_file()
-            or patch.read_text(encoding="utf-8") != build_patch_section() + "\n"):
+            or patch.read_text(encoding="utf-8") != build_bundle_patch()):
         raise ValueError("插件未安装或版本已变化，请运行 TestCenter.cmd install。")
     return NAME in selected
 
@@ -270,7 +282,7 @@ def register(profile: Path, *, remove: bool = False) -> bool:
     if not remove:
         patch = bundle / "cordis.patch.yml"
         changes.append((patch, patch.read_bytes() if patch.exists() else None,
-                        (build_patch_section() + "\n").encode("utf-8")))
+                        build_bundle_patch().encode("utf-8")))
     if original is not None:
         changes.append((overlay, original, migrated))
     changes.append((manifest, old, updated))

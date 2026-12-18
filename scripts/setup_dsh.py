@@ -41,7 +41,7 @@ def check_harness(profile: Path, exe: Path | None) -> None:
         plugin = test / "node_modules" / register_dsh.NAME
         plugin.mkdir(parents=True)
         shutil.copyfile(ROOT / "dsh/package.json", plugin / "package.json")
-        (plugin / "cordis.patch.yml").write_text(register_dsh.build_patch_section(),
+        (plugin / "cordis.patch.yml").write_text(register_dsh.build_bundle_patch(),
                                                 encoding="utf-8")
         (test / "package.json").write_text(json.dumps({
             "dsh": {"profile": {"bundles": [register_dsh.NAME]}},

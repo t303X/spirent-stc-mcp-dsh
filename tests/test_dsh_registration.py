@@ -187,6 +187,10 @@ def test_register_writes_only_into_the_given_profile(profile: Path) -> None:
     bundle = profile / "node_modules/dsh-testcenter"
     assert bundle.resolve() == register_dsh.ROOT / "dsh"
     text = (bundle / "cordis.patch.yml").read_text(encoding="utf-8")
+    assert text.splitlines()[1] == "- insert:"
+    assert [line.strip() for line in text.splitlines() if line.startswith("    - id:")] == [
+        f"- id: {row['id']}" for row in register_dsh.build_entries()
+    ]
     assert text.count(register_dsh.BEGIN) == 1
     assert text.count(register_dsh.END) == 1
     assert "tool-scope" in text

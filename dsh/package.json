@@ -1,11 +1,13 @@
 {
   "name": "dsh-testcenter",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "Spirent TestCenter 5.18 for DeepSeek Harness on Windows",
   "icon": "./icon.svg",
+  "main": "./skill.mjs",
   "exports": {
+    ".": "./skill.mjs",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
