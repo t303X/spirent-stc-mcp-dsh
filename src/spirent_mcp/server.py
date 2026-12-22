@@ -59,17 +59,29 @@ async def stc_labs(
     protocol_licenses: Annotated[
         StrictBool, Field(description="Read Access and routing licenses without checkout")
     ] = False,
-    action: Literal["list", "add"] = "list",
+    action: Literal["list", "add", "bind_peers"] = "list",
     ports: Annotated[list[Port] | None, Field(
         description="Explicit allowed slot/port list for add, e.g. ['2/1', '2/2']."
     )] = None,
     confirmed_by_user: Annotated[StrictBool, Field(
-        description="Save the requested address and ports on this PC. False previews only."
+        description="Save confirmed local lab or neighbor changes. False previews only."
     )] = False,
+    expected_peers: Annotated[dict[Port, list[str]] | None, Field(
+        description="For bind_peers only. Map allowed ports to [peer_chassis, peer_port]."
+    )] = None,
 ) -> dict[str, Any]:
-    """List labs, inspect a configured chassis or add a local lab without connecting."""
+    """List, inspect, add locally without connecting, or verify and bind live peers."""
     result: dict[str, Any] = {}
-    if action == "add":
+    if action == "bind_peers":
+        if (not chassis or not expected_peers or ports is not None
+                or check_runtime or protocol_licenses):
+            raise ValueError("Specify the local chassis IPv4 and expected_peers only.")
+        result["peer_binding"] = await asyncio.to_thread(
+            runs.bind_peers, chassis, expected_peers, confirmed_by_user,
+        )
+    elif expected_peers is not None:
+        raise ValueError("Neighbor changes require action=bind_peers.")
+    elif action == "add":
         if not chassis or not ports or check_runtime or protocol_licenses:
             raise ValueError("Specify chassis IPv4 and ports. Run diagnostics separately.")
         result["lab_addition"] = runs.add_lab(chassis, ports, confirmed_by_user)
@@ -214,6 +226,11 @@ async def stc_methods(
                 "requires_user_confirmed_plan": True,
             },
             "live_requires_confirmed_wiring": True,
+            "live_rfc": {
+                "submit": "stc_rfc2544 and stc_rfc2889 return run_id. Poll stc_status(run_id).",
+                "progress": "progress.last_load is the last committed load. partial is diagnostic.",
+                "rates": "Compare aggregate tx_pps with throughput_fps. See rate_analysis.",
+            },
             "supports_custom_chassis_in_live": False,
             "docx_report": {
                 "per_run_field": "docx",
@@ -250,6 +267,7 @@ async def export(
         mode,
         include_charts=include_charts,
         save_raw_results=save_raw_results,
+        background=mode == "live" and method in {"rfc2544", "rfc2889"},
     )
 
 
@@ -262,7 +280,7 @@ async def stc_rfc2544(
     include_charts: IncludeCharts = True,
     save_raw_results: SaveRawResults = True,
 ) -> dict[str, Any]:
-    """Run or export RFC 2544 for lab and port pair (custom stream: L2/VLAN or IPv4 only)."""
+    """Export RFC 2544 or submit live and poll stc_status(run_id). Custom L2/VLAN or IPv4."""
     return await export(
         "rfc2544", lab, params, mode, confirmed_by_user, include_charts, save_raw_results,
     )
@@ -277,7 +295,7 @@ async def stc_rfc2889(
     include_charts: IncludeCharts = True,
     save_raw_results: SaveRawResults = True,
 ) -> dict[str, Any]:
-    """Run or export RFC 2889 for lab, test_type and ports in params."""
+    """Export RFC 2889 or submit live and poll stc_status(run_id) for final results."""
     return await export(
         "rfc2889", lab, params, mode, confirmed_by_user, include_charts, save_raw_results,
     )
@@ -320,7 +338,7 @@ async def stc_protocol(
 
 @mcp.tool()
 def stc_status(run_id: str | None = None) -> dict[str, Any]:
-    """Get a receipt by run_id or list active and recent runs in this service."""
+    """Read progress or a final receipt by run_id, or list active and recent runs."""
     return runs.status(run_id)
 
 
@@ -457,7 +475,11 @@ async def stc_api(
 
 
 def main():
-    mcp.run(transport="stdio")
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        # On a clean stdio disconnect there is no client left to stop a live worker.
+        runs.panic()
 
 
 if __name__ == "__main__":

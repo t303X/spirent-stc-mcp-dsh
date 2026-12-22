@@ -10,7 +10,7 @@ from decimal import Decimal
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from .traffic_xml import check_headers, format_traffic_paths
+from .traffic_xml import check_headers, check_hosts, format_traffic_paths
 
 CONFIGS = {
     "throughput": "Rfc2544Throughput",
@@ -595,6 +595,8 @@ def verified_scope(method: str, params: dict) -> list[str]:
     topology = params.get("topology", "pair")
     if "src_gateway" in params.get("stream", {}):
         scope.append("ipv4_next_hops")
+    if params.get("hosts"):
+        scope.append("l3_hosts")
     has_monitor = "monitor_port" in params or (topology == "pair" and len(params["ports"]) == 3)
     if method == "rfc2889" and has_monitor:
         scope.append("monitor_port")
@@ -654,6 +656,10 @@ def check_export(xml_path: Path, params: dict) -> list[str]:
     )
     if "stream" in params:
         paths = check_supplied_streams(command, clone, active, objects, params)
+        if params.get("learning") == "l3":
+            if not params.get("hosts"):
+                raise ValueError("Cannot verify custom l3 learning without IPv4 hosts")
+            check_hosts(project, params["hosts"], by_location, objects)
     else:
         source = active_ids if topology == "mesh" else active_ids[:1]
         destination = active_ids if topology == "mesh" else active_ids[1:]

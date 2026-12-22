@@ -51,7 +51,11 @@ py -3.10 -m venv .venv
 
 原生计划预览在顶层 `steps` 返回一次完整步骤，客户端原来读取 `parameters.steps` 时应改读 `steps`。服务端仍保存完整待确认参数。Methodology 预览另有 `effective_settings`，列出实际生效的关键设置和全部显式覆盖。核对结果见 `sanity.xml_verification`。有差异或未核实字段时 `xml_fields_verified` 为 false。
 
-`stc_status()` 列出本服务的活动任务和最近 5 个结束任务，按台架、方法、端口与运行 ID 找回回执。停止请求返回 `stopping` 时继续用 `stc_status(run_id=...)` 查询。真机清理阶段保留原会话，分别核实停流与端口释放。
+真机 `stc_rfc2544` 和 `stc_rfc2889` 立即返回 `run_id`。用 `stc_status(run_id=...)` 取最终回执。活动期间相同请求共用编号，输出选项沿用首次提交的设置。服务在本机按顺序执行。注册配置的单次工具调用上限为 480 秒，用户中断等待或客户端超时后任务可能继续。不要重新提交。离线导出仍直接返回文件。
+
+`stc_status()` 列出本服务的活动任务和最近 5 个结束任务。阶段见 `stage`，耗时 `elapsed_sec` 包含等待时间。`progress.observed_loads` 和 `last_load` 来自原厂库已提交的逐档记录。数据库暂不可读时保留上次观测值。帧长序号按请求列表计算，不能推断当前未落盘负载或剩余搜索时间。
+
+停止用 `stc_stop(run_id=...)`。处于 `stopping` 或清理阶段时继续查状态，分别核实停流与端口释放。中断的 RFC 回执列出 `reason`、`failure_stage`、`partial`，保留原厂错误。默认保存能取得的原始数据库和已有档位的 `partial_results.json`。指定 `save_raw_results=false` 时只保留诊断摘要。没有档位就注明缺失，未完成数据不参与最终判定。
 
 [labs.json](config/labs.json) 预置四口 `offline-demo`（1/1–1/4）和八口 `offline-8`（1/1–1/8）。未指定台架时，选能覆盖请求的最小离线台架。八口真机的接线和分批方案见[真机清单](docs/real-device-checklist.md#八口固定接线)。端口角色由需求指定，物理速率未知。离线使用 `sth::connect -offline 1` 和 `SaveAsXml`。每次成功运行在 `output/runs/<run_id>/` 保存参数、日志、原厂 XML、回执和 `testcase.docx`。合并报告在 `output/reports/`。
 
@@ -67,6 +71,28 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 真机台架可设置 `link_settle_sec`（默认 0，最多 120 秒），让交换机在链路 UP 后有时间进入转发状态。双向三层 RFC 2544 在 `stream` 内成对指定 `src_gateway` 和 `dst_gateway` 的 IP、MAC。固定流可显式选择 `prelearn=true` 在原连接上多跑一轮，先记录首轮数据，再确认停流并清零计数。回执的 `sanity.prelearn` 保留首轮证据，`rows` 对应第二轮。两轮发流均需纳入确认方案。
 
+### 自定义三层学习
+
+RFC 2544 自定义 IPv4 流选 `learning="l3"` 时需要两端主机。双向路由且给齐两端网关时默认按 /24 创建，直连时默认向对端解析。实际前缀不同须显式给出 `hosts`。单向路由的接收端 MAC 和网关无法从发送流推断，须一起提供，下面是可供离线导出的 `params` 示例。
+
+```json
+{
+  "test_type": "throughput", "ports": ["1/1", "1/2"], "direction": "unidirectional",
+  "frame_sizes": [128], "duration_sec": 60, "learning": "l3",
+  "stream": {
+    "src_ip": "192.0.2.2", "dst_ip": "198.51.100.2",
+    "src_mac": "02:00:00:00:01:02", "dst_mac": "02:00:00:00:01:01",
+    "src_gateway": {"ip": "192.0.2.1", "mac": "02:00:00:00:01:01"}
+  },
+  "hosts": [
+    {"port": "1/1", "ip_addr": "192.0.2.2", "prefix_length": 24, "gateway": "192.0.2.1", "mac_addr": "02:00:00:00:01:02"},
+    {"port": "1/2", "ip_addr": "198.51.100.2", "prefix_length": 24, "gateway": "198.51.100.1", "mac_addr": "02:00:00:00:02:02"}
+  ]
+}
+```
+
+配置沿用 5.18 的 `sth::emulation_device_config` 和 `sth::test_rfc2544_config`。XML 要核对项目中命名的 `traffic_host_*`、端口关联、地址和网关。原厂 Port 下还可能保留默认 Host。真机启动搜索前用 `sth::arp_control` 核对各端口回执、主机缓存和已指定的下一跳 MAC，见 `sanity.arp` 与 `arp_verified`。缺少证据时停止，不自动修改 DUT。只有已核实静态转发和反向 ARP 时才考虑 `learning="none"`。
+
 ### 核对低速发流
 
 在千兆口上，64 kbps 对应 0.0064% 线速。TestCenter 5.18 的 RFC 2544 吞吐搜索默认分辨率为 1%，最小可设 0.001%，分别对应 10 Mbps 和 10 kbps。需要更细的对照时，用 `stc_traffic` 分别提交固定 `rate_bps`，每次一个档位。低速配置已通过离线 XML 回读，板卡实际能否发准仍需实测。
@@ -81,11 +107,26 @@ RFC 2544 支持纯二层或 IPv4 的自定义 VLAN 流、双向收发和学习�
 
 `tx_rate_error_pct` 为（实发速率 − 目标速率）÷ 目标速率 × 100%。正值表示发得偏快。该值只描述仪表报告的发送偏差，不参与丢包和时延判定，也不能单独证明串行链路带宽或仪表绝对精度。
 
+样本不足时查看 `tx_rate_reason` 和 `tx_fresh_updates`。首次更新之后还需要两个有效样本，更新周期由仪表决定。可延长观察时间。仅供量级参考的 `tx_estimate_pps` 用发送帧数除以配置时长，`tx_estimate_l1_bps` 再计入以太网线速开销，均不可用于精度判定。
+
+RFC 2544 吞吐回执保留原厂 `rows`，另在 `rate_analysis.derived` 中按行给出折算结果。CSV 同列原始值、折算值和每档时长。时延测试缺少转发帧率时不拿发送值替代。
+
+| 字段 | 含义 |
+|---|---|
+| `tx_target_bps`、`tx_l1_bps`、`tx_pps` | 发送端的目标线速、实发线速和实发帧率。两个 bps 值均为以太网 L1 口径 |
+| `throughput_pct`、`throughput_mbps` | 原厂 ThroughputRate 和 MbpsLineRate。负载字段不能直接当作转发净荷速率 |
+| `throughput_fps`、`frame_fps` | 原厂 ForwardingRate 及其在折算数据中的引用，单位为帧/秒 |
+| `effective_l1_bps_from_fps` | 转发帧率 ×（含 FCS 的以太网帧长 + 20 字节前导码、SFD 和帧间隙）× 8 |
+| `ip_datagram_bps_estimate` | 仅显式无 VLAN 的 IPv4 流，假设无额外填充。转发帧率 ×（帧长 − 18 字节）× 8，含 IP 头 |
+
+每档默认 60 秒，低于此值会提示 `short_duration`。若零丢帧、转发帧率低于或等于实发的 95%，且最大与最小时延差达到单档时长的 5%，提示 `buffer_suspected`。这是排查线索，不改原厂结果或用户门槛。例子中 1518 B、转发 20.88 帧/秒折合 256907.52 bps 以太网 L1。串行口速率需要结合实际封装另测。
+
 ## 真机边界
 
 - 在 TestCenter 模式说「添加测试仪表 192.0.2.45，允许使用 2/1 和 2/2」。`stc_labs(action="add", chassis="192.0.2.45", ports=["2/1","2/2"], confirmed_by_user=true)` 将范围保存在 `%LOCALAPPDATA%\SpirentSTCMCP\labs\live-192.0.2.45.json`。省略确认参数只预览。添加不连接仪表，不覆盖已有台架。之后按台架名或 IP 选择，保存范围不代表端口可用。
 - 默认合并 `config/labs.json` 和本机台架。若服务进程设置了 `STC_LABS_FILE`，只读取指定文件并停用对话添加。
-- 用 `stc_labs(chassis="台架名")` 只读盘点。若仪表能发现邻居，在本地台架中按口填写 `"expected_peers": {"2/13": ["Switch", "GigabitEthernet1/0/2"]}`。两个字段分别取自 `peer_chassis` 和 `peer_port`。发现未指定的邻居，或指定邻居消失、变化时，停止预约。
+- 用 `stc_labs(chassis="台架名")` 只读盘点。端口不可用时看 `reason`。`peer_not_registered` 表示未登记邻居，`peer_mismatch` 表示接线与记录不同，`peer_missing` 表示未发现原邻居。核实接线后可用 `stc_labs(action="bind_peers", chassis="192.0.2.45", expected_peers={"2/1":["Switch","GigabitEthernet1/0/2"]}, confirmed_by_user=true)`。按 `peer_chassis`、`peer_port` 的顺序逐口指定，保存时重新只读核对，只更新指定的本机台架端口。省略确认参数可预览。再查 `available_ports` 后决定能否预约。
+- 预约前已拒绝时 `sanity.reservation_state=not_reserved`。连接中途失败后，只有只读复查确认空闲才报 `idle_after_failed_open`。状态不明时保留 `unconfirmed`，不能宣称释放成功。
 - 向用户确认接线、参数与通过条件后执行。预约前复查所选端口的占用和发生器状态，不抢锁。挂载后须全部在线且链路 UP 才启动，速率从 `LineSpeedStatus` 读取。
 - 真机停流和释放分别看 `sanity.stopped_observed`、`sanity.ports_released`。预约前取消为 `cancelled`，无法确认停流或释放为 `error`，原始错误保存在回执及日志中。
 - 缺少必要测量时不能判通过。历史两口、三口验证和待测边界见[真机测试清单](docs/real-device-checklist.md)。

@@ -212,7 +212,7 @@ proc stage2_port_loc_map {ports} {
     return $locMap
 }
 
-proc stage2_traffic_live_arp {ports} {
+proc stage2_traffic_live_arp {ports {strict 1}} {
     set hosts [expr {[info exists ::stage2_traffic_arp_hosts] ? $::stage2_traffic_arp_hosts : {}}]
     set streams [expr {[info exists ::stage2_traffic_arp_streams] ? $::stage2_traffic_arp_streams : {}}]
     set targets [concat $hosts $streams]
@@ -276,11 +276,12 @@ proc stage2_traffic_live_arp {ports} {
             incr idx
         }
     }
-    if {!$arpOk || $totalFailed > 0} {
+    set resolved [expr {$arpOk && $totalFailed == 0 && $totalSuccess == $totalAttempted && $totalAttempted > 0}]
+    if {$strict && !$resolved} {
         error "ARP resolution failed (arpnd_status=$arpOk, attempted=$totalAttempted, successful=$totalSuccess, failed=$totalFailed)"
     }
     return [stage2_json_obj [list \
-        arp_resolved "true" \
+        arp_resolved [stage2_json_bool $resolved] \
         attempted [stage2_json_num $totalAttempted 0] \
         successful [stage2_json_num $totalSuccess 0] \
         failed [stage2_json_num $totalFailed 0] \
@@ -296,6 +297,7 @@ proc stage2_traffic_live_start {ports} {
     }
     set project [stc::get system1 -children-Project]
     set ::stage2_traffic_datasets {}
+    set txWarning ""
     foreach {cfg res} {
         Generator GeneratorPortResults
         Analyzer AnalyzerPortResults
@@ -303,10 +305,18 @@ proc stage2_traffic_live_start {ports} {
         StreamBlock RxStreamSummaryResults
         Analyzer RxStreamResults
     } {
-        catch {
-            lappend ::stage2_traffic_datasets [stc::subscribe -Parent $project \
-                -ConfigType $cfg -ResultType $res]
+        set opts [list -Parent $project -ConfigType $cfg -ResultType $res]
+        # As in ProcessingRealtimeResults.tcl, subscribe explicitly to the
+        # stream counters that are needed while the generator is running.
+        if {$res eq "TxStreamResults"} {
+            set fields {CounterTimestamp FrameRate BitRate L1BitRate FrameCount ExpectedRxFrameCount}
+            if {![catch {stc::subscribe {*}$opts -ViewAttributeList $fields} ds]} {
+                lappend ::stage2_traffic_datasets $ds
+                continue
+            }
+            set txWarning $ds
         }
+        catch {lappend ::stage2_traffic_datasets [stc::subscribe {*}$opts]}
     }
     catch {stc::perform ResultsClearAll -PortList $ports}
     set analyzers {}
@@ -322,6 +332,7 @@ proc stage2_traffic_live_start {ports} {
     if {[llength $analyzers]} {stc::perform AnalyzerStart -AnalyzerList $analyzers}
     if {[llength $generators]} {stc::perform GeneratorStart -GeneratorList $generators}
     set fields [list started "true" kind [stage2_json_str "traffic"]]
+    if {$txWarning ne ""} {lappend fields tx_subscription_error [stage2_json_str $txWarning]}
     if {$arpInfo ne ""} {
         lappend fields arp $arpInfo
     }
@@ -333,12 +344,16 @@ proc stage2_traffic_live_start {ports} {
 proc stage2_tx_snapshot {sb} {
     set tx [stc::get $sb -children-TxStreamResults]
     if {[llength $tx] != 1} {return null}
-    set data [stc::get [lindex $tx 0]]
+    set data [dict create]
+    dict for {key value} [stc::get [lindex $tx 0]] {
+        dict set data [string tolower $key] $value
+    }
     set values {}
     foreach field {CounterTimestamp FrameRate BitRate L1BitRate} {
         set value null
-        if {[dict exists $data -$field]} {
-            set value [stage2_json_num [dict get $data -$field]]
+        set key [string tolower -$field]
+        if {[dict exists $data $key]} {
+            set value [stage2_json_num [dict get $data $key]]
         }
         lappend values $field $value
     }
@@ -346,6 +361,8 @@ proc stage2_tx_snapshot {sb} {
 }
 
 proc stage2_traffic_live_poll {ports} {
+    # Process subscribed result notifications between requests on the stdio bridge.
+    update
     set running 0
     set genItems {}
     set rates {}

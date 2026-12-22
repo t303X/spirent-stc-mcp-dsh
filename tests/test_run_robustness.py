@@ -60,6 +60,32 @@ def _publish_pending(bridge: Mock, source: Path) -> None:
     bridge.eval.side_effect = save_vendor_export
 
 
+def test_unexpected_worker_error_remains_queryable_by_submitted_id(monkeypatch):
+    lab = dict(runs.labs()["offline-demo"], mode="live")
+    monkeypatch.setattr(runs, "labs", lambda: {"lab": lab})
+    started = threading.Event()
+    release = threading.Event()
+
+    def fail(*args, **kwargs):
+        started.set()
+        release.wait(3)
+        raise RuntimeError("unexpected worker failure")
+
+    monkeypatch.setattr(runs, "_execute", fail)
+    params = dict(test_type="throughput", ports=["1/1", "1/2"])
+    submitted = runs.run("rfc2544", "lab", params, "live", background=True)
+    run_id = submitted["run_id"]
+    assert started.wait(3)
+    with runs._lock:
+        receipt = runs._jobs[run_id].receipt
+    release.set()
+    assert receipt.result(timeout=3)["state"] == "error"
+    result = runs.status(run_id)
+    assert "unexpected worker failure" in result["error"]
+    assert "ports_released" not in result["sanity"] and result["verdict"] == "NOT_EVALUATED"
+    assert not runs._jobs and not runs._inflight
+
+
 def test_verify_failure_keeps_pending_xml_and_reports_it(
     vendor_bridge, monkeypatch, traffic_params,
 ):

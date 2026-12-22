@@ -1,6 +1,6 @@
 {
   "name": "dsh-testcenter",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "description": "Spirent TestCenter 5.18 for DeepSeek Harness on Windows",

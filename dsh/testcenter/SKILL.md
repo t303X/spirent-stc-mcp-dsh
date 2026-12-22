@@ -12,6 +12,7 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 - 用户明确要求添加或保存台架，并给出仪表 IPv4 和允许的端口范围时，调用 `stc_labs(action="add", chassis="192.0.2.45", ports=["2/1","2/2"], confirmed_by_user=true)`，将示例替换成用户的值。范围逐口展开，第二槽位前 16 口就是 2/1 到 2/16 共 16 项。缺地址或范围就一次问齐。
 - 只问能力、提供 IP 或要求测试时不自动保存。只预览时不传 confirmed_by_user。只在 `lab_addition.saved` 为真时报告台架名和保存范围。已配置的地址不覆盖。若 `can_add_local_lab=false`，说明当前服务使用指定台架文件。
 - 添加只保存到本机，不连接、预约或发流。可用性另按下文只读盘点，添加许可不能作为测试确认。
+- 盘点出现 peer_not_registered 或 peer_mismatch 时，展示逐口 peer_chassis、peer_port 和原绑定。用户确认实际接线后再用 `stc_labs(action="bind_peers", chassis="192.0.2.45", expected_peers={"2/1":["R1","Gi0/0"]}, confirmed_by_user=true)`。替换示例值，复查 available_ports。仅限本机添加的台架，不自动认可邻居。
 
 ## 选型与追问
 
@@ -45,6 +46,9 @@ description: 在 DSH 普通聊天中用 Spirent TestCenter 生成 RFC、MAC 学�
 
 - 四个高层配置工具默认离线。所有 `stc_api` 原生计划先 plan，展示步骤、端口、负载、默认值、门槛、产物及 plan_id，用户确认该计划后再用同一个 ID confirm。更改后重新预览、确认。失败保留原厂错误并停止。
 - 真机仅用开放台架，按台架名调用 `stc_labs(chassis=台架名)` 只读盘点，只选 available_ports。列逐口接线、角色、速率、介质、帧长、负载、时长和通过条件，明确确认接线与方案后才用 live 和 confirmed_by_user=true。
+- RFC 2544 自定义 IPv4 流 learning=l3 时核实两端主机。单向路由必须给两端 hosts，接收端 MAC 不能从发送端网关推断。启动前看 sanity.arp_verified，失败时报告原因，勿自行关闭学习或改 DUT。
+- 真机 stc_rfc2544 和 stc_rfc2889 返回 run_id 后，间隔查询 stc_status(run_id=...) 直到结束。queued、running、stopping 都在处理中，绝不重复提交。progress.last_load 只代表最近已写入的档位。partial 仅供排查。reservation_state=not_reserved 表示预约前已拒绝。
+- 按 rate_analysis 区分实发和转发。short_duration 提醒每档不足 60 秒，buffer_suspected 提醒可能排队。此时只报告本轮零丢包档位，不能认定持续吞吐或串口带宽。
 - 三层双向基准的两端网关按物理入口填写。固定流有静默口时看签名帧和分时计数。经确认可用 `prelearn=true` 同会话按原速率、原时长先跑一轮。报告首次与清零后的两组数据，原题要求全程静默时保留首次判定。
 - 超时查 `stc_status()`，按台架、方法、端口和 run_id 识别活动或最近任务，无法确定时不猜、不重提。单任务用 stc_stop，全部停止用 stc_panic。stopping 或 cleanup 时继续查 run_id。分别依据 stopped_observed、ports_released 报告停流及释放。
 - 按附表报告。导出和核对是否完整分开写。xml_verification 为 partial 或 mismatch 时列出未核实或冲突项。离线严禁报告实测结论。

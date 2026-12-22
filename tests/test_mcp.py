@@ -190,6 +190,43 @@ def test_real_stdio_surface_and_offline_guards():
     asyncio.run(asyncio.wait_for(exercise(), timeout=20))
 
 
+def test_bind_peers_checks_current_inventory_and_preserves_local_scope(tmp_path, monkeypatch):
+    monkeypatch.setattr(runs, "LOCAL_LABS", tmp_path)
+    monkeypatch.delenv("STC_LABS_FILE", raising=False)
+    ip = "192.0.2.45"
+    ports = ["2/1", "2/2"]
+    pairs = {"2/1": ["R1", "Gi0/0"], "2/2": ["R2", "Gi0/0"]}
+    read = Mock(return_value={"ports": [
+        dict(port=p, peer_chassis=ch, peer_port=iface, peer_alive="true",
+             available_for_live=False, reason="peer_not_registered")
+        for p, (ch, iface) in pairs.items()
+    ]})
+    monkeypatch.setattr(runs, "_read_chassis", read)
+    name = runs.add_lab(ip, ports, True)["name"]
+    read.assert_not_called()
+    assert "bind_peers" in runs.probe_chassis(ip)["peer_guidance"]
+    args = dict(action="bind_peers", chassis=ip, expected_peers=pairs)
+    preview = asyncio.run(server.stc_labs(**args))
+    assert not preview["peer_binding"]["saved"]
+    assert "expected_peers" not in runs.labs()[name]
+    read.return_value["ports"][1]["peer_alive"] = "false"
+    with pytest.raises(ValueError, match="Peer mismatch"):
+        asyncio.run(server.stc_labs(**args, confirmed_by_user=True))
+    assert "expected_peers" not in runs.labs()[name]
+    read.return_value["ports"][1]["peer_alive"] = "true"
+    for port, pair in pairs.items():
+        assert runs.bind_peers(ip, {port: pair}, True)["saved"]
+    assert runs.labs()[name]["ports"] == ports
+    assert runs.labs()[name]["expected_peers"] == pairs
+    read.reset_mock()
+    with pytest.raises(runs.MCPError):
+        runs.bind_peers(ip, {"1/1": ["R3", "Gi0/0"]}, True)
+    monkeypatch.setenv("STC_LABS_FILE", str(tmp_path / "external.json"))
+    with pytest.raises(ValueError, match="STC_LABS_FILE"):
+        runs.bind_peers(ip, pairs, True)
+    read.assert_not_called()
+
+
 def test_add_local_lab_via_stdio_survives_restart(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     config = StdioServerParameters(

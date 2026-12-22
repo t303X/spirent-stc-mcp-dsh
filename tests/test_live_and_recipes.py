@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 from xml.sax.saxutils import quoteattr
@@ -717,6 +719,98 @@ def _live_mock_runtime(monkeypatch, tmp_path, bridge: Mock):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("method", "kind", "table", "raw"), [
+    ("rfc2544", "throughput", "Rfc2544ThroughputPerLoadResult", True),
+    ("rfc2889", "forwarding", "Rfc2889ForwardingPerLoadResult", False),
+])
+async def test_mcp_submit_progress_and_stop(monkeypatch, tmp_path, method, kind, table, raw):
+    bridge = Mock(spec=TclBridge)
+    _live_mock_runtime(monkeypatch, tmp_path, bridge)
+    monkeypatch.setattr(runs, "_verify_export", lambda *a, **kw: {"xml_fields_verified": True})
+    observed = threading.Event()
+    wait_slice = runs._wait_poll_slice
+
+    def wait_for_stop(job, seconds):
+        observed.set()
+        return wait_slice(job, 10)
+
+    def run_archive(cmd, **kwargs):
+        if "stage2_save" in cmd:
+            (manifest,) = runs.RUNS.glob("*/params.json")
+            manifest.with_name("pending.xml").write_bytes(b"<StcSystem/>")
+        if "stage2_live_attach_and_status" in cmd:
+            return LIVE_LINKS
+        if "stage2_sequencer_live_start" in cmd:
+            cwd = runs.TclBridge.call_args.kwargs["cwd"]
+            with closing(sqlite3.connect(cwd / "Test#Summary.db")) as db, db:
+                db.execute(f"CREATE TABLE {table}(TrialNum, FrameSize, OfferedPCTLoad, "
+                           "TxSigFrameCount, RxSigFrameCount, Result)")
+                db.execute(f"INSERT INTO {table} VALUES (1, 128, 0.297, 11, 0, 'Failed')")
+        if "stage2_sequencer_live_poll" in cmd:
+            return '{"running":true}'
+        if "stage2_live_release" in cmd:
+            return '{"stop":{"stopped_observed":true},"release":{"ports_released":true}}'
+        return "OK"
+
+    bridge.eval.side_effect = run_archive
+    monkeypatch.setattr(runs, "_wait_poll_slice", wait_for_stop)
+    args = dict(lab="live-demo", mode="live", confirmed_by_user=True, save_raw_results=raw,
+                params=dict(test_type=kind, ports=["1/1", "1/2"], frame_sizes=[64, 128]))
+    async with create_connected_server_and_client_session(server.mcp) as client:
+        submit = await client.call_tool("stc_" + method, args)
+        assert not submit.isError, submit.content
+        first = submit.structuredContent
+        run_id = first["run_id"]
+        try:
+            assert first["state"] == "queued" and not first["shared"]
+            assert observed.wait(3)
+            pending = runs.status(run_id)
+            assert pending["stage"] == "sequencer" and pending["elapsed_sec"] >= 0
+            progress = pending["progress"]
+            assert progress["observed_loads"] == 1 and progress["frame_index"] == 2
+            assert progress["last_load"]["rx_sig_frames"] == 0
+            assert progress["last_load"]["vendor_result"] == "Failed"
+            args["lab"] = LIVE_LAB["live-demo"]["chassis"]
+            repeated = (await client.call_tool("stc_" + method, args)).structuredContent
+            assert repeated["shared"] and repeated["run_id"] == run_id
+        finally:
+            receipt = (await client.call_tool("stc_stop", {"run_id": run_id})).structuredContent
+    assert receipt["state"] == "stopped" and receipt["verdict"] == "NOT_EVALUATED"
+    assert receipt["reason"] == "user_cancelled" and not receipt["rows"]
+    assert receipt["partial"]["incomplete"] and receipt["sanity"]["traffic_sent"]
+    assert receipt["sanity"]["ports_released"] and receipt["sanity"]["stopped_observed"]
+    assert ("raw_db" in receipt) == ("partial_results" in receipt) == raw
+    if raw:
+        assert Path(receipt["raw_db"]).is_file()
+        partial = json.loads(Path(receipt["partial_results"]).read_text("utf-8"))
+        assert partial["loads"] == [progress["last_load"]]
+    assert runs.status(run_id) == receipt
+    runs.TclBridge.assert_called_once()
+
+
+@pytest.mark.parametrize("attempted", [False, True])
+def test_open_failure_distinguishes_preflight_from_connect(monkeypatch, tmp_path, attempted):
+    bridge = Mock(spec=TclBridge)
+    _live_mock_runtime(monkeypatch, tmp_path, bridge)
+    code = "STC_OPEN_FAILED" if attempted else "STC_NOT_RESERVED"
+    why = "connect failed" if attempted else "peer_not_registered"
+    bridge.eval.side_effect = [runs.MCPError("E_TCL_ERROR", why, f"ERROR: {code}: {why}"), "2"]
+    res = runs.run("rfc2544", "live-demo",
+                   {"ports": ["1/1", "1/2"], "test_type": "throughput"}, "live")
+    assert res["state"] == "error" and why in res["error"]
+    assert "unconfirmed" not in res["error"]
+    assert res["sanity"]["ports_released"] is None
+    assert res["sanity"]["reservation_attempted"] is attempted
+    if attempted:
+        assert res["sanity"]["reservation_state"] == "idle_after_failed_open"
+        assert bridge.eval.call_args.args[0].startswith("stage2_probe_chassis")
+    else:
+        assert res["reason"] == "validation_failed"
+        assert res["sanity"]["reservation_state"] == "not_reserved"
+        bridge.eval.assert_called_once()
+
+
+@pytest.mark.anyio
 async def test_live_confirmation_gate_and_methods(monkeypatch):
     monkeypatch.setattr(runs, "labs", lambda: LIVE_LAB)
     async with create_connected_server_and_client_session(server.mcp) as client:
@@ -941,7 +1035,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
         if "stage2_sequencer_live_poll" in cmd:
             return json.dumps({"running": False, "state": "IDLE"})
         if "stage2_bench_live_collect" in cmd:
-            return json.dumps([{"frame_size": 128, "throughput_pct": 100.0}])
+            return json.dumps([{"frame_size": 128, "throughput_pct": 100.0, "tx_pps": 500}])
         if "stage2_live_release" in cmd:
             return json.dumps({
                 "stop": {"stopped_observed": True, "errors": []},
@@ -1054,6 +1148,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     assert res_rf["state"] == "error"
     assert res_rf["rows"] == [{"frame_size": 128, "throughput_pct": 100.0}]
     assert res_rf["sanity"]["ports_released"] is False
+    assert res_rf["reason"] == "cleanup_error" and res_rf["failure_stage"] == "cleanup"
     assert "Port release not confirmed" in res_rf["error"] and "busy" in res_rf["error"]
     runs.TclBridge.assert_called_once()
 
@@ -1073,6 +1168,7 @@ def test_live_duration_validation_and_lifecycle(monkeypatch, tmp_path):
     runs.TclBridge.assert_called_once()
     assert res_ot["sanity"]["stopped_observed"] is False
     assert res_ot["sanity"]["ports_released"] is False
+    assert res_ot["reason"] == "timeout" and res_ot["failure_stage"] == "open"
     assert "tcl command timed out" in res_ot["error"]
     assert "reservation" in res_ot["error"]
 

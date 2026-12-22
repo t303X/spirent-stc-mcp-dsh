@@ -18,6 +18,7 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 from PIL import Image, ImageDraw, ImageFont
 
+from .live_results import rfc2544_analysis
 from .methodology_models import FIELDS, inventory, resource_only, setting_specs
 from .verdict import build_wiring_summary
 
@@ -768,7 +769,7 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
 
     else:
         metric_spec = {
-            "throughput": ("throughput_pct", "吞吐率 (%)", "%", 100.0),
+            "throughput": ("throughput_pct", "原厂吞吐档位（以太网线速 %）", "%", None),
             "latency": ("max_latency_us", "最大转发时延 (µs)", "µs", None),
             "frame_loss": ("frame_loss_pct", "丢包率 (%)", "%", 100.0),
             "back_to_back": ("burst_frames", "无丢包突发帧数", "frames", None),
@@ -802,11 +803,26 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                 if threshold and threshold.get("metric") == key
                 else None
             )
+            series = [(title_label, vals, (29, 78, 216))]
+            analysis = case_record.get("rate_analysis") or {}
+            derived = analysis.get("derived", [])[:len(sub_rows)]
+            if (test_type == "throughput" and t_val is None and derived
+                    and all(r.get("tx_l1_bps") is not None for r in sub_rows)
+                    and all("effective_l1_bps_from_fps" in d for d in derived)):
+                scale = 1000 if max(r["tx_l1_bps"] for r in sub_rows) < 1_000_000 else 1_000_000
+                unit = "kbps" if scale == 1000 else "Mbps"
+                title_label = f"本次运行的以太网 L1 速率（{unit}）"
+                series = [
+                    ("发送实测", [round(r["tx_l1_bps"] / scale, 3) for r in sub_rows],
+                     (29, 78, 216)),
+                    ("按转发帧率折算", [round(d["effective_l1_bps_from_fps"] / scale, 3)
+                                       for d in derived], (13, 148, 136)),
+                ]
             draw.text((38, 72), title_label, fill=(15, 23, 42), font=font_bold)
             _draw_result_chart_bars(
                 draw, plot_box=(110, 108, width - 42, height - 76),
                 labels=labels,
-                series=[(title_label, vals, (29, 78, 216))],
+                series=series,
                 unit=unit, y_max_override=y_ov, threshold_val=t_val,
                 font_small=font_small, font_bold=font_bold,
             )
@@ -818,12 +834,20 @@ def render_results_png(case_record: dict[str, Any]) -> bytes | None:
                 v for r in sub_rows
                 if (v := _finite_float(r.get("avg_latency_us"))) is not None
             ]
-            parts = []
+            parts = [f"本次展示 {len(sub_rows)}/{len(rows)} 行"]
+            if analysis:
+                parts.append(f"每档 {analysis['duration_sec']} 秒")
+                if "short_duration" in analysis["warnings"]:
+                    parts.append("短测，未验证持续吞吐")
+                if "buffer_suspected" in analysis["warnings"]:
+                    parts.append("可能存在排队缓冲")
+            elif test_type == "latency":
+                parts.append("仅显示时延，不推算转发帧率")
             if losses:
                 loss_rng = f"{_fmt_metric_num(min(losses))}%~{_fmt_metric_num(max(losses))}%"
                 parts.append(f"丢包率范围 {loss_rng}")
             if lats:
-                parts.append(f"平均时延 {_fmt_metric_num(sum(lats) / len(lats))} µs")
+                parts.append(f"各档平均时延最高 {_fmt_metric_num(max(lats))} µs")
             footer_text = " | ".join(parts) or footer_text
         else:
             y_cur = 82
@@ -1096,7 +1120,7 @@ def _build_bench_details(params: dict[str, Any]) -> str:
     if "trials" in params:
         detail.append(f"试次 {params['trials']} 次")
     if "duration_sec" in params:
-        detail.append(f"每轮 {params['duration_sec']} 秒")
+        detail.append(f"每档 {params['duration_sec']} 秒")
     if "search" in params:
         s = params["search"]
         detail.append(
@@ -1205,14 +1229,26 @@ def _build_steps(
         steps.append(f"2、下发基准配置：{_build_bench_details(params)}。")
         if "stream" in params:
             st = params["stream"]
-            extra = [f"MAC {st['src_mac']} -> {st['dst_mac']}"]
+            extra = []
+            for src, dst in (("src", "dst"), ("dst", "src")):
+                if src == "dst" and params.get("direction") != "bidirectional":
+                    break
+                hop = st.get(f"{src}_gateway")
+                target = hop["mac"] if hop else st[f"{dst}_mac"]
+                gw = f"（下一跳 {hop['ip']}）" if hop else ""
+                extra.append(f"MAC {st[f'{src}_mac']} → {target}{gw}")
             if "vlan_id" in st:
                 extra.append(f"VLAN {st['vlan_id']} (PCP {st.get('vlan_pcp', 0)})")
             if "ether_type" in st:
                 extra.append(f"EtherType 0x{st['ether_type']}")
             if "src_ip" in st:
-                extra.append(f"IPv4 {st['src_ip']} -> {st['dst_ip']}（双向模式对端自动互换）")
-            steps.append(f"3、绑定自定义流头部：{'；'.join(extra)}。")
+                arrow = "↔" if params.get("direction") == "bidirectional" else "→"
+                extra.append(f"IPv4 {st['src_ip']} {arrow} {st['dst_ip']}")
+            steps.append(f"3、自定义流使用{'，'.join(extra)}。")
+            for host in params.get("hosts", []):
+                steps.append(f"{len(steps) + 1}、{_format_host_summary(host)}。")
+            if params.get("hosts"):
+                steps.append(f"{len(steps) + 1}、真机启动搜索前核对两端 ARP 和下一跳 MAC。")
     elif method == "methodology":
         steps = _methodology_steps(params)
     elif method == "http":
@@ -1415,6 +1451,16 @@ def _rate_note(row: dict[str, Any]) -> str:
         note += f"，范围 {low}–{high} {unit}"
     if row.get("tx_rate_error_pct") is not None:
         return note + f"，发送偏差 {row['tx_rate_error_pct']:+.6g}%"
+    if row.get("tx_estimate_pps") is not None:
+        note += f"，按配置时长估算 {_fmt_metric_num(row['tx_estimate_pps'])} pps"
+    if row.get("tx_rate_status") == "insufficient_samples":
+        hint = {"no_stream_snapshot": "没有流速率快照",
+                "no_counter_timestamp": "未取得有效硬件时间戳",
+                "too_few_fresh_updates": "硬件时间戳更新次数不足",
+                "missing_rate_values": "硬件速率值不全"}.get(row.get("tx_rate_reason"))
+        if hint:
+            note += f"，{hint}"
+        note += "，首个硬件时间戳后至少还需两个有效样本"
     reason = {"missing_line_speed": "缺少协商速率", "insufficient_samples": "样本不足"}
     return note + f"，{reason.get(row.get('tx_rate_status'), '原厂数据不全')}，未计算偏差"
 
@@ -1435,9 +1481,32 @@ def _summarize_rows(rows: list[dict[str, Any]], limit: int = 8) -> str:
             details.append(f"{label}={value}")
         if row.get("tx_rate_source"):
             details.append(_rate_note(row))
+            if row["tx_rate_source"] == "rfc2544_aggregate" and row.get("tx_pps") is not None:
+                details.append(f"实发 {_fmt_metric_num(row['tx_pps'])} 帧/秒")
         formatted.append(f"[{', '.join(details)}]")
     suffix = f" ...（共 {len(rows)} 条）" if len(rows) > limit else ""
     return "；".join(formatted) + suffix
+
+
+def _throughput_notes(analysis: dict) -> list[str]:
+    lines = [
+        f"每档 {analysis['duration_sec']} 秒，共 {analysis['trials']} 轮。"
+        "发送负载按以太网各发送口合计，MbpsLineRate 为原厂负载字段。"
+        "下列转发速率按 ForwardingRate 折算，不能直接推断串口带宽。"
+    ]
+    if "short_duration" in analysis["warnings"]:
+        lines.append("每档不足 60 秒，结果仅供短测参考，尚未验证持续吞吐。")
+    for data in analysis["derived"][:8]:
+        if "frame_fps" not in data:
+            continue
+        text = (f"{data['frame_size']} B，转发 {data['frame_fps']:g} 帧/秒，"
+                f"折算以太网 L1 {data['effective_l1_bps_from_fps']:,.2f} bps")
+        if "ip_datagram_bps_estimate" in data:
+            text += f"，无标签 IPv4 数据报估算 {data['ip_datagram_bps_estimate']:,.2f} bps"
+        if data.get("buffer_suspected"):
+            text += "。零丢包但转发明显慢于发送，时延跨度较大，可能存在排队缓冲"
+        lines.append(text + "。")
+    return lines
 
 
 def _build_actual(result: dict[str, Any]) -> str:
@@ -1490,6 +1559,15 @@ def _build_actual(result: dict[str, Any]) -> str:
             lines.append("序列未启动，未测得 FIB 容量。")
     else:
         rows = result.get("rows") or []
+        if partial := result.get("partial"):
+            lines.append(f"测试未完成，阶段 {result['failure_stage']}，原因 {result['reason']}。"
+                         f"已记录 {partial['observed_loads']} 档，仅供排查。")
+            if result.get("partial_results"):
+                lines.append(f"逐档诊断文件 {result['partial_results']}")
+        if analysis := result.get("rate_analysis"):
+            lines.extend(_throughput_notes(analysis))
+        elif (result.get("params") or {}).get("test_type") == "latency":
+            lines.append("时延测试仅列发送侧负载，原厂未提供有效转发帧率。")
         lines.append(f"实测数据条数：{len(rows)} 行；明细：{_summarize_rows(rows)}")
         if result.get("csv"):
             lines.append(f"CSV 实测明细：{result['csv']}")
@@ -1622,6 +1700,18 @@ def _build_result_table_data(rec: dict[str, Any]) -> tuple[list[str], list[list[
         ]
         return headers, body
 
+    if method == "rfc2544" and test_type == "throughput" and rec.get("rate_analysis"):
+        headers = ["帧长 B", "档位 %", "发送 fps", "转发 fps", "折算 L1 kbps", "丢包 %"]
+        body = []
+        for row, values in zip(rows[:12], rec["rate_analysis"]["derived"][:12], strict=True):
+            wire = values.get("effective_l1_bps_from_fps")
+            body.append([_fmt_metric_num(value) for value in (
+                row.get("frame_size"), row.get("throughput_pct"), row.get("tx_pps"),
+                row.get("throughput_fps"), wire / 1000 if wire is not None else None,
+                row.get("frame_loss_pct"),
+            )])
+        return headers, body
+
     if method in {"rfc2544", "rfc2889"} or kind == "broadcast_forwarding":
         primary_map = {
             "throughput": ("throughput_pct", "吞吐%"),
@@ -1716,6 +1806,9 @@ def build_case_record(
     """Assemble factual Word table fields and topology data from one run receipt."""
     method = result["method"]
     params = result.get("params") or {}
+    if (method == "rfc2544" and result.get("state") == "completed"
+            and "rate_analysis" not in result):
+        result = {**result, "rate_analysis": rfc2544_analysis(params, result.get("rows") or [])}
     mode = result.get("mode", "offline")
     lab_name = lab or result.get("lab") or "offline-demo"
     profile = lab_profile or {"chassis": "N/A", "ports": params.get("ports", []), "mode": mode}
@@ -1755,6 +1848,7 @@ def build_case_record(
         "loss_scope": params.get("loss_scope"),
         "expect": params.get("expect"),
         "rows": list(result.get("rows") or []),
+        "rate_analysis": result.get("rate_analysis"),
     }
 
 

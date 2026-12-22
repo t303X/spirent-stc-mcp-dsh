@@ -57,6 +57,24 @@ def test_missing_or_stale_measurements_are_not_zero_error():
     assert missing["tx_rate_error_pct"] is None
 
 
+def test_short_low_rate_count_is_only_a_reference():
+    stream = {"tx_port": "1/1", "frame_size": 128, "rate_bps": 50000}
+    row = {"row_type": "stream", "stream_id": "sb", "request_index": 0,
+           "tx_port": "1/1", "tx_frames": 427}
+    raw = TxRates()
+    raw.observe({"CounterTimestamp": None, "L1BitRate": 50000})
+    attach_rates([row], {"sb": raw}, [stream], {}, 10)
+    assert row["tx_rate_status"] == "insufficient_samples"
+    assert row["tx_rate_reason"] == "no_counter_timestamp"
+    assert row["tx_rate_samples_required"] == 2
+    assert row["tx_pps"] is row["tx_l1_bps"] is row["tx_rate_error_pct"] is None
+    assert row["tx_estimate_source"] == "tx_frames/configured_duration"
+    assert row["tx_estimate_pps"] == pytest.approx(42.7)
+    assert row["tx_estimate_l1_bps"] == pytest.approx(50556.8)
+    text = _build_actual({"mode": "live", "rows": [row]})
+    assert "按配置时长估算 42.7 pps" in text and "未计算偏差" in text
+
+
 def test_tcl_poll_preserves_one_snapshot_per_running_fixed_stream():
     tcl = pytest.importorskip("tkinter").Tcl()
     for script in ("session.tcl", "traffic.tcl"):
@@ -76,7 +94,7 @@ def test_tcl_poll_preserves_one_snapshot_per_running_fixed_stream():
                     sb2:-children-TxStreamResults {return {tr2 tr3}}
                     sb4:-children-TxStreamResults {return tr1}
                     tr1: {return {-FrameRate 100 -BitRate 102400 -L1BitRate 118400
-                                  -CounterTimestamp 1700000000000000123}}
+                                  -CounterTimeStamp 1700000000000000123}}
                     default {error "unavailable"}
                 }
             }

@@ -49,17 +49,19 @@ proc stage2_open {chassis locations {mode offline} {peers {}}} {
         if {![keylget result offline]} {error "TestCenter did not confirm offline mode"}
     } elseif {$mode eq "live"} {
         # Check again just before reservation. A failed probe owns nothing to release.
-        stage2_probe_chassis $chassis $locations reserve $peers
+        if {[catch {stage2_probe_chassis $chassis $locations reserve $peers} why]} {
+            error "STC_NOT_RESERVED: $why"
+        }
         if {[catch {
             set result [stage2_checked [sth::connect -device $chassis -port_list $locations -break_locks 0]]
             if {[keylget result offline]} {error "TestCenter stayed in offline mode for live request"}
             puts "CONNECT $result"
             set handles {}
             foreach port $locations {lappend handles [keylget result port_handle.$chassis.$port]}
-        } openErr openOpts]} {
+        } openErr]} {
             # An incomplete open cannot establish which requested ports we own.
             catch {stc::disconnect $chassis}
-            return -options $openOpts $openErr
+            error "STC_OPEN_FAILED: $openErr"
         }
         set ::stage2_chassis $chassis
         set ::stage2_locations $locations
@@ -452,29 +454,40 @@ proc stage2_probe_chassis {chassis scope {action inventory} {peers {}} {protocol
                         catch {set pPeerCh [stc::get $pp -PeerChassisId]}
                         catch {set pPeerPt [stc::get $pp -PeerPortId]}
                         catch {set pPeerAlive [stc::get $pp -PeerIsAlive]}
-                        set idle [expr {$pgStatus eq "MODULE_STATUS_UP" &&
-                            $pgOwnState eq "OWNERSHIP_STATE_AVAILABLE" &&
-                            [string is false -strict $pgResBy] &&
-                            [string is false -strict $generator]}]
                         # A detected Ethernet neighbor does not own the port. Match both IDs
                         # when the lab has pinned a peer; unknown peers stay out of scope.
-                        if {[dict exists $peers $portId]} {
-                            set matches [expr {[string is true -strict $pPeerAlive] &&
-                                $pPeerCh ne "" && $pPeerPt ne "" &&
-                                [dict get $peers $portId] eq [list $pPeerCh $pPeerPt]}]
-                        } else {
-                            set matches [string is false -strict $pPeerAlive]
+                        set why ""
+                        if {$pgStatus ne "MODULE_STATUS_UP"} {
+                            set why module_not_up
+                        } elseif {$pgOwnState ne "OWNERSHIP_STATE_AVAILABLE" ||
+                                  ![string is false -strict $pgResBy]} {
+                            set why ownership_unavailable
+                        } elseif {![string is false -strict $generator]} {
+                            set why generator_not_idle
+                        } elseif {$action ne "released"} {
+                            set pinned [dict exists $peers $portId]
+                            if {![string is boolean -strict $pPeerAlive]} {
+                                set why peer_unknown
+                            } elseif {!$pPeerAlive} {
+                                if {$pinned} {set why peer_missing}
+                            } elseif {$pPeerCh eq "" || $pPeerPt eq ""} {
+                                set why peer_unknown
+                            } elseif {!$pinned} {
+                                set why peer_not_registered
+                            } elseif {[dict get $peers $portId] ne [list $pPeerCh $pPeerPt]} {
+                                set why peer_mismatch
+                            }
                         }
-                        set free [expr {$idle && ($matches || $action eq "released")}]
+                        set free [expr {$why eq ""}]
                         if {$free} {
                             lappend available $portId
                         } elseif {$action ne "inventory"} {
-                            set reason($portId) "$pgStatus $pgOwnState reserved=$pgResBy generator=$generator"
-                            if {$action eq "reserve"} {append reason($portId) " peer_match=$matches"}
+                            set reason($portId) "$why $pgStatus $pgOwnState reserved=$pgResBy generator=$generator"
                         }
                         if {$action ne "inventory"} {continue}
                         lappend ports [stage2_json_obj [list \
                             available_for_live [stage2_json_bool $free] \
+                            reason [stage2_json_str $why] \
                             port [stage2_json_str $portId] \
                             slot [stage2_json_str $mIdx] \
                             location [stage2_json_str $loc] \

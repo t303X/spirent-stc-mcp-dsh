@@ -33,13 +33,17 @@ class TxRates:
     """One fixed stream in one measurement round, independent of prelearning."""
 
     timestamp: int | float | None = None
+    snapshots: int = 0
+    updates: int = 0
     metrics: dict[str, _Metric] = field(default_factory=lambda: defaultdict(_Metric))
 
     def observe(self, result: dict) -> None:
+        self.snapshots += 1
         stamp = result.get("CounterTimestamp")
         if not _number(stamp) or stamp <= (self.timestamp or 0):
             return
         previous, self.timestamp = self.timestamp, stamp
+        self.updates += 1
         if previous is None:
             return  # First update can include startup or a previous round.
         for name in ("FrameRate", "BitRate", "L1BitRate"):
@@ -64,7 +68,7 @@ class TxRates:
         else:
             status = "measured"
             error = (metric.mean - requested) * 100 / requested
-        return {
+        summary = {
             "tx_rate_source": "TxStreamResults", "tx_rate_status": status,
             "tx_rate_samples": metric.count, "tx_counter_timestamp": self.timestamp,
             "tx_rate_unit": "pps" if pps is not None else "bps",
@@ -73,10 +77,20 @@ class TxRates:
             "tx_pps": self.metrics["FrameRate"].mean, "tx_bps": self.metrics["BitRate"].mean,
             "tx_l1_bps": self.metrics["L1BitRate"].mean, "tx_rate_error_pct": error,
         }
+        if status == "insufficient_samples":
+            summary.update(
+                tx_rate_samples_required=2, tx_fresh_updates=self.updates,
+                tx_rate_reason=("no_stream_snapshot" if not self.snapshots else
+                                "no_counter_timestamp" if not self.updates else
+                                "too_few_fresh_updates" if self.updates < 3 else
+                                "missing_rate_values"),
+            )
+        return summary
 
 
 def attach_rates(
     rows: list[dict], samples: dict[str, TxRates], streams: list, speeds: dict,
+    duration_sec: float | None = None,
 ) -> list[dict]:
     for row in rows:
         if row.get("row_type") != "stream":
@@ -90,4 +104,12 @@ def attach_rates(
             continue
         rates = samples.get(row["stream_id"], TxRates())
         row.update(rates.summary(stream, speeds.get(row["tx_port"])))
+        if (row["tx_rate_status"] == "insufficient_samples" and duration_sec
+                and duration_sec > 0 and _number(row.get("tx_frames"))):
+            # The requested duration excludes start/stop overhead. Never feed
+            # this estimate into TxStreamResults or a measurement threshold.
+            row["tx_estimate_source"] = "tx_frames/configured_duration"
+            row["tx_estimate_pps"] = row["tx_frames"] / duration_sec
+            if stream.get("frame_size"):
+                row["tx_estimate_l1_bps"] = row["tx_estimate_pps"] * (stream["frame_size"] + 20) * 8
     return rows

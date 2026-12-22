@@ -254,6 +254,18 @@ def verified_scope(params: dict) -> list[str]:
     return scope
 
 
+def check_hosts(root: ET.Element, hosts: list[dict], ports: dict, ids: dict) -> None:
+    for idx, host in enumerate(hosts, 1):
+        device = _traffic_host(ids, host, ports[host["port"]], f"traffic_host_{idx}")
+        for element in (device, *device):
+            if element.get("Active") == "FALSE" or element.get("LocalActive") == "FALSE":
+                raise ValueError(f"Inactive {element.tag} on {host['port']}")
+    exported = [
+        el for el in root.iter("Host") if (el.get("Name") or "").startswith("traffic_host_")
+    ]
+    _match(len(exported), len(hosts), "traffic Host count")
+
+
 def check_export(path: str | Path, params: dict) -> list[str]:
     """Validate the submitted ports and traffic or protocol fields exported to XML."""
     data = Path(path).read_bytes()
@@ -273,13 +285,7 @@ def check_export(path: str | Path, params: dict) -> list[str]:
         for element, stream in zip(exported, submitted, strict=True):
             _stream(element, stream, ports, ids)
             paths.setdefault(location, set()).update(stream["rx_ports"])
-    hosts = row.get("hosts") or []
-    for idx, host in enumerate(hosts, 1):
-        _traffic_host(ids, host, ports[host["port"]], f"traffic_host_{idx}")
-    exported_hosts = [
-        el for el in root.iter("Host") if (el.get("Name") or "").startswith("traffic_host_")
-    ]
-    _match(len(exported_hosts), len(hosts), "traffic Host count")
+    check_hosts(root, row.get("hosts") or [], ports, ids)
     sessions = row["sessions"] if "sessions" in row else ([row] if "protocol" in row else [])
     if sessions:
         seen_tags: dict[str, list[ET.Element]] = {}

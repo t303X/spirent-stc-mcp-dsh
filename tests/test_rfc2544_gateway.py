@@ -1,9 +1,12 @@
 """RFC 2544 custom IPv4 streams must use the transmitting side's next hop."""
 
 import asyncio
+import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from docx import Document
 
 from spirent_mcp import benchmark_xml, runs, server
 from spirent_mcp.bench_models import RFC2544
@@ -30,6 +33,9 @@ def test_routed_pair_needs_two_unicast_next_hops():
     with pytest.raises(ValueError, match="gateway for each transmitting port"):
         RFC2544(**args)
     args["direction"] = "unidirectional"
+    with pytest.raises(ValueError, match="requires both hosts"):
+        RFC2544(**args)
+    args["learning"] = "none"
     RFC2544(**args)
     args["stream"]["src_gateway"]["mac"] = "ff:ff:ff:ff:ff:ff"
     with pytest.raises(ValueError, match="unicast"):
@@ -52,6 +58,82 @@ def test_throughput_search_resolution_matches_518_wizard():
         RFC2544(**args)
 
 
+def one_way():
+    params = RFC2544(**routed_pair()).model_dump(mode="json", exclude_none=True)
+    params["direction"] = "unidirectional"
+    stream = params["stream"]
+    stream.pop("dst_gateway")
+    stream["dst_mac"] = stream["src_gateway"]["mac"]
+    return params
+
+
+@pytest.mark.parametrize(("field", "bad"), [
+    ("port", "1/2"), ("ip_addr", "192.0.2.3"), ("mac_addr", "02:00:00:00:01:09"),
+    ("gateway", "192.0.2.2"), ("prefix_length", 32), ("vlan_id", 10),
+])
+def test_custom_host_must_match_rfc_stream(field, bad):
+    args = one_way()
+    assert RFC2544(**args).hosts[1].mac_addr != args["stream"]["dst_mac"]
+    args["hosts"][0][field] = bad
+    with pytest.raises(ValueError, match="host|VLAN"):
+        RFC2544(**args)
+
+
+@pytest.mark.parametrize("fault", ["none", "port", "mac", "cache", "failed"])
+def test_arp_evidence_required_before_start(fault, tmp_path):
+    params = one_way()
+    ports = params["ports"]
+    arp = {"arp_resolved": True, "failed": 0,
+           "ports": [dict(port=p, attempted=1, successful=1, failed=0) for p in ports],
+           "cache": [dict(port=h["port"], ip=h["ip_addr"], gateway_ip=h["gateway"],
+                          resolved_mac=f"02:00:00:00:0{i}:01")
+                     for i, h in enumerate(params["hosts"], 1)]}
+    if fault == "port":
+        arp["ports"].pop()
+    if fault == "mac":
+        arp["cache"][0]["resolved_mac"] = "02:00:00:00:01:07"
+    if fault == "cache":
+        arp["cache"].pop()
+    if fault == "failed":
+        arp.update(arp_resolved=False, failed=1)
+    bridge = Mock()
+    links = [dict(port=p, online=True, link_status="UP") for p in ports]
+    bridge.eval.side_effect = [json.dumps(links), json.dumps(arp), "", '{"running":false}', "[]"]
+    job, sanity = runs.Job(), {"traffic_sent": False}
+    args = (bridge, job, "rfc2544", params, sanity, tmp_path / "log")
+    if fault == "none":
+        runs._run_live_execution(*args)
+        assert sanity["arp_verified"] and sanity["sequencer_started"]
+    else:
+        with pytest.raises(ValueError, match="ARP"):
+            runs._run_live_execution(*args)
+        assert not sanity["arp_verified"] and not sanity["traffic_sent"]
+        assert bridge.eval.call_count == 2 and job.stage == "arp"
+    assert sanity["arp"] == arp
+
+
+def test_one_way_l3_xml_matches_host_gateway_even_on_receiving_port(tmp_path, monkeypatch):
+    try:
+        discover_runtime()
+    except VendorRuntimeError as exc:
+        pytest.skip(f"TestCenter 5.18 unavailable: {exc}")
+    monkeypatch.setattr(runs, "RUNS", tmp_path / "runs")
+    args = one_way()
+    args["hosts"][1]["prefix_length"] = 28
+    args["hosts"][1]["enable_ping_response"] = True
+    result = asyncio.run(server.stc_rfc2544("offline-demo", RFC2544(**args), mode="offline"))
+    assert result["state"] == "exported", result.get("error")
+    report = Document(result["docx"])
+    text = " ".join(c.text for t in report.tables for row in t.rows for c in row.cells)
+    assert "198.51.100.5/28" in text and "下一跳 192.0.2.1" in text
+    assert "两端 ARP" in text
+    xml = Path(result["xml"]).read_bytes()
+    changed = tmp_path / "changed.xml"
+    changed.write_bytes(xml.replace(b'Gateway="198.51.100.1"', b'Gateway="198.51.100.9"'))
+    with pytest.raises(ValueError, match="Ipv4If.Gateway"):
+        benchmark_xml.check_export(changed, args)
+
+
 def test_routed_offline_wizard_verifies_both_gateways(tmp_path, monkeypatch):
     try:
         discover_runtime()
@@ -63,6 +145,7 @@ def test_routed_offline_wizard_verifies_both_gateways(tmp_path, monkeypatch):
     assert result["state"] == "exported", result.get("error")
     assert Path(result["xml"]).is_relative_to(runs.RUNS)
     assert "ipv4_next_hops" in result["sanity"]["verified_scope"]
+    assert "l3_hosts" in result["sanity"]["verified_scope"]
     xml = Path(result["xml"]).read_bytes()
     changed = tmp_path / "changed.xml"
     for expected, wrong, reason in (

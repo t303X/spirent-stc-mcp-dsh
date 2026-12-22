@@ -195,12 +195,21 @@ def test_live_preflight_checks_availability_again_before_reserving():
         dict set inventory -PeerChassisId Switch
         dict set inventory -PeerPortId Gi1/0/2
     """)
+    port, = json.loads(tcl.eval("stage2_probe_chassis mock 1/1"))["ports"]
+    assert not port["available_for_live"] and port["reason"] == "peer_not_registered"
+    with pytest.raises(tkinter.TclError, match="STC_NOT_RESERVED:.*peer_not_registered"):
+        tcl.eval("stage2_open mock 1/1 live")
+    port, = json.loads(tcl.eval(f"stage2_probe_chassis mock 1/1 inventory {peers}"))["ports"]
+    assert port["available_for_live"] and not port["reason"]
     tcl.eval(f"stage2_probe_chassis mock 1/1 reserve {peers}")
     assert tcl.eval("stage2_probe_chassis mock 1/1 released") == "4"
     for key, value in [("-PeerPortId", "Gi1/0/3"), ("-PeerChassisId", "Other"),
                        ("-PeerIsAlive", "false"), ("-ReservedByUser", "true")]:
         tcl.eval("set good $inventory")
         tcl.call("dict", "set", "inventory", key, value)
+        port, = json.loads(tcl.eval(f"stage2_probe_chassis mock 1/1 inventory {peers}"))["ports"]
+        expected = {"-PeerIsAlive": "peer_missing", "-ReservedByUser": "ownership_unavailable"}
+        assert port["reason"] == expected.get(key, "peer_mismatch")
         with pytest.raises(tkinter.TclError, match="unavailable"):
             tcl.eval(f"stage2_open mock 1/1 live {peers}")
         tcl.eval("set inventory $good")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -252,6 +253,7 @@ def _coerce_value(raw: Any, kind: str) -> Any:
 
 def _query_mapped_table(
     con: sqlite3.Connection, table: str, col_map: dict[str, tuple[str, str]],
+    *, ordered: bool = False,
 ) -> list[dict[str, Any]]:
     info = con.execute(f'PRAGMA table_info("{table}")').fetchall()
     existing = {row[1] for row in info}
@@ -260,7 +262,8 @@ def _query_mapped_table(
         return []
     cols_sql = ", ".join(f'"{col}"' for col, _, _ in selected)
     rows: list[dict[str, Any]] = []
-    for raw_row in con.execute(f'SELECT {cols_sql} FROM "{table}"').fetchall():
+    order = " ORDER BY rowid" if ordered else ""
+    for raw_row in con.execute(f'SELECT {cols_sql} FROM "{table}"{order}'):
         item: dict[str, Any] = {}
         for idx, (_col, out_key, kind) in enumerate(selected):
             val = _coerce_value(raw_row[idx], kind)
@@ -268,6 +271,74 @@ def _query_mapped_table(
                 item[out_key] = val
         rows.append(item)
     return rows
+
+
+# TestCenter 5.18 writes these tables as individual loads finish. They are
+# diagnostics, never a substitute for the wizard's final per-frame verdict.
+def load_observations(db_path: Path, method: str, kind: str) -> list[dict]:
+    spec = _BENCH_SPECS.get((method, kind))
+    if not spec:
+        return []
+    table = spec[0][0].replace("PerFrameSizeResult", {
+        "addr_caching": "PerAddrResult",
+        "addr_learning": "PerLearningRateResult",
+    }.get(kind, "PerLoadResult"))
+    columns = {
+        "TrialNum": ("trial", "num"), "IterationNum": ("iteration", "num"),
+        "FrameSize": ("frame_size", "num"), "DurationInSec": ("duration_sec", "num"),
+        "OfferedPCTLoad": ("offered_pct", "num"), **_RFC2544_TX,
+        "TxFrameCount": ("tx_frames", "num"), "RxFrameCount": ("rx_frames", "num"),
+        "TxSigFrameCount": ("tx_sig_frames", "num"), "RxSigFrameCount": ("rx_sig_frames", "num"),
+        "PercentLoss": ("frame_loss_pct", "num"), "MinLatency": ("min_latency_us", "num"),
+        "AvgLatency": ("avg_latency_us", "num"),
+        "MaxLatency": ("max_latency_us", "num"), "ForwardingRate": ("forwarding_fps", "num"),
+        "Result": ("vendor_result", "str"), "Passed": ("passed", "bool"),
+        "LearningRate": ("learning_rate", "num"), "AddrCount": ("address_count", "num"),
+    }
+    if kind not in {"throughput", "forwarding", "max_forwarding"}:
+        columns.pop("ForwardingRate")  # placeholder zero in 5.18 latency/loss tables
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro",
+                                 uri=True, timeout=0.05)) as con:
+        return _query_mapped_table(con, table, columns, ordered=True)
+
+
+def rfc2544_analysis(params: dict, rows: list[dict]) -> dict:
+    """Annotate the wizard's throughput rows without changing its measurements or verdict."""
+    if params.get("test_type") != "throughput" or not rows:
+        return {}
+    duration = params.get("duration_sec")
+    stream = params.get("stream") or {}
+    untagged_ipv4 = bool(stream.get("src_ip") and "vlan_id" not in stream)
+    warnings = []
+    if duration and duration < 60:
+        warnings.append("short_duration")
+    derived = []
+    for row in rows:
+        data = {key: row[key] for key in ("trial", "frame_size") if key in row}
+        derived.append(data)
+        fps, size = row.get("throughput_fps"), row.get("frame_size")
+        if fps is None or fps < 0 or not size or size < 64:
+            continue
+        data.update(frame_fps=fps, effective_l1_bps_from_fps=fps * (size + 20) * 8)
+        if untagged_ipv4:
+            data["ip_datagram_bps_estimate"] = fps * (size - 18) * 8
+        # A local diagnostic, not an RFC threshold. Require *both* delayed
+        # delivery and a material TX/forwarding gap on a zero-loss load.
+        tx = row.get("tx_pps")
+        low, high = row.get("min_latency_us"), row.get("max_latency_us")
+        if (duration and tx and tx > 0 and 0 < fps <= 0.95 * tx
+                and row.get("frame_loss_pct") == 0 and low is not None and high is not None
+                and 0 <= low < high and high - low >= duration * 1_000_000 * 0.05):
+            data["buffer_suspected"] = True
+            if "buffer_suspected" not in warnings:
+                warnings.append("buffer_suspected")
+    return {
+        "duration_sec": duration, "trials": params.get("trials"), "warnings": warnings,
+        "basis": ("Aggregate Ethernet TX. MbpsLineRate is a vendor load field. "
+                  "Derived rates use ForwardingRate, not serial link speed. "
+                  "Short or buffered trials do not establish sustained throughput."),
+        "derived": derived,
+    }
 
 
 def _add_rate_error(row: dict[str, Any]) -> None:
@@ -290,7 +361,7 @@ def collect_bench_rows(db_path: Path, method: str, params: dict[str, Any]) -> li
     if spec is None:
         raise ValueError(f"Unsupported benchmark collection target {method}:{test_type}")
     tables, col_map = spec
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as con:
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
         available = {
             row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
@@ -308,7 +379,7 @@ def collect_bench_rows(db_path: Path, method: str, params: dict[str, Any]) -> li
 def collect_native_rows(db_path: Path, params: dict[str, Any]) -> list[dict[str, Any]]:
     """Read native sequencer result rows from ``db_path`` using Python sqlite3."""
     kind = str(params.get("kind") or "objects")
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as con:
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
         available = [
             row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
         ]

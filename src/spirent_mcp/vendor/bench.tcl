@@ -69,6 +69,12 @@ proc stage2_rfc2544 {params ports} {
     }
     if {[dict exists $params stream]} {
         set stream [dict get $params stream]
+        if {$learning eq "l3"} {
+            if {![dict exists $params hosts]} {error "Custom L3 learning requires IPv4 hosts"}
+            set ::stage2_traffic_arp_hosts {}
+            set ::stage2_traffic_arp_streams {}
+            stage2_traffic_hosts $params [stage2_traffic_ports $params $ports]
+        }
         set frameSize [lindex $frameSizes 0]
         set handles [list [stage2_rfc2544_stream $stream $source $destination $frameSize $rate src dst]]
         if {$bidirectional} {

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictInt, model_validator
+
+from .traffic_models import TrafficHost
 
 
 def _reject_bool_or_str(value: object) -> object:
@@ -160,6 +162,55 @@ class RFC2544(BenchmarkPorts):
         ),
     )
     learning: Literal["none", "l2", "l3"] = "none"
+    hosts: list[TrafficHost] | None = Field(
+        default=None, min_length=2, max_length=2,
+        description="Custom l3 only. One IPv4 host per port. Required for one-way routed learning.",
+    )
+
+    def _validate_hosts(self, stream: BenchmarkStream) -> None:
+        src, dst = self.ports
+        endpoints = (
+            ("src", src, stream.src_ip, stream.src_mac, stream.src_gateway, stream.dst_ip),
+            ("dst", dst, stream.dst_ip, stream.dst_mac, stream.dst_gateway, stream.src_ip),
+        )
+        if self.hosts is None:
+            if stream.src_gateway and not stream.dst_gateway:
+                raise ValueError(
+                    "One-way routed l3 learning requires both hosts, including the receiving "
+                    "host MAC and gateway. Use learning=none only with verified static forwarding."
+                )
+            # For direct neighbors the opposite host is the ARP target. Routed
+            # bidirectional streams already specify both local next hops.
+            self.hosts = [
+                TrafficHost(port=port, ip_addr=ip, mac_addr=mac,
+                            gateway=gw.ip if gw else peer, vlan_id=stream.vlan_id,
+                            vlan_user_priority=stream.vlan_pcp)
+                for _, port, ip, mac, gw, peer in endpoints
+            ]
+        by_port = {host.port: host for host in self.hosts}
+        if set(by_port) != set(self.ports):
+            raise ValueError("Supply one l3 host on each RFC 2544 port")
+        for side, port, ip, mac, gateway, peer in endpoints:
+            host = by_port[port]
+            if host.ip_addr != ip:
+                raise ValueError(f"{side} host IPv4 address disagrees with stream")
+            if side == "src" or self.direction == "bidirectional" or not stream.src_gateway:
+                if host.mac_addr.lower() != mac.lower():
+                    raise ValueError(f"{side} host MAC disagrees with stream")
+            if gateway and host.gateway != gateway.ip:
+                raise ValueError(f"{side} host gateway disagrees with stream")
+            if not stream.src_gateway and host.gateway != peer:
+                raise ValueError("Direct l3 learning requires each peer as the ARP target")
+            subnet = IPv4Network((host.ip_addr, host.prefix_length), strict=False)
+            reserved = {subnet.network_address, subnet.broadcast_address}
+            if (host.gateway not in subnet or
+                    (host.prefix_length < 31 and {ip, host.gateway} & reserved)):
+                raise ValueError(f"{side} host and gateway must be usable on-link IPs")
+            if host.vlan_id is None and stream.vlan_id is not None:
+                host.vlan_id, host.vlan_user_priority = stream.vlan_id, stream.vlan_pcp
+            if (host.vlan_id != stream.vlan_id
+                    or (host.vlan_user_priority or 0) != (stream.vlan_pcp or 0)):
+                raise ValueError(f"{side} host VLAN disagrees with stream")
 
     @model_validator(mode="after")
     def validate_method(self) -> RFC2544:
@@ -174,8 +225,12 @@ class RFC2544(BenchmarkPorts):
                 raise ValueError("bidirectional RFC 2544 stream requires a unicast dst_mac")
             if self.stream.dst_ip is not None and not _unicast_ip(self.stream.dst_ip):
                 raise ValueError("bidirectional RFC 2544 stream requires a unicast dst_ip")
-        if self.stream is not None and self.stream.src_ip is None and self.learning == "l3":
-            raise ValueError("l3 learning with a custom stream requires IPv4 addresses")
+        if self.stream is not None and self.learning == "l3":
+            if self.stream.src_ip is None:
+                raise ValueError("l3 learning with a custom stream requires IPv4 addresses")
+            self._validate_hosts(self.stream)
+        elif self.hosts is not None:
+            raise ValueError("hosts require a custom stream and learning=l3")
         if self.search is not None and self.test_type != "throughput":
             raise ValueError("search applies to throughput")
         if self.search is not None and self.search.resolution_pct < 0.001:

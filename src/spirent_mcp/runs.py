@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -15,7 +16,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from ipaddress import IPv4Address
 from pathlib import Path
 from uuid import uuid4
@@ -112,7 +113,40 @@ def add_lab(chassis: str, ports: list[str], confirmed: bool) -> dict:
             pending.write_text(json.dumps(profile, indent=2), encoding="utf-8")
             # Publish atomically without replacing another session's concurrent addition.
             os.link(pending, LOCAL_LABS / f"{name}.json")
-    return {"name": name, "profile": profile, "saved": confirmed}
+    return {"name": name, "profile": profile, "saved": confirmed,
+            "next": "Inspect stc_labs(chassis=...). Confirm detected neighbors with bind_peers."}
+
+
+def bind_peers(chassis: str, expected: dict[str, list[str]], confirmed: bool) -> dict:
+    """Pin only observed live neighbors on already authorized local ports."""
+    if "STC_LABS_FILE" in os.environ:
+        raise ValueError("STC_LABS_FILE controls the lab list. Local edits are disabled.")
+    name = f"live-{IPv4Address(chassis)}"
+    path = LOCAL_LABS / f"{name}.json"
+    if not path.is_file():
+        raise ValueError("Only a locally added lab can bind peers.")
+    if not expected or any(len(pair) != 2 or any(
+        not s.strip() or not s.isprintable() for s in pair
+    ) for pair in expected.values()):
+        raise ValueError("Each expected peer requires [peer_chassis, peer_port].")
+    profile, target = resolve_lab_profile(name, list(expected), "live")
+    current = profile.get("expected_peers", {})
+    data = _read_chassis(target, list(expected), current)
+    observed = {row["port"]: [row["peer_chassis"], row["peer_port"]]
+                for row in data["ports"]
+                if str(row.get("peer_alive")).lower() in {"true", "1", "yes", "on"}}
+    invalid = [port for port, pair in expected.items() if observed.get(port) != pair]
+    if invalid:
+        raise ValueError(f"Peer mismatch on {invalid}. Inspect stc_labs(chassis=...) again.")
+    if confirmed:
+        with _lock, tempfile.TemporaryDirectory(dir=LOCAL_LABS) as tmp:
+            pending = Path(tmp) / "lab.json"
+            save_json(pending, {**profile, "expected_peers": {**current, **expected}})
+            if json.loads(path.read_text(encoding="utf-8-sig")) != profile:
+                raise ValueError("Local lab changed during inventory. Check the wiring again.")
+            pending.replace(path)
+    return {"name": name, "previous": {p: current.get(p) for p in expected},
+            "expected_peers": expected, "saved": confirmed}
 
 
 def _profile(lab: str, mode: str) -> dict:
@@ -157,12 +191,18 @@ def probe_chassis(chassis: str, *, protocol_licenses: bool = False) -> dict:
         protocol_licenses=protocol_licenses,
     )
     ports = [p for p in data["ports"] if p["port"] in profile["ports"]]
-    return {
+    result = {
         **data,
         "ports": ports,
         "available_ports": [p["port"] for p in ports if p["available_for_live"]],
         "in_use_or_connected_ports": [p for p in ports if not p["available_for_live"]],
     }
+    if any(p.get("reason") in {"peer_not_registered", "peer_mismatch"} for p in ports):
+        result["peer_guidance"] = (
+            "Confirm wiring before binding [peer_chassis, peer_port] with "
+            "stc_labs(action='bind_peers') on a locally added lab."
+        )
+    return result
 
 
 def _read_chassis(
@@ -226,9 +266,15 @@ class Job:
     mode: str = "offline"
     receipt: Future[dict] = field(default_factory=Future)
     details: dict = field(default_factory=dict)
+    submitted: float = field(default_factory=time.monotonic)
+    load_rows: list[dict] = field(default_factory=list)
+    stage: str = "queued"
 
     def summary(self, state: str | None = None) -> dict:
         item = {"run_id": self.run_id, "mode": self.mode, **deepcopy(self.details)}
+        if self.mode == "live":
+            item["elapsed_sec"] = round(time.monotonic() - self.submitted, 1)
+            item["stage"] = self.stage
         if state is None:
             item["phase"] = self.phase
             state = "stopping" if self.cancelled else (
@@ -431,12 +477,16 @@ def run(
     *,
     include_charts: bool = True,
     save_raw_results: bool = True,
+    background: bool = False,
 ) -> dict:
     if mode not in {"offline", "live"}:
         raise ValueError(f"Unsupported mode {mode!r}. Expected 'offline' or 'live'.")
     if mode == "live" and method in OFFLINE_ONLY:
         raise ValueError(f"{method} supports offline configuration only")
     profile, chassis = resolve_lab_profile(lab, session_ports(params), mode)
+    if (method == "rfc2544" and params.get("learning") == "l3"
+            and params.get("stream") and not params.get("hosts")):
+        raise ValueError("Supply both IPv4 hosts before custom l3 learning.")
     if method == "traffic" and params.get("prelearn") and mode != "live":
         raise ValueError("prelearn requires a live traffic test")
     if mode == "live":
@@ -446,13 +496,17 @@ def run(
             raise ValueError("Live protocol run with streams requires duration_sec.")
     params = deepcopy(params)
     manifest = dict(method=method, lab=lab, mode=mode, params=params)
-    key_payload: list[object] = [chassis, manifest]
-    if not (include_charts and save_raw_results):
+    # A configured name and its unique IPv4 alias refer to the same live run.
+    key_payload: list[object] = [chassis, dict(manifest, lab=chassis) if mode == "live"
+                                else manifest]
+    if (mode == "offline" or method not in {"rfc2544", "rfc2889"}) and not (
+        include_charts and save_raw_results
+    ):
         key_payload.extend([bool(include_charts), bool(save_raw_results)])
     key = json.dumps(key_payload, sort_keys=True)
     with _changed:
         job = _inflight.get(key)
-        owner = job is None or job.cancelled
+        owner = job is None or (job.cancelled and mode == "offline")
         if owner:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             run_id = f"{stamp}-{uuid4().hex[:12]}"
@@ -467,31 +521,44 @@ def run(
             job = _jobs[run_id] = _inflight[key] = Job(
                 run_id=run_id, mode=mode, details={"method": method, "lab": lab, **details},
             )
+            execute = partial(
+                _execute, run_id, folder, job, method, chassis, params, mode, profile, lab,
+                include_charts=include_charts, save_raw_results=save_raw_results,
+            )
+        if background:
+            if owner:
+                try:
+                    threading.Thread(target=_finish_run, args=(key, job, execute, folder),
+                                     name=f"stc-{run_id}", daemon=False).start()
+                except RuntimeError:
+                    del _jobs[run_id], _inflight[key]
+                    raise
+            return {**job.summary(), "shared": not owner,
+                    "note": "Poll stc_status(run_id) for the final receipt. Do not resubmit."}
     if not owner:
         return _shared_receipt(job, method)
+    return _finish_run(key, job, execute)
 
+
+def _finish_run(key: str, job: Job, execute, background_folder: Path | None = None) -> dict:
     error = None
     try:
-        result = _execute(
-            run_id,
-            folder,
-            job,
-            method,
-            chassis,
-            params,
-            mode,
-            profile,
-            lab,
-            include_charts=include_charts,
-            save_raw_results=save_raw_results,
-        )
+        result = execute()
         shared_result = deepcopy(result)
     except BaseException as exc:
         error = exc
-        raise
+        if background_folder is None or not isinstance(exc, Exception):
+            raise
+        # A background caller has already received a run ID. Even unexpected
+        # post-processing errors must be retrievable via stc_status.
+        shared_result = result = _recover_receipt(job.run_id, background_folder)
+        result.update(reason="execution_error", failure_stage=job.stage,
+                      error=f"{_failure_text(exc)}. {result.get('error', '')}")
+        _save_results(background_folder / "results.json", result, background_folder / "run.log")
+        error = None
     finally:
         with _changed:
-            _jobs.pop(run_id)
+            _jobs.pop(job.run_id)
             if _inflight.get(key) is job:
                 del _inflight[key]
             state = shared_result["state"] if error is None else "error"
@@ -660,11 +727,63 @@ def _sleep_duration_cancellable(
     return rates
 
 
-def _poll_sequencer_until_done(job: Job, bridge: TclBridge) -> None:
+def _refresh_loads(job: Job, cwd: Path | None, method: str, params: dict) -> None:
+    """Only report loads committed by the wizard. A busy DB must never stop a run."""
+    try:
+        db = live_results.find_summary_db(cwd)
+        if not db:
+            return
+        loads = live_results.load_observations(db, method, params["test_type"])
+    except (OSError, sqlite3.Error):
+        return
+    if not loads or len(loads) < len(job.load_rows):
+        return
+    sizes = params.get("frame_sizes", [])
+    progress = {"observed_loads": len(loads), "last_load": loads[-1],
+                "trials": params.get("trials"), "frame_count": len(sizes)}
+    if loads[-1].get("frame_size") in sizes:
+        progress["frame_index"] = sizes.index(loads[-1]["frame_size"]) + 1
+    with _lock:
+        job.load_rows = loads
+        job.details["progress"] = progress
+
+
+def _record_interruption(
+    job: Job, result: dict, failure: Exception | None, cleanup_failed: bool,
+    folder: Path, log: Path, save_raw: bool,
+) -> None:
+    if cleanup_failed:
+        reason = "cleanup_error"
+    elif job.cancelled:
+        reason = "user_cancelled"
+    elif isinstance(failure, TimeoutError) or getattr(failure, "code", "") == "E_TCL_TIMEOUT":
+        reason = "timeout"
+    elif job.stage in {"preflight", "verify_xml", "check_links", "arp"}:
+        reason = "validation_failed"
+    else:
+        reason = "execution_error"
+    result.update(reason=reason, failure_stage="cleanup" if cleanup_failed else job.stage)
+    partial_result = {"incomplete": True, "observed_loads": len(job.load_rows)}
+    result["partial"] = partial_result
+    if job.load_rows:
+        partial_result["last_load"] = job.load_rows[-1]
+        if save_raw:
+            path = folder / "partial_results.json"
+            _save_results(path, {**partial_result, "reason": reason, "run_id": job.run_id,
+                                 "loads": job.load_rows}, log)
+            if path.is_file():
+                result["partial_results"] = str(path)
+    else:
+        partial_result["note"] = "No committed vendor load rows were observed."
+
+
+def _poll_sequencer_until_done(job: Job, bridge: TclBridge, on_poll=None) -> None:
     while not job.cancelled:
         poll = json.loads(
             bridge.eval("stage2_sequencer_live_poll", timeout_s=30, start_if_needed=False)
         )
+        if on_poll and not job.cancelled:
+            on_poll()
         if not poll.get("running", False):
             return
         _wait_poll_slice(job, LIVE_POLL_SECONDS)
@@ -708,8 +827,40 @@ def _record_live_start_info(start_raw: str, sanity: dict) -> None:
             info = json.loads(text)
         except json.JSONDecodeError:
             return
-        if isinstance(info, dict) and "arp" in info:
-            sanity["arp"] = info["arp"]
+        if isinstance(info, dict):
+            for key in ("arp", "tx_subscription_error"):
+                if key in info:
+                    sanity[key] = info[key]
+
+
+def _check_bench_arp(params: dict, arp: dict) -> None:
+    """Verify both host resolutions and every explicitly supplied forwarding MAC."""
+    if arp.get("arp_resolved") is not True or arp.get("failed") != 0:
+        raise ValueError("RFC 2544 ARP resolution failed. Check host addresses and gateways.")
+    reports = {r["port"]: r for r in arp.get("ports", [])}
+    for host in params["hosts"]:
+        port = host["port"]
+        report = reports.get(port, {})
+        if (report.get("attempted", 0) <= 0 or report.get("failed") != 0
+                or report.get("successful") != report["attempted"]):
+            raise ValueError(f"No complete ARP success report for {port}")
+        macs = {entry.get("resolved_mac", "").lower() for entry in arp.get("cache", [])
+                if entry.get("port") == port and entry.get("ip") == host["ip_addr"]
+                and entry.get("gateway_ip") == host["gateway"]}
+        if len(macs) != 1:
+            raise ValueError(f"Missing or conflicting ARP entries on {port} for {host['gateway']}")
+        mac = macs.pop()
+        if (not re.fullmatch(r"(?:[a-f0-9]{2}:){5}[a-f0-9]{2}", mac)
+                or mac == "00:00:00:00:00:00" or int(mac[:2], 16) & 1):
+            raise ValueError(f"Invalid ARP response on {port} for {host['gateway']}")
+        key = "src_gateway" if port == params["ports"][0] else "dst_gateway"
+        gw = params["stream"].get(key)
+        if gw and mac != gw["mac"].lower():
+            raise ValueError(f"ARP MAC on {port} disagrees with stream.{key}.mac")
+        if not params["stream"].get("src_gateway"):
+            peer = "dst_mac" if key == "src_gateway" else "src_mac"
+            if mac != params["stream"][peer].lower():
+                raise ValueError(f"ARP MAC on {port} disagrees with the direct peer")
 
 
 def _run_live_execution(
@@ -717,6 +868,7 @@ def _run_live_execution(
     profile: dict | None = None, cwd: Path | None = None,
 ) -> list[dict]:
     """Attach live ports, execute the configured test, poll until done/cancelled, and read rows."""
+    job.stage = "check_links"
     links_json = bridge.eval(
         f"stage2_live_attach_and_status $::stage2_ports {literal(params['ports'])}",
         timeout_s=60, start_if_needed=False,
@@ -740,11 +892,24 @@ def _run_live_execution(
         )
 
     if method in {"rfc2544", "rfc2889"}:
+        if method == "rfc2544" and params.get("hosts"):
+            job.stage = "arp"
+            sanity["arp_verified"] = False
+            raw = bridge.eval("stage2_traffic_live_arp $::stage2_ports 0",
+                              timeout_s=60, start_if_needed=False)
+            sanity["arp"] = json.loads(raw or "{}")
+            _check_bench_arp(params, sanity["arp"])
+            sanity["arp_verified"] = True
+            if job.cancelled:
+                return []
+        job.stage = "sequencer"
+        sanity["traffic_sent"] = None
         bridge.eval("stage2_sequencer_live_start", timeout_s=60, start_if_needed=False)
-        sanity["traffic_sent"] = True
-        _poll_sequencer_until_done(job, bridge)
+        sanity["sequencer_started"] = True
+        _poll_sequencer_until_done(job, bridge, partial(_refresh_loads, job, cwd, method, params))
         if job.cancelled:
             return []
+        job.stage = "collect"
         # Prefer Python sqlite3 on the real .db file: TestCenter 5.18's tclsqlite3_64.dll
         # corrupts REAL columns under 64-bit tclsh86. Fall back to Tcl only in mocked tests.
         db_path = live_results.find_summary_db(cwd)
@@ -756,6 +921,7 @@ def _run_live_execution(
         )
         return json.loads(rows_json)
 
+    job.stage = "execute"
     if method == "protocol":
         bridge.eval("stage2_protocol_live_start", timeout_s=60, start_if_needed=False)
         deadline = time.monotonic() + LIVE_PROTOCOL_TIMEOUT_SECONDS
@@ -791,7 +957,7 @@ def _run_live_execution(
                 return []
             rows = json.loads(bridge.eval(collect, timeout_s=60, start_if_needed=False))
             return attach_rates(rows, samples, params.get("streams", []),
-                                sanity["detected_port_speed_bps"])
+                                sanity["detected_port_speed_bps"], params["duration_sec"])
 
         if method == "traffic" and params.get("prelearn"):
             first = sanity["prelearn"] = {"duration_sec": params["duration_sec"]}
@@ -884,6 +1050,31 @@ def _release_live_session(
     return RuntimeError(" ".join(errors)) if errors else None
 
 
+def _inspect_failed_open(
+    bridge: TclBridge, chassis: str, ports: list[str], sanity: dict, failure: Exception,
+) -> None:
+    """A partial connect does not prove ownership. Only re-read availability."""
+    message = _failure_text(failure).removeprefix("ERROR: ")
+    if message.startswith("STC_NOT_RESERVED:"):
+        sanity.update(reservation_attempted=False, reservation_state="not_reserved",
+                      stopped_observed=None, ports_released=None)
+        return
+    sanity.update(reservation_attempted=None, reservation_state="unconfirmed",
+                  stopped_observed=False, ports_released=False)
+    if message.startswith("STC_OPEN_FAILED:"):
+        sanity["reservation_attempted"] = True
+        try:
+            waited = bridge.eval(
+                f"stage2_probe_chassis {literal(chassis)} {literal(ports)} released",
+                timeout_s=80, start_if_needed=False,
+            )
+            sanity.update(reservation_state="idle_after_failed_open",
+                          post_failure_idle_wait_sec=int(waited),
+                          stopped_observed=None, ports_released=None)
+        except Exception as exc:
+            sanity["post_failure_check_error"] = _failure_text(exc)
+
+
 def _execute(
     run_id: str,
     folder: Path,
@@ -914,6 +1105,7 @@ def _execute(
     rows: list[dict] = []
     failure: Exception | None = None
     rel_err: Exception | None = None
+    live_bench = mode == "live" and method in {"rfc2544", "rfc2889"}
     try:
         # Registration order is FIFO. A stopped job can finalize without taking the vendor slot.
         with _changed:
@@ -921,6 +1113,7 @@ def _execute(
             if job.cancelled:
                 raise InterruptedError()
             job.phase = "running"
+            job.stage = "initialize"
         runtime = discover_runtime()
         scratch = tempfile.TemporaryDirectory(dir=work_root(RUNS.parent), prefix="tc-")
         cwd = Path(scratch.name)
@@ -940,7 +1133,8 @@ def _execute(
             job.bridge = bridge
         bridge.start()
         modules = [VENDOR / "session.tcl", VENDOR / (SCRIPTS[method] + ".tcl")]
-        if method == "fib" or (mode == "live" and method == "native"):
+        if (method == "fib" or (mode == "live" and method == "native")
+                or (method == "rfc2544" and params.get("hosts"))):
             modules.insert(1, VENDOR / "traffic.tcl")
         script = [f"lappend auto_path {literal(p.as_posix())}" for p in runtime.lib_paths]
         script += [f"source {literal(p.as_posix())}" for p in modules]
@@ -985,17 +1179,20 @@ def _execute(
             if deferred:
                 open_script.append("set ::stage2_mode live")
             live_open_attempted = not deferred
+            job.stage = "open"
             open_out = bridge.eval("\n".join(open_script), timeout_s=120, start_if_needed=False)
             _append_log(log, open_out)
             session_opened = not deferred
             if job.cancelled:
                 raise InterruptedError()
+            job.stage = "configure"
             cfg_script = [
                 f"puts [stage2_{method} {literal(arguments)} $::stage2_ports{native_readback}]",
                 f"stage2_save {literal(pending.as_posix())}",
             ]
             receipt = bridge.eval("\n".join(cfg_script), timeout_s=240, start_if_needed=False)
             _append_log(log, receipt)
+            job.stage = "verify_xml"
             result["sanity"] = _verify_export(method, pending, params, cwd, live=True)
             verified = True
             if effective_profile is not None:
@@ -1022,14 +1219,25 @@ def _execute(
     except Exception as exc:
         failure = exc
     finally:
+        execution_failure = failure
         if session_opened:
             with _lock:
                 job.phase = "cleanup"
                 job.details.pop("generator_states", None)
             rel_err = _release_live_session(bridge, chassis, params["ports"], result["sanity"], log)
-        elif live_open_attempted:
-            result["sanity"].update(stopped_observed=False, ports_released=False)
-            rel_err = RuntimeError("Port reservation and release unconfirmed after failed open.")
+            result["sanity"].update(reservation_attempted=True, reservation_state=(
+                "released" if result["sanity"].get("ports_released") else "unconfirmed"
+            ))
+        elif live_open_attempted and failure is not None:
+            sanity = result["sanity"]
+            _inspect_failed_open(bridge, chassis, params["ports"], sanity, failure)
+            if sanity["reservation_state"] == "not_reserved":
+                live_open_attempted = False
+                job.stage = "preflight"
+            elif sanity["reservation_state"] == "unconfirmed":
+                rel_err = RuntimeError(
+                    "Port reservation and release unconfirmed after failed open."
+                )
         if rel_err is not None:
             if failure is not None and not isinstance(failure, InterruptedError):
                 rel_err = RuntimeError(f"{_failure_text(failure)}. {rel_err}")
@@ -1040,7 +1248,12 @@ def _execute(
         except Exception as exc:
             if failure is None:
                 failure = exc
-        if mode == "live" and save_raw_results and cwd is not None and not job.cancelled:
+        if live_bench:
+            _refresh_loads(job, cwd, method, params)
+            if any((r.get(k) or 0) > 0 for r in (job.load_rows or rows)
+                   for k in ("tx_frames", "tx_sig_frames", "tx_pps", "tx_l1_bps")):
+                result["sanity"]["traffic_sent"] = True
+        if mode == "live" and save_raw_results and (live_bench or not job.cancelled):
             _preserve_raw_db(cwd, folder, result, log)
         if scratch is not None:
             _clean_scratch(scratch, log)
@@ -1086,12 +1299,32 @@ def _execute(
                         result["xml"] = str(xml)
             if failure is not None and not job.cancelled:
                 result.update(state="error", error=_failure_text(failure))
+        if live_bench:
+            result["elapsed_sec"] = round(time.monotonic() - job.submitted, 1)
+            if "progress" in job.details:
+                result["progress"] = job.details["progress"]
+            if result["state"] != "completed":
+                _record_interruption(job, result, execution_failure or failure,
+                                     rel_err is not None and session_opened,
+                                     folder, log, save_raw_results)
         if failure is not None:
             _append_log(log, _failure_text(failure))
         _settle_pending(pending, result, job, log)
+        if method == "rfc2544" and result["state"] == "completed":
+            analysis = live_results.rfc2544_analysis(params, rows)
+            if analysis:
+                result["rate_analysis"] = analysis
         if mode == "live" and save_raw_results and rows and not job.cancelled:
             try:
-                csv_path = _export_csv(folder / "results.csv", rows)
+                csv_rows = rows
+                if analysis := result.get("rate_analysis"):
+                    csv_rows = [
+                        {**row, **derived, "duration_sec": analysis["duration_sec"],
+                         "trials": analysis["trials"],
+                         "short_duration": "short_duration" in analysis["warnings"]}
+                        for row, derived in zip(rows, analysis["derived"], strict=True)
+                    ]
+                csv_path = _export_csv(folder / "results.csv", csv_rows)
                 if csv_path is not None:
                     result["csv"] = str(csv_path)
             except Exception as exc:
